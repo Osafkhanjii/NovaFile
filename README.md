@@ -95,14 +95,16 @@ is in this repository. Output: `build\NovaFile.exe` (~955 KB).
   **animated**: the size eases to its target over a few frames instead
   of jumping - thumbnails, grid cells and details rows scale together
 - **Bottom bar counts** - the right side shows
-  `N folders - N files - N hidden`, then the **Hidden** toggle (same as
-  Ctrl+H), then the **one view+zoom corner control** at the very edge;
+  `N folders - N files`, then the pane's **name language** chip (`EN`),
+  then the **one view+zoom corner control** at the very edge;
   the middle of the bar stays empty and a transient message (errors,
   sort, view name) borrows the count spot for ~4 seconds
-- **Hidden / system files stay hidden** - `$Recycle.Bin`, `pagefile.sys`,
-  `System Volume Information` and friends are filtered out exactly like
-  Explorer shows a folder; **Ctrl+H**, the **Hidden** button in the status
-  bar (or the menu) brings them back
+- **Every file is shown** - hidden and system items are listed like any
+  other file; there is no Hidden switch
+- **Name language per pane** - each pane's language chip changes only
+  that pane; translations are fetched in parallel and cached, so a
+  folder switches language in about a second the first time and
+  instantly after that
 - **Loads fast, never freezes** - the UI thread never runs a shell
   lookup, an image decode or a directory scan: all of it happens on
   **background worker threads**, and `paint()` only enqueues jobs and
@@ -239,7 +241,6 @@ is in this repository. Output: `build\NovaFile.exe` (~955 KB).
 | Ctrl+L (also Ctrl+F)        | Focus the search / filter box   |
 | Ctrl+T                     | Dark <-> Light theme            |
 | Ctrl+B                     | Bookmark the current folder     |
-| Ctrl+H                     | Show / hide hidden + system files |
 | Ctrl+N                     | New tab                         |
 | Ctrl+Shift+N               | New folder here (type its name) |
 | Ctrl+Tab / Ctrl+Shift+Tab  | Next / previous tab             |

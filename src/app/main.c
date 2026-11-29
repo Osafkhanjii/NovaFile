@@ -171,7 +171,7 @@ static void legacy_line_fix(char* s, size_t cap) {
 #define NAV_BTN_COUNT     3    // back / forward / up (icons) - refresh is
                                // F5 / the right-click menu / hamburger
 #define TAB_MAX           20    // hard cap on open tabs, workspace-wide
-#define MENU_MAX          9
+#define MENU_MAX          8
 // Right-click menu: one flat row array big enough for the full Explorer
 // style menu (root rows + every submenu's children live in the same array).
 #define CTX_MAX          96
@@ -234,10 +234,21 @@ typedef struct {
     // Dragging a divider changes ONLY the pane it was dragged in; 0 = not
     // set yet, the pane uses g_col_w (the last width the user chose).
     int col_w[3];
-    // Per-pane bottom bar counts (folders / files / hidden of THIS pane's
+    // Per-pane name language (the bottom bar's language chip): TR_LANGS
+    // index + 1, 0 = not chosen yet (the pane shows g_name_lang).  Picking
+    // a language changes ONLY the pane it was picked in.
+    int name_lang;
+    // Sleeping tab (see tab_sleep_pump): the listing of a pane in a tab the
+    // user has not looked at for a while is freed to save memory and CPU;
+    // only the path and view settings stay.  It is read again the moment
+    // its tab is shown.  sleep_n = how many items it had (to restore the
+    // selection when the folder did not change meanwhile).
+    bool asleep;
+    unsigned sleep_n;
+    // Per-pane bottom bar counts (folders / files of THIS pane's
     // folder).  The g_folder_count trio is the active pane's live copy;
     // these travel with the view so every pane's bar shows its own folder.
-    unsigned folder_count, file_count, hidden_total;
+    unsigned folder_count, file_count;
     // NOTE: no tab/workspace state and no theme field here on purpose -
     // tabs are workspaces (owned by the global g_ws[] list) and the
     // theme is a single global setting (g_pal_idx).
@@ -627,7 +638,7 @@ typedef struct {
     RectI side_panel;
     RectI nav_btns[NAV_BTN_COUNT];
     RectI view_btn;            // view menu button in the bottom bar
-    RectI count_lbl, hidden_btn;      // "N folders - N files" + Hidden toggle
+    RectI count_lbl;                  // "N folders - N files"
     RectI zoom_lbl;                   // "150%" left of nothing / right side
     int   view_name_w;                // left half of view_btn (shrinks in narrow panes)
     RectI lang_btn;                   // name-language chip ("EN") in the bottom bar
@@ -710,6 +721,7 @@ typedef struct {
     float zoom;              // THIS pane's icon zoom (mirrors FolderView.zoom;
                              // g_zoom is the active pane's animating copy)
     int col_w[3];            // THIS pane's Details column widths (0 = g_col_w)
+    int name_lang;           // THIS pane's name language (TR_LANGS + 1, 0 = default)
 
     char history[MAX_HISTORY][1024];
     int history_count;
@@ -1032,6 +1044,7 @@ typedef struct {
     // The user's own tab label (Rename Tab / double-click the tab).  Empty
     // = automatic: the label follows the folder as before (ws_title).
     char name[WS_NAME_MAX];
+    DWORD left_at;            // GetTickCount() when the user left this tab
 } Workspace;
 
 static Workspace g_ws[TAB_MAX];
@@ -1236,9 +1249,8 @@ static unsigned long tick_in(unsigned long ms) {
 }
 static unsigned long g_zoom_pop_until = 0;
 
-// Bottom bar counts: every entry of the current folder, plus how many of
-// them are hidden / system items (the hidden toggle switches the filter).
-static unsigned g_folder_count = 0, g_file_count = 0, g_hidden_total = 0;
+// Bottom bar counts: every entry of the current folder.
+static unsigned g_folder_count = 0, g_file_count = 0;
 
 // Tree view: folders the user opened (their children get spliced into the
 // row list). Cleared whenever a new folder is loaded.
@@ -1255,10 +1267,6 @@ static int g_side_scroll = 0;
 static char g_crumb_label[CRUMB_MAX][80];
 static char g_crumb_path[CRUMB_MAX][1024];
 static int g_crumb_n = 0;
-
-// Hidden / system items ($Recycle.Bin, pagefile.sys, System Volume
-// Information, ...) start OUT of the list, exactly like Explorer shows it.
-static bool g_show_hidden = false;
 
 // The hamburger menu's labels are GENERATED from the command registry
 // (menu_label() below), so the shortcut column can never go stale when
@@ -1475,10 +1483,22 @@ static const int COL_MIN[3] = {48, 70, 80};   // Type: text + the star
 // or, when opened from the language chip, the name languages.
 static bool g_view_menu_lang = false;
 
+// The name language of the pane in g_app (the active pane, or the pane
+// being drawn while it is swapped in): its own pick, else the default.
+static int pane_name_lang(void) {
+    int k = g_app.name_lang - 1;
+    return (k >= 0 && k < TR_LANG_COUNT) ? k : g_name_lang;
+}
+
+static void session_mark_dirty(void);
+
+// Picks the ACTIVE pane's name language; every other pane keeps its own.
+// g_name_lang (always English) is the default for panes that never
+// picked one: new tabs and new panes.
 static void name_lang_set(int k) {
     if (k < 0 || k >= TR_LANG_COUNT) return;
-    g_name_lang = k;
-    settings_save();
+    g_app.name_lang = k + 1;
+    session_mark_dirty();
     set_status(k == TR_LANG_ORIGINAL ? "Names: original"
                                      : "Names shown in %s", TR_LANGS[k].name);
 }
@@ -1547,7 +1567,7 @@ typedef struct {
 } SetEnt;
 
 enum {                                  // entry ids (index into g_ents)
-    CMD_SET_OPEN = 0, CMD_QUIT, CMD_REFRESH, CMD_HIDDEN, CMD_ESCAPE,
+    CMD_SET_OPEN = 0, CMD_QUIT, CMD_REFRESH, CMD_ESCAPE,
     CMD_THEME, CMD_VIEW,
     CMD_VIEW_1, CMD_VIEW_2, CMD_VIEW_3, CMD_VIEW_4, CMD_VIEW_5,
     CMD_ZOOM, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_SCALE_UP, CMD_SCALE_DOWN,
@@ -1575,7 +1595,6 @@ enum {                                  // entry ids (index into g_ents)
     CMD_COUNT
 };
 
-static void set_hidden_apply(bool v);
 // Sidebar shown (Settings / Ctrl+S / the top-left panel button) and its
 // slide animation (0 = hidden, 1 = shown; eased every frame).
 static bool  g_opt_sidebar = true;
@@ -1628,13 +1647,6 @@ static SetEnt g_ents[CMD_COUNT] = {
         .cat=SCAT_GENERAL, .kind=EK_ACTION,
         .key=VK_F5, .dkey=VK_F5,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_HIDDEN] = { .id="hidden", .name="Hidden files",
-        .desc="ON = also show hidden and system items (like $Recycle.Bin) in every folder.",
-        .how="Or the hamburger menu -> Hidden files.",
-        .cat=SCAT_GENERAL, .kind=EK_OPTION,
-        .key='H', .mods=M_CTRL, .dkey='H', .dmods=M_CTRL,
-        .rebindable=true, .has_sw=true, .key_gated=false,
-        .var=&g_show_hidden, .dval=false, .apply=set_hidden_apply },
     [CMD_ESCAPE] = { .id="escape", .name="Cancel / close",
         .desc="Escape closes the topmost menu, panel or text field.",
         .how="With nothing open it does nothing - Escape never quits.",
@@ -2100,7 +2112,7 @@ static SetEnt g_ents[CMD_COUNT] = {
 enum { MENU_MAX_ITEMS = MENU_MAX };
 static const int MENU_CMD[MENU_MAX] = {
     CMD_SET_OPEN,
-    CMD_NEW_TAB, CMD_BOOKMARK, CMD_REFRESH, CMD_HIDDEN,
+    CMD_NEW_TAB, CMD_BOOKMARK, CMD_REFRESH,
     CMD_HOME, CMD_SPLIT, CMD_CLOSE_PANE, CMD_QUIT,
 };
 
@@ -2402,10 +2414,8 @@ static void settings_save(void) {
     // The ACTIVE pane's widths: the next start begins with the layout the
     // user last set up.
     fprintf(f, "cols\t%d\t%d\t%d\n", col_w_of(0), col_w_of(1), col_w_of(2));
-    // Name language (bottom bar language chip): own line, like palette.
-    fprintf(f, "name_lang\t%s\t0\t1\n",
-            g_name_lang == TR_LANG_ORIGINAL ? "orig"
-                                            : TR_LANGS[g_name_lang].code);
+    // Name language: no longer a setting.  Each pane keeps its own in
+    // the session file; every new tab and pane starts in English.
     // Sidebar bookmarks, one line each - same "own prefix" trick as
     // ui_scale: the generic id/key/mods/val loop above never sees them,
     // and older builds just skip the unknown "bm" line.
@@ -2458,18 +2468,11 @@ static void settings_load(void) {
             }
             continue;
         }
-        // Name language: "name_lang<TAB>code".  An unknown code keeps the
-        // default (English); "orig" = original names.
-        if (strncmp(line, "name_lang\t", 10) == 0) {
-            char code[16];
-            snprintf(code, sizeof code, "%s", line + 10);
-            char* t = strchr(code, '\t');
-            if (t) *t = '\0';
-            if (strcmp(code, "orig") == 0) g_name_lang = TR_LANG_ORIGINAL;
-            for (int k = 1; k < TR_LANG_COUNT; k++)
-                if (strcmp(TR_LANGS[k].code, code) == 0) g_name_lang = k;
-            continue;
-        }
+        // Old builds saved ONE name language for the whole app
+        // ("name_lang<TAB>code").  It is skipped: the language is per pane
+        // now and a new tab or pane always starts in English, so an old
+        // global pick must not leak into every new tab.
+        if (strncmp(line, "name_lang\t", 10) == 0) continue;
         // Interface Scaling: its own line, parsed here so the entry
         // table's boolean rules never see it.  Out of range or malformed
         // keeps the default (100%) instead of guessing.
@@ -2627,9 +2630,7 @@ static void settings_init(void) {
             else settings_set_path(NULL);
         } else settings_set_path(NULL);
     }
-    // Let every option publish its loaded value (theme palette, hidden
-    // listing); at init the current folder is still empty, so the hidden
-    // apply skips its reload until the first navigation.
+    // Let every option publish its loaded value (theme palette, ...).
     for (int i = 0; i < CMD_COUNT; i++) {
         const SetEnt* e = &g_ents[i];
         if (e->kind == EK_OPTION && e->apply && e->var) e->apply(*e->var);
@@ -2925,7 +2926,7 @@ static void srow_activate(int id) {
         settings_save();
     } else if (id == SROW_LANG) {
         g_set_dd_open = !g_set_dd_open;
-        g_set_dd_sel = g_name_lang;
+        g_set_dd_sel = pane_name_lang();
     }
 }
 
@@ -6302,6 +6303,15 @@ static void tbmp_clear(void) {
 #define TC_RMAX 64           // finished jobs waiting for the UI thread
 #define TC_DISK_MAX 4000     // .bmp files kept in the cache folder...
 #define TC_DISK_KEEP 3000    // ...trimmed back to this at startup
+// Size cap of the cache folder: above TC_DISK_BYTES_MAX the least recently
+// USED thumbnails are deleted until it is back to TC_DISK_BYTES_KEEP (the
+// gap keeps it from trimming on every start).  Checked at startup and
+// again every TC_DISK_RECHECK bytes written during a session.  Only
+// NovaFile's own .bmp copies are deleted; a deleted one is rebuilt the
+// next time its folder is shown.
+#define TC_DISK_BYTES_MAX  (300ull << 20)
+#define TC_DISK_BYTES_KEEP (250ull << 20)
+#define TC_DISK_RECHECK    (64 << 20)
 
 typedef struct {
     char path[1104];
@@ -6409,7 +6419,13 @@ static void tc_disk_init(void) {
 // Trim the OLDEST files when the folder grows past TC_DISK_MAX: a long
 // Downloads history would otherwise grow without bound. (App's OWN
 // folder - user files are never touched; read-only about those.)
-typedef struct { FILETIME t; char name[MAX_PATH]; } TcFile;
+typedef struct {
+    FILETIME t;
+    unsigned long long bytes;
+    char name[MAX_PATH];
+} TcFile;
+static volatile LONG g_tc_sweeping = 0;   // one sweep at a time
+static volatile LONG g_tc_written = 0;    // bytes put since the last sweep
 static int tc_cmp_time(const void* a, const void* b) {
     const TcFile* x = (const TcFile*)a;
     const TcFile* y = (const TcFile*)b;
@@ -6419,42 +6435,83 @@ static int tc_cmp_time(const void* a, const void* b) {
         return (x->t.dwLowDateTime < y->t.dwLowDateTime) ? -1 : 1;
     return 0;
 }
+// Trims the cache folder by file count AND by size, oldest first.  A
+// thumbnail's write time is refreshed whenever it is used (tc_disk_load),
+// so "oldest" means least recently used.
 static void tc_disk_sweep(void) {
     if (!g_tc_dir_ok) return;
+    if (InterlockedCompareExchange(&g_tc_sweeping, 1, 0) != 0) return;
     char pat[MAX_PATH + 8];
     snprintf(pat, sizeof(pat), "%s\\*.bmp", g_tc_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) { InterlockedExchange(&g_tc_sweeping, 0); return; }
     int n = 0;
+    unsigned long long total = 0;
     do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) n++;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        n++;
+        total += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
     } while (FindNextFileA(h, &fd));
     FindClose(h);
-    if (n <= TC_DISK_MAX) return;
+    if (n <= TC_DISK_MAX && total <= TC_DISK_BYTES_MAX) {
+        InterlockedExchange(&g_tc_sweeping, 0);
+        return;
+    }
 
     TcFile* arr = (TcFile*)malloc(sizeof(TcFile) * (size_t)n);
-    if (!arr) return;
+    if (!arr) { InterlockedExchange(&g_tc_sweeping, 0); return; }
     int got = 0;
+    total = 0;
     h = FindFirstFileA(pat, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
             if (got >= n) break;
             arr[got].t = fd.ftLastWriteTime;
+            arr[got].bytes = ((unsigned long long)fd.nFileSizeHigh << 32) |
+                             fd.nFileSizeLow;
+            total += arr[got].bytes;
             snprintf(arr[got].name, sizeof(arr[got].name), "%s", fd.cFileName);
             got++;
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
     qsort(arr, (size_t)got, sizeof(TcFile), tc_cmp_time);
-    int kill = got - TC_DISK_KEEP;
-    for (int i = 0; i < kill; i++) {
+    int left = got;
+    bool over_n = got > TC_DISK_MAX, over_b = total > TC_DISK_BYTES_MAX;
+    for (int i = 0; i < got; i++) {
+        bool need = (over_n && left > TC_DISK_KEEP) ||
+                    (over_b && total > TC_DISK_BYTES_KEEP);
+        if (!need) break;
         char f[MAX_PATH + 8];
         snprintf(f, sizeof(f), "%s\\%s", g_tc_dir, arr[i].name);
-        DeleteFileA(f);
+        if (DeleteFileA(f)) {
+            total -= arr[i].bytes;
+            left--;
+        }
     }
     free(arr);
+    InterlockedExchange(&g_tc_written, 0);
+    InterlockedExchange(&g_tc_sweeping, 0);
+}
+
+// Cache folder size in bytes (selftest).
+static unsigned long long tc_disk_bytes(void) {
+    if (!g_tc_dir_ok) return 0;
+    char pat[MAX_PATH + 8];
+    snprintf(pat, sizeof(pat), "%s\\*.bmp", g_tc_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    unsigned long long total = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            total += ((unsigned long long)fd.nFileSizeHigh << 32) |
+                     fd.nFileSizeLow;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return total;
 }
 
 static bool tc_disk_has(unsigned long long id) {
@@ -6476,6 +6533,17 @@ static HBITMAP tc_disk_load(unsigned long long id) {
         bm.bmHeight < 8 || bm.bmWidth > 4096 || bm.bmHeight > 4096) {
         DeleteObject(hbm);                       // truncated/corrupt
         return NULL;
+    }
+    // Mark it as just used, so the size trim deletes it last.
+    HANDLE hf = CreateFileA(f, FILE_WRITE_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        SetFileTime(hf, NULL, NULL, &now);
+        CloseHandle(hf);
     }
     return hbm;
 }
@@ -6536,6 +6604,11 @@ static void tc_disk_put(unsigned long long id, HBITMAP hbm) {
     CloseHandle(hf);
     MoveFileExA(tmp, f, MOVEFILE_REPLACE_EXISTING);   // no half files
     free(bits);
+    // A long session can fill the cache too: re-check the size cap after
+    // every TC_DISK_RECHECK bytes written, not only at startup.
+    LONG add = (LONG)(bytes + sizeof(bf) + sizeof(bi));
+    if (InterlockedExchangeAdd(&g_tc_written, add) + add >= TC_DISK_RECHECK)
+        tc_disk_sweep();
 }
 
 static HBITMAP tc_disk_lookup(const char* path, int w, int h) {
@@ -8697,10 +8770,10 @@ static int pane_count(Pane* p);
 static RectI pane_body_rect(const Pane* p);       // below (panes)
 
 // ---- per-pane bottom bar ------------------------------------------------
-// Every pane owns a bar along the bottom of its body: counts, the Hidden
-// toggle and the [view > | zoom%] control, all for THAT pane.  The bar is
-// laid out right to left and is responsive: as the pane narrows, the count
-// text shrinks then disappears, the Hidden toggle goes next, and the view
+// Every pane owns a bar along the bottom of its body: counts, the name
+// language chip and the [view > | zoom%] control, all for THAT pane.  The
+// bar is laid out right to left and is responsive: as the pane narrows, the
+// count text shrinks then disappears, the language chip goes next, and the view
 // name gives up width before the zoom % does - nothing ever overlaps or
 // spills past the pane's edge.
 static RectI pane_status_rect(const Pane* p) {
@@ -8733,16 +8806,9 @@ static void status_metrics(Layout* L, RectI bar) {
     L->zoom_lbl = (RectI){x + nw, by, zw, bh};
     L->view_name_w = nw;
 
-    // Hidden toggle: only while there is comfortable room for it.
-    if (x - gap - SC(56) >= left) {
-        x -= gap + SC(56);
-        L->hidden_btn = (RectI){x, by, SC(56), bh};
-    } else {
-        L->hidden_btn = (RectI){x, by, 0, 0};
-    }
-
-    // Name-language chip ("EN" / "Orig"): left of Hidden, when it fits.
-    if (L->hidden_btn.w > 0 && x - gap - SC(44) >= left) {
+    // Name-language chip ("EN" / "Orig"): left of the view button, when
+    // there is comfortable room for it.
+    if (x - gap - SC(44) >= left) {
         x -= gap + SC(44);
         L->lang_btn = (RectI){x, by, SC(44), bh};
     } else {
@@ -11804,11 +11870,12 @@ static const char* tts_row_query(int vi);
 // is translated.  Until the translation has arrived the real name shows.
 static const char* entry_label(const DirEntry* e, char* buf, size_t cap) {
     const char* nm = e->name;
-    if (g_name_lang == TR_LANG_ORIGINAL || !nm || !nm[0]) return nm;
+    int lang = pane_name_lang();
+    if (lang == TR_LANG_ORIGINAL || !nm || !nm[0]) return nm;
     const char* dot = e->is_directory ? NULL : strrchr(nm, '.');
     if (dot == nm) dot = NULL;                 // ".gitignore": no stem
     if (!dot) {
-        const char* t = tr_get(nm, g_name_lang);
+        const char* t = tr_get(nm, lang);
         return t ? t : nm;
     }
     size_t sl = (size_t)(dot - nm);
@@ -11816,7 +11883,7 @@ static const char* entry_label(const DirEntry* e, char* buf, size_t cap) {
     if (sl >= sizeof stem) return nm;
     memcpy(stem, nm, sl);
     stem[sl] = '\0';
-    const char* t = tr_get(stem, g_name_lang);
+    const char* t = tr_get(stem, lang);
     if (!t) return nm;
     snprintf(buf, cap, "%s%s", t, dot);
     return buf;
@@ -12720,7 +12787,7 @@ static int y_for_zoom(const Layout* L, float z) {
     return tr->y + tr->h - SC(6) - (int)(span * t + 0.5f);
 }
 
-// Bottom bar: [filter ...]    (middle stays empty)    [counts][Hidden]
+// Bottom bar: [filter ...]    (middle stays empty)    [counts][EN]
 //              [Details v | 150%]   <- ONE control, at the right corner
 static void draw_status(const Layout* L, const InputState* in, bool active) {
     fill(L->status.x, L->status.y, L->status.w, L->status_h, P->toolbar);
@@ -12733,7 +12800,7 @@ static void draw_status(const Layout* L, const InputState* in, bool active) {
 
     int y = L->status.y + (L->status_h - L->text_h) / 2;
 
-    // ---- right: folder / file / hidden counts. The left and middle of
+    // ---- right: folder / file counts. The left and middle of
     //      the bar are deliberately empty (the filter/search box lives in
     //      the toolbar); a transient message borrows the count slot
     //      for ~4 seconds and then the counts come back. ----
@@ -12763,11 +12830,6 @@ static void draw_status(const Layout* L, const InputState* in, bool active) {
             // narrow pane: the compact form instead of an ellipsis
             if ((int)measure_px(cnt, L->text_small) > L->count_lbl.w - SC(6))
                 snprintf(cnt, sizeof(cnt), "%u items", nfo + nfi);
-        }
-        if (g_hidden_total > 0) {
-            size_t used = strlen(cnt);
-            snprintf(cnt + used, sizeof(cnt) - used, " - %u hidden",
-                     g_hidden_total);
         }
         // Explorer's selection summary: "3 selected (12.4 MB)" - the size
         // counts the selected FILES (a folder's size needs a walk; the
@@ -12806,32 +12868,21 @@ static void draw_status(const Layout* L, const InputState* in, bool active) {
     // ---- name-language chip: which language names are shown in ----
     if (L->lang_btn.w > 0) {
         bool lh = inside(&L->lang_btn, in->x, in->y);
-        bool on = g_name_lang != TR_LANG_ORIGINAL;
+        bool on = pane_name_lang() != TR_LANG_ORIGINAL;
         rrect(L->lang_btn.x, L->lang_btn.y, L->lang_btn.w, L->lang_btn.h,
               L->radius,
               (lh || (active && g_app.view_menu_open && g_view_menu_lang))
                   ? P->btn_hover : P->btn,
               on ? P->accent : P->border, 1.0f);
-        text_centered_px(TR_LANGS[g_name_lang].tag, &L->lang_btn,
+        text_centered_px(TR_LANGS[pane_name_lang()].tag, &L->lang_btn,
                          L->text_small, on ? P->accent : (lh ? P->text : P->dim));
-    }
-
-    // ---- hidden toggle (sits just left of the corner control) ----
-    bool hov = inside(&L->hidden_btn, in->x, in->y);
-    if (L->hidden_btn.w > 0) {
-        rrect(L->hidden_btn.x, L->hidden_btn.y, L->hidden_btn.w,
-              L->hidden_btn.h, L->radius,
-              g_show_hidden ? P->selected : (hov ? P->btn_hover : P->btn),
-              g_show_hidden ? P->selected : P->border, 1.0f);
-        text_centered_px("Hidden", &L->hidden_btn, L->text_small,
-                         g_show_hidden ? P->paper : (hov ? P->text : P->dim));
     }
 
     // ---- Round 12: view menu + zoom % are ONE control in the corner:
     //      [view name > | 55%]. The plain button steps the view, the
     //      chevron still opens the list, the % half pops the slider
     //      (100% = the big "large icon" size; the slider starts at 15%). ----
-    hov = inside(&L->view_btn, in->x, in->y);
+    bool hov = inside(&L->view_btn, in->x, in->y);
     rrect(L->view_btn.x, L->view_btn.y, L->view_btn.w, L->view_btn.h,
           L->radius,
           (hov || (active && g_app.view_menu_open)) ? P->btn_hover : P->btn,
@@ -12865,7 +12916,7 @@ static void draw_lang_menu(const Layout* L, const InputState* in) {
           SC(8), P->panel, P->border, 1.0f);
     for (int i = 0; i < TR_LANG_COUNT && i < 16; i++) {
         const RectI* r = &L->lang_items[i];
-        bool cur = (i == g_name_lang);
+        bool cur = (i == pane_name_lang());
         if (cur) fill(r->x, r->y, r->w, r->h, P->row_hover);
         else if (inside(r, in->x, in->y))
             rrect(r->x, r->y, r->w, r->h, L->radius, P->btn_hover, COLOR_BLACK,
@@ -13557,7 +13608,7 @@ static void draw_settings(const Layout* L, const InputState* in) {
             RectI dd = {cxr - SC(150), cy, SC(150), ch};
             s_set_chip[v] = dd;
             lang_chip = dd;
-            set_draw_dropdown(L, &dd, TR_LANGS[g_name_lang].name,
+            set_draw_dropdown(L, &dd, TR_LANGS[pane_name_lang()].name,
                               g_set_dd_open, in);
             cxr = dd.x - SC(8);
         } else if (id == SROW_SCALE) {
@@ -13715,7 +13766,7 @@ static void draw_settings(const Layout* L, const InputState* in) {
         for (int i = 0; i < n; i++) {
             RectI it = {px + SC(4), py + SC(4) + i * ih, pw - SC(8), ih};
             s_set_dd_item[i] = it;
-            bool cur = (i == g_name_lang);
+            bool cur = (i == pane_name_lang());
             bool hv = inside(&it, in->x, in->y);
             if (hv || i == g_set_dd_sel)
                 rrect(it.x, it.y, it.w, it.h, SC(4), P->btn_hover,
@@ -14238,6 +14289,7 @@ static FolderView folder_view_from_app(void);
 static void app_push_folder(const FolderView* fv);
 static void pane_sync_active(void);
 static void activate_pane(Pane* p);
+static void pane_wake_tree(Pane* p);
 static void render_pane_tree(Pane* p, RectI content, const Layout* win);
 static void draw_search_popup(const Layout* L, const InputState* in);
 static void draw_addr_popup(const Layout* L, const InputState* in);
@@ -14280,6 +14332,8 @@ static RectI pane_body_rect(const Pane* p);
 static void tile_hover_update(Pane* drag, int x, int y, bool tab_absorb);
 static void tile_hover_clear(void);
 static bool tab_strip_pt(const Layout* L, int x, int y);
+static bool overlay_owns_input(void);
+static bool overlay_covers(int x, int y);
 static void paint(void) {
     int w = 0, h = 0;
     platform_window_size(&w, &h);
@@ -14325,6 +14379,16 @@ static void paint(void) {
     // selftest: shell lookups during paint must stay 0).
     tc_drain();
 
+    // Only what is ON TOP reacts to the mouse.  While a popup (search,
+    // location bar) lies under the pointer, or a modal overlay (menus,
+    // settings, confirm, context menu, rename) is open, everything drawn
+    // behind it is painted as if the mouse were elsewhere: the folder
+    // rows, tabs and buttons under the popup no longer light up with it.
+    // The real position is put back before the overlays draw.
+    int mouse_x = in->x, mouse_y = in->y;
+    bool masked = overlay_owns_input() || overlay_covers(in->x, in->y);
+    if (masked) { in->x = -32000; in->y = -32000; }
+
     draw_toolbar(&L, in);
     draw_sidebar(&L, in);
 
@@ -14335,6 +14399,7 @@ static void paint(void) {
     g_paint_rp_ms = nova_now_ms() - t_rp;
     draw_splitters(g_pane_root);
     draw_drop_preview();
+    if (masked) { in->x = mouse_x; in->y = mouse_y; }   // overlays: real mouse
     draw_search_popup(&L, in);   // per-pane search overlay (above the list)
     draw_addr_popup(&L, in);     // location-bar overlay (same global anchor)
 
@@ -14618,37 +14683,16 @@ static DirEntry* make_pc_entries(size_t* count) {
     return arr;
 }
 
-// Explorer hides HIDDEN / SYSTEM items by default - without this the list
-// showed $Recycle.Bin, pagefile.sys and friends. Ctrl+H (or the status bar
-// toggle) brings them back. The counts for the bottom bar are collected
-// here: folders / files over EVERY entry, hidden over the filtered ones.
+// Every item is listed - hidden and system ones too (there is no Hidden
+// switch any more).  This only collects the bottom bar's folder / file
+// counts.
 static void filter_entries(DirEntry* arr, size_t* count) {
-    g_folder_count = g_file_count = g_hidden_total = 0;
+    g_folder_count = g_file_count = 0;
     if (!arr || !count) return;
-    size_t n = 0;
     for (size_t i = 0; i < *count; i++) {
-        uint32_t a = arr[i].attributes;
-        bool hide = (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
-        if (hide) g_hidden_total++;
         if (arr[i].is_directory) g_folder_count++;
         else g_file_count++;
-        if (hide && !g_show_hidden) continue;
-        arr[n++] = arr[i];
     }
-    *count = n;
-}
-
-// Same filter WITHOUT touching the counts - used when the tree splices
-// children into the row list (the totals belong to the folder, not the rows).
-static void filter_entries_quiet(DirEntry* arr, size_t* count) {
-    if (!arr || !count || g_show_hidden) return;
-    size_t n = 0;
-    for (size_t i = 0; i < *count; i++) {
-        uint32_t a = arr[i].attributes;
-        if (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
-        arr[n++] = arr[i];
-    }
-    *count = n;
 }
 
 // ------------------------------------------------------------
@@ -14806,9 +14850,6 @@ static void sug_read(void) {
     int k = 0;
     for (size_t i = 0; i < n && k < SUG_MAX; i++) {
         if (!e[i].is_directory) continue;        // subfolders / drives only
-        if (!g_show_hidden &&
-            (e[i].attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
-            continue;
         snprintf(g_sug[k].name, sizeof g_sug[k].name, "%s", e[i].name);
         snprintf(g_sug[k].path, sizeof g_sug[k].path, "%s", e[i].path);
         k++;
@@ -15025,7 +15066,6 @@ static bool tree_walk(DirEntry** arr, size_t* n, size_t* cap,
     size_t cn = 0;
     DirEntry* ch = g_app.platform->get_directory_entries(parent->path, &cn);
     if (!ch) return true;                          // unreadable: no children
-    filter_entries_quiet(ch, &cn);
     if (cn > 1) sort_entries(ch, cn);
     bool ok = true;
     for (size_t k = 0; k < cn && ok; k++) {
@@ -15307,8 +15347,7 @@ enum { SRCH_IDLE = 0, SRCH_RUN, SRCH_DONE };
 static int      g_srch_state = SRCH_IDLE;
 static DirEntry* g_srch_saved = NULL;     // real listing while results show
 static size_t   g_srch_saved_n = 0;
-static int      g_srch_saved_folders = 0, g_srch_saved_files = 0,
-                g_srch_saved_hidden = 0;
+static int      g_srch_saved_folders = 0, g_srch_saved_files = 0;
 static bool     g_srch_pending = false;   // Enter pressed while a scan ran
 static DWORD    g_srch_t0 = 0;
 
@@ -15871,7 +15910,6 @@ static void search_restore(void) {
     g_srch_saved_n = 0;
     g_folder_count = g_srch_saved_folders;
     g_file_count = g_srch_saved_files;
-    g_hidden_total = g_srch_saved_hidden;
     if (g_app.entries) {
         set_root(g_app.entries, g_app.count);
         rebuild_view();
@@ -15893,7 +15931,6 @@ static void srch_display(DirEntry* snap, size_t n) {
         g_srch_saved_n = g_app.count;
         g_srch_saved_folders = g_folder_count;
         g_srch_saved_files = g_file_count;
-        g_srch_saved_hidden = g_hidden_total;
     } else if (g_app.entries) {
         free(g_app.entries);                  // previous result snapshot
     }
@@ -16866,6 +16903,7 @@ static void ws_new(const char* path) {
     pane_sync_active();                    // outgoing workspace fully stored
     g_ws[g_ws_cur].root = g_pane_root;
     g_ws[g_ws_cur].active = g_active_pane;
+    g_ws[g_ws_cur].left_at = GetTickCount();
 
     Pane* fresh = (Pane*)calloc(1, sizeof(Pane));
     if (!fresh) return;
@@ -16901,9 +16939,11 @@ static void ws_switch(int i) {
     if (i < 0 || i >= g_ws_n || i == g_ws_cur) return;
     g_ws[g_ws_cur].root = g_pane_root;
     g_ws[g_ws_cur].active = g_active_pane;
+    g_ws[g_ws_cur].left_at = GetTickCount();
     g_ws_last = g_ws_cur;             // the tab we are leaving
     g_ws_cur = i;
     g_pane_root = g_ws[i].root;
+    pane_wake_tree(g_pane_root);           // a sleeping tab reads its folders
     activate_pane(g_ws[i].active);         // sync-out + push-in
     session_mark_dirty();
     printf("[ws] switch -> workspace %d/%d\n", i + 1, g_ws_n);
@@ -17066,6 +17106,7 @@ static bool ws_absorb_into(int src, Pane* T, int zone) {
     Pane* D = ws_root(src);                  // the tree being absorbed
     Pane* sact = ws_active(src);             // ... and its focused leaf
     if (!D || !sact || sact->kind != PN_LEAF) return false;
+    pane_wake_tree(D);                       // it joins the visible tab
 
     Pane* keep = g_active_pane;              // g_app currently borrows THIS
     if (!pane_apply_drop(D, T, zone)) return false;
@@ -17296,16 +17337,6 @@ static void set_view_mode(int m, bool apply_preset) {
     set_status("%s view", MODE_NAMES[m]);
 }
 
-// Theme / hidden-file SIDE EFFECTS: the option rows own the values
-// (the live theme / g_show_hidden) - these run when a value changes, from
-// any direction (shortcut, menu, Settings switch, settings load).
-static void set_hidden_apply(bool v) {
-    // At application start the current folder is still empty - the first
-    // load_dir() below init picks the value up by itself.
-    if (g_app.current_path[0]) load_dir(g_app.current_path);
-    set_status(v ? "Hidden files: shown" : "Hidden files: hidden");
-}
-
 // Wrappers kept for the menu, the shortcut chain and the selftest: both
 // flip the registry option, which persists and runs the apply above.
 // Ctrl+T / the hamburger entry / the settings button: step through the
@@ -17322,10 +17353,6 @@ static void theme_select(int idx) {
     settings_save();
 }
 
-static void toggle_hidden(void) {
-    opt_set(CMD_HIDDEN, !g_show_hidden);
-}
-
 // Hamburger menu actions (order matches MENU_CMD / menu_label()).
 static void run_menu(int i) {
     g_app.menu_open = false;
@@ -17334,11 +17361,10 @@ static void run_menu(int i) {
         case 1: ws_new(g_app.current_path); break;   // duplicate the folder
         case 2: bookmark_current(); break;
         case 3: folder_refresh_keep(); set_status("Refreshed"); break;
-        case 4: toggle_hidden(); break;
-        case 5: navigate(platform_get_home_directory(), true); break;
-        case 6: pane_split_right(); break;
-        case 7: pane_close_active(); break;
-        case 8: g_app.running = false; break;
+        case 4: navigate(platform_get_home_directory(), true); break;
+        case 5: pane_split_right(); break;
+        case 6: pane_close_active(); break;
+        case 7: g_app.running = false; break;
         default: break;
     }
 }
@@ -19334,11 +19360,11 @@ static void handle_keys(InputState* in, const Layout* L) {
     if (cmd_hit(in, CMD_SCALE_DOWN)) { ui_scale_step(-10); return; }
     // An ON/OFF option the user gave a key in Settings (thumbnails, Alt
     // gesture, pane follows mouse, search options, ...): the key flips it.
-    // The sidebar, hidden files and the wheel have their own handlers.
+    // The sidebar and the wheel have their own handlers.
     for (int i = 0; i < CMD_COUNT; i++) {
         const SetEnt* oe = &g_ents[i];
         if (oe->kind != EK_OPTION || !oe->var || oe->key_gated ||
-            i == CMD_SIDEBAR || i == CMD_HIDDEN || i == CMD_WHEEL)
+            i == CMD_SIDEBAR || i == CMD_WHEEL)
             continue;
         if (!cmd_hit(in, i)) continue;
         opt_set(i, !*oe->var);
@@ -19385,8 +19411,6 @@ static void handle_keys(InputState* in, const Layout* L) {
         g_search_popup_pane = g_active_pane;   // exactly like clicking it
     } else if (cmd_hit(in, CMD_BOOKMARK)) {
         bookmark_current();
-    } else if (cmd_hit(in, CMD_HIDDEN)) {
-        toggle_hidden();
     } else if (cmd_hit(in, CMD_SPLIT)) {
         pane_split_right();
     } else if (cmd_hit(in, CMD_CLOSE_PANE)) {
@@ -22587,10 +22611,6 @@ static void handle_mouse(const Layout* L, InputState* in) {
         blur_fields();
 
         // right side buttons
-        if (L->hidden_btn.w > 0 && inside(&L->hidden_btn, in->x, in->y)) {
-            toggle_hidden();
-            return;
-        }
         if (L->lang_btn.w > 0 && inside(&L->lang_btn, in->x, in->y)) {
             g_view_menu_lang = true;              // the name-language list
             g_app.view_menu_open = true;
@@ -23122,6 +23142,7 @@ static bool g_smoke = false;
 // Re-read a BACKGROUND pane's folder in place, keeping the item it had
 // selected and its scroll position.  A failed read keeps the old listing.
 static void pane_load_restored(Pane* p);
+static void pane_wake_tree(Pane* p);
 static void pane_reload_bg(Pane* p) {
     FolderView* f = &p->folder;
     char sel_path[1024] = "";
@@ -23170,6 +23191,7 @@ static void fw_collect(Pane* p) {
     const char* path = (p == g_active_pane) ? g_app.current_path
                                             : p->folder.current_path;
     if (!path[0] || is_this_pc(path)) return;
+    if (p != g_active_pane && p->folder.asleep) return;   // read on wake
     if (p != g_active_pane && p->folder.load_state == LOAD_ERROR) return;
     if (p == g_active_pane && g_app.load_state == LOAD_ERROR) return;
     for (int i = 0; i < g_fw_n; i++)
@@ -23197,7 +23219,8 @@ static void fw_reload_bg(Pane* p, const char* path) {
         return;
     }
     if (p == g_active_pane || p->folder.view_mode == MODE_TREE ||
-        p->folder.search_buf[0] || _stricmp(p->folder.current_path, path) != 0)
+        p->folder.asleep || p->folder.search_buf[0] ||
+        _stricmp(p->folder.current_path, path) != 0)
         return;
     pane_reload_bg(p);
 }
@@ -23613,7 +23636,13 @@ static bool session_write_tree(FILE* f, Pane* p, int depth, int* nodes,
         const char* path = p->folder.current_path;
         if (!path[0]) path = platform_get_home_directory();
         (*sp)++;
-        return fprintf(f, "L %s\n", path) > 0;
+        if (fprintf(f, "L %s\n", path) <= 0) return false;
+        // The pane's own name language rides right after its leaf line.
+        int nl = p->folder.name_lang - 1;
+        if (nl >= 0 && nl < TR_LANG_COUNT)
+            return fprintf(f, "G %s\n", nl == TR_LANG_ORIGINAL
+                                           ? "orig" : TR_LANGS[nl].code) > 0;
+        return true;
     }
     if (p->kind != PN_SPLIT_V && p->kind != PN_SPLIT_H) return false;
     float r = p->ratio;
@@ -23780,8 +23809,7 @@ static void pane_load_restored(Pane* p) {
     // (bottom-bar counts, sort key/direction): run them for THIS pane and
     // put the active pane's values back, so a background load can never
     // overwrite the counts the active pane shows or sort with its order.
-    unsigned keep_fo = g_folder_count, keep_fi = g_file_count,
-             keep_hi = g_hidden_total;
+    unsigned keep_fo = g_folder_count, keep_fi = g_file_count;
     int keep_sk = g_sort_key, keep_sd = g_sort_dir;
     if (p->folder.sort_dir == 0) {                  // never sorted: defaults
         p->folder.sort_key = SORT_NAME;
@@ -23793,10 +23821,8 @@ static void pane_load_restored(Pane* p) {
     if (count > 1) sort_entries(entries, count);
     p->folder.folder_count = g_folder_count;
     p->folder.file_count = g_file_count;
-    p->folder.hidden_total = g_hidden_total;
     g_folder_count = keep_fo;
     g_file_count = keep_fi;
-    g_hidden_total = keep_hi;
     g_sort_key = keep_sk;
     g_sort_dir = keep_sd;
     for (size_t i = 0; i < count; i++) {            // fresh cache memos
@@ -23829,7 +23855,8 @@ static int pane_retry_failed(Pane* p) {
     if (!p) return 0;
     if (p->kind != PN_LEAF)
         return pane_retry_failed(p->left) + pane_retry_failed(p->right);
-    if (p == g_active_pane || p->folder.entries || !p->folder.current_path[0])
+    if (p == g_active_pane || p->folder.entries || p->folder.asleep ||
+        !p->folder.current_path[0])
         return 0;
     pane_load_restored(p);
     return p->folder.entries ? 0 : 1;           // still failing?
@@ -23853,6 +23880,96 @@ static void pane_load_tree_restored(Pane* p) {
     if (p->kind == PN_LEAF) { pane_load_restored(p); return; }
     pane_load_tree_restored(p->left);
     pane_load_tree_restored(p->right);
+}
+
+// ---- sleeping tabs ---------------------------------------------------
+// (pane_mark_asleep: a restored, never-read pane starts asleep.)
+// Many tabs x many panes used to keep EVERY folder listing in memory (a
+// big folder is several MB) and every background pane re-read its folder
+// on each change notice, also in tabs nobody looked at - 20 tabs of 4
+// panes held ~600 MB and kept the disk and CPU busy.  Now a background
+// tab falls asleep: its listings are freed (path, view, sort, zoom,
+// scroll and selection stay) and it is read again the moment it is shown.
+// Reading a folder takes milliseconds, so waking is not noticeable.
+#define TAB_SLEEP_MS     (90 * 1000)   // a background tab sleeps after this
+#define TAB_AWAKE_MAX    2             // ... or at once beyond this many
+
+static void pane_mark_asleep(Pane* p) {
+    if (!p) return;
+    if (p->kind != PN_LEAF) {
+        pane_mark_asleep(p->left);
+        pane_mark_asleep(p->right);
+        return;
+    }
+    if (p == g_active_pane || p->folder.entries) return;
+    p->folder.asleep = true;
+    p->folder.sleep_n = 0;
+}
+
+static void pane_sleep_tree(Pane* p) {
+    if (!p) return;
+    if (p->kind != PN_LEAF) {
+        pane_sleep_tree(p->left);
+        pane_sleep_tree(p->right);
+        return;
+    }
+    FolderView* f = &p->folder;
+    // A filtered or tree listing is not a plain re-read of the folder:
+    // those panes stay awake (they are rare).
+    if (p == g_active_pane || f->asleep || !f->entries ||
+        f->view_mode == MODE_TREE || f->search_buf[0])
+        return;
+    f->sleep_n = (unsigned)f->count;
+    free(f->entries);
+    free(f->view);
+    f->entries = NULL;
+    f->view = NULL;
+    f->count = 0;
+    f->view_count = 0;
+    f->asleep = true;
+}
+
+static void pane_wake_tree(Pane* p) {
+    if (!p) return;
+    if (p->kind != PN_LEAF) {
+        pane_wake_tree(p->left);
+        pane_wake_tree(p->right);
+        return;
+    }
+    FolderView* f = &p->folder;
+    if (!f->asleep) return;
+    f->asleep = false;
+    int scroll = f->scroll, sel = f->selected;
+    unsigned bits[SEL_MAX / 32];
+    memcpy(bits, f->sel_bits, sizeof bits);
+    pane_load_restored(p);              // resets selection + scroll
+    if (f->entries && f->count == f->sleep_n) {
+        f->selected = (sel >= 0 && (size_t)sel < f->view_count) ? sel : -1;
+        memcpy(f->sel_bits, bits, sizeof bits);
+    } else {
+        memset(f->sel_bits, 0, sizeof f->sel_bits);   // folder changed
+    }
+    f->scroll = (scroll >= 0 && (size_t)scroll < f->view_count) ? scroll : 0;
+}
+
+// Every ~2 s: background tabs left more than TAB_SLEEP_MS ago sleep, and
+// only the TAB_AWAKE_MAX most recently used background tabs stay awake.
+static void tab_sleep_pump(void) {
+    static DWORD next = 0;
+    DWORD now = GetTickCount();
+    if (next && (int)(now - next) < 0) return;
+    next = now + 2000;
+    for (int i = 0; i < g_ws_n; i++) {
+        if (i == g_ws_cur || !g_ws[i].root) continue;
+        int newer = 0;                  // background tabs used more recently
+        for (int k = 0; k < g_ws_n; k++)
+            if (k != g_ws_cur && k != i &&
+                (int)(g_ws[k].left_at - g_ws[i].left_at) > 0)
+                newer++;
+        if (newer >= TAB_AWAKE_MAX ||
+            now - g_ws[i].left_at > TAB_SLEEP_MS)
+            pane_sleep_tree(g_ws[i].root);
+    }
 }
 
 // Startup restore. Returns true when a snapshot was rebuilt; on false
@@ -23919,6 +24036,16 @@ static bool session_restore(void) {
             if (!any_tab || sw.sp >= SESS_MAX_DEPTH) { bad = true; break; }
             session_parse_leaf(&sw, line + 2);
             bad = sw.bad;
+            continue;
+        }
+        if (line[0] == 'G' && line[1] == ' ') {  // the last leaf's language
+            if (!any_tab || sw.sp <= 0) { bad = true; break; }
+            const char* code = line + 2;
+            int nl = -1;
+            if (strcmp(code, "orig") == 0) nl = TR_LANG_ORIGINAL;
+            for (int k = 1; k < TR_LANG_COUNT; k++)
+                if (strcmp(TR_LANGS[k].code, code) == 0) nl = k;
+            if (nl >= 0) sw.stack[sw.sp - 1]->folder.name_lang = nl + 1;
             continue;
         }
         if (line[0] == 'S' && line[1] == ' ') {
@@ -23996,9 +24123,16 @@ static bool session_restore(void) {
     // them.  Fill them now, visible tab first, and each pane independently:
     // a missing / denied / unplugged path marks ONLY that pane LOAD_ERROR
     // (never a fake empty folder) and never blocks the panes after it.
+    // Only the VISIBLE tab is read now; every other tab starts asleep
+    // and reads its folders when it is first shown (20 restored tabs no
+    // longer read 80 folders before the window answers).
     for (int i = 0; i < tn; i++) {
         Pane* rootp = (i == cur) ? g_pane_root : ws_root(i);
-        pane_load_tree_restored(rootp);
+        if (i == cur) pane_load_tree_restored(rootp);
+        else {
+            g_ws[i].left_at = GetTickCount() - TAB_SLEEP_MS;
+            pane_mark_asleep(rootp);
+        }
     }
     g_sess_restoring = false;
     g_sess_dirty = false;
@@ -27590,26 +27724,119 @@ static void run_selftest(void) {
         if (!deferred) printf("[selftest] FAIL: shell lookup ignored the budget\n");
     }
 
-    // Hidden / system items must stay out of the list (Explorer behaviour)
-    printf("[selftest] hidden files filtered...\n");
+    // Every item is listed: hidden / system ones are not filtered out.
+    printf("[selftest] hidden files listed...\n");
     {
         navigate(platform_get_home_directory(), true);
-        size_t shown = g_app.count, leaked = 0;
-        for (size_t i = 0; i < g_app.count; i++) {
-            uint32_t a = g_app.entries[i].attributes;
-            if (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) leaked++;
-        }
-        printf("[selftest] visible=%u leaked=%u (want 0)\n",
-               (unsigned)shown, (unsigned)leaked);
-        if (leaked > 0) printf("[selftest] FAIL: hidden/system item listed\n");
-        if (shown < 1) printf("[selftest] FAIL: filter emptied the folder\n");
+        size_t raw = 0;
+        DirEntry* all = g_app.platform->get_directory_entries(
+            platform_get_home_directory(), &raw);
+        free(all);
+        printf("[selftest] listed=%u on disk=%u\n",
+               (unsigned)g_app.count, (unsigned)raw);
+        if (g_app.count != raw)
+            printf("[selftest] FAIL: an item was filtered out\n");
+    }
 
-        toggle_hidden();                       // Ctrl+H brings them back
-        size_t all = g_app.count;
-        toggle_hidden();                       // and hides them again
-        printf("[selftest] Ctrl+H toggle: %u -> %u -> %u\n",
-               (unsigned)shown, (unsigned)all, (unsigned)g_app.count);
-        if (all < shown) printf("[selftest] FAIL: toggle lost items\n");
+    // The thumbnail cache folder stays under its size cap (startup sweep).
+    {
+        unsigned long long cb = tc_disk_bytes();
+        printf("[selftest] thumbnail cache %llu MB (cap %llu MB)\n",
+               cb >> 20, TC_DISK_BYTES_MAX >> 20);
+        if (cb > TC_DISK_BYTES_MAX + TC_DISK_RECHECK)
+            printf("[selftest] FAIL: thumbnail cache over its size cap\n");
+    }
+
+    // Sleeping tabs: a background tab's listing is freed and comes back
+    // whole (same items, scroll kept) the moment the tab is shown again.
+    printf("[selftest] sleeping tabs...\n");
+    {
+        while (g_ws_n > 1) ws_close(g_ws_n - 1);
+        while (pane_count(g_pane_root) > 1) pane_close_active();
+        navigate(platform_get_home_directory(), true);
+        size_t n0 = g_app.count;
+        g_app.scroll = n0 > 3 ? 2 : 0;
+        int sc0 = g_app.scroll;
+        ws_new("C:\\Windows");
+        Pane* r0 = g_ws[0].root;
+        pane_sleep_tree(r0);
+        bool slept = r0 && r0->kind == PN_LEAF && r0->folder.asleep &&
+                     !r0->folder.entries;
+        ws_switch(0);
+        bool woke = !g_active_pane->folder.asleep && g_app.entries &&
+                    g_app.count == n0 && g_app.scroll == sc0;
+        printf("[selftest] slept=%d woke=%d items %u -> %u scroll %d -> %d\n",
+               (int)slept, (int)woke, (unsigned)n0, (unsigned)g_app.count,
+               sc0, g_app.scroll);
+        if (!slept || !woke)
+            printf("[selftest] FAIL: sleeping tab did not wake intact\n");
+        while (g_ws_n > 1) ws_close(g_ws_n - 1);
+        g_app.scroll = 0;
+    }
+
+    // A name language picked in one pane changes ONLY that pane, and the
+    // session file carries it per pane.
+    printf("[selftest] name language per pane...\n");
+    {
+        while (pane_count(g_pane_root) > 1) pane_close_active();
+        g_app.name_lang = 0;
+        pane_split_right();
+        Pane* a = g_active_pane;
+        Pane* b = NULL;
+        if (g_pane_root && g_pane_root->kind != PN_LEAF)
+            b = (g_pane_root->left == a) ? g_pane_root->right
+                                         : g_pane_root->left;
+        bool ok = false;
+        if (a && b && b->kind == PN_LEAF) {
+            name_lang_set(2);                       // Urdu, this pane only
+            int la = pane_name_lang();
+            activate_pane(b);
+            int lb = pane_name_lang();
+            activate_pane(a);
+            int la2 = pane_name_lang();
+            bool saved = false;
+            if (g_opt_restore && g_sess_file[0]) {
+                session_save_now();
+                FILE* f = fopen(g_sess_file, "rb");
+                char line[1200];
+                int glines = 0;
+                while (f && fgets(line, sizeof line, f))
+                    if (strncmp(line, "G ur", 4) == 0) glines++;
+                if (f) fclose(f);
+                saved = (glines == 1);
+            } else {
+                saved = true;                       // no session file here
+            }
+            ok = la == 2 && lb == g_name_lang && la2 == 2 && saved;
+            printf("[selftest] picked=%s other=%s back=%s saved=%d -> %s\n",
+                   TR_LANGS[la].tag, TR_LANGS[lb].tag, TR_LANGS[la2].tag,
+                   (int)saved, ok ? "ok" : "FAILED");
+        }
+        if (!ok) printf("[selftest] FAIL: name language leaked across panes\n");
+        // A NEW pane split off an Urdu pane, and a NEW tab, start English.
+        {
+            while (pane_count(g_pane_root) > 1) pane_close_active();
+            name_lang_set(2);                       // this pane: Urdu
+            Pane* src = g_active_pane;
+            pane_split_right();
+            Pane* nw = pane_leaf_other(g_pane_root, src);
+            int lsplit = (nw && nw->kind == PN_LEAF)
+                             ? (nw->folder.name_lang - 1) : -9;
+            ws_new(NULL);
+            int ltab = pane_name_lang();
+            ws_switch(0);
+            int lback = pane_name_lang();
+            bool ok2 = lsplit < 0 && ltab == TR_LANG_ENGLISH && lback == 2;
+            printf("[selftest] new pane=%s new tab=%s old pane=%s -> %s\n",
+                   lsplit < 0 ? "EN" : TR_LANGS[lsplit].tag,
+                   TR_LANGS[ltab].tag, TR_LANGS[lback].tag,
+                   ok2 ? "ok" : "FAILED");
+            if (!ok2)
+                printf("[selftest] FAIL: new tab/pane inherited a language\n");
+            while (g_ws_n > 1) ws_close(g_ws_n - 1);
+        }
+        g_app.name_lang = 0;
+        while (pane_count(g_pane_root) > 1) pane_close_active();
     }
 
     printf("[selftest] zoom steps...\n");
@@ -27648,7 +27875,7 @@ static void run_selftest(void) {
                   (mid >= 1.5f - 0.06f && mid <= 1.5f + 0.06f) &&
                   (L.zoom_pop_track.h > 0) && (L.view_btn.w > 0) &&
                   (L.zoom_lbl.w > 0) && (L.count_lbl.w > 0) &&
-                  (L.hidden_btn.w > 0) && (L.search_field.w > 0);
+                  (L.lang_btn.w > 0) && (L.search_field.w > 0);
         printf("[selftest] zoom slider %d%%..%d%% mid=%d%% -> %s\n",
                zoom_percent(lo), zoom_percent(hi),
                zoom_percent(mid), ok ? "ok" : "FAILED");
@@ -27666,7 +27893,7 @@ static void run_selftest(void) {
                "counts end x=%d, view menu %d rows -> %s\n",
                L.search_field.x, L.search_field.x + L.search_field.w,
                L.search_field.y, L.addr_field.x + L.addr_field.w,
-               L.hidden_btn.x + L.hidden_btn.w, VIEW_MENU_MAX,
+               L.lang_btn.x + L.lang_btn.w, VIEW_MENU_MAX,
                split ? "ok" : "FAILED");
         if (!split) printf("[selftest] FAIL: toolbar/status bar layout\n");
     }
@@ -27863,7 +28090,6 @@ static void run_selftest(void) {
         int w = 0, h = 0;
         platform_window_size(&w, &h);
         int   saved_mode   = g_app.view_mode;
-        bool  saved_hidden = g_show_hidden;
 
         // hermetic: nothing else may swallow the click under test
         g_app.menu_open = false;
@@ -27879,7 +28105,6 @@ static void run_selftest(void) {
         while (pane_count(g_pane_root) > 1) pane_close_active();
         while (g_ws_n > 1) ws_close(g_ws_n - 1);   // baseline: 1 tab, 1 pane
 
-        g_show_hidden = true;                 // guarantee a file row exists
         set_view_mode(MODE_DETAILS, false);   // row based item_at()
         load_dir(platform_get_home_directory());
         g_app.scroll = 0;
@@ -28380,7 +28605,6 @@ static void run_selftest(void) {
 
         // restore the state everything after this expects
         while (g_ws_n > 1) ws_close(g_ws_n - 1);
-        g_show_hidden = saved_hidden;
         set_view_mode(saved_mode, false);
         load_dir(platform_get_home_directory());
         g_app.selected = (g_app.view_count > 0) ? 0 : -1;
@@ -28553,6 +28777,7 @@ static void run_selftest(void) {
                   "the active pane splits in place", &fails);
         if (g_pane_root && g_pane_root->kind == PN_SPLIT_H)
             g_pane_root->ratio = 0.33f;
+        name_lang_set(2);              // Urdu names in this ONE pane
         snprintf(g_ws[1].name, WS_NAME_MAX, "%s", "My Shots \xC3\xA9");
         g_ws[0].name[0] = '\0';
         session_save_now();
@@ -28592,6 +28817,13 @@ static void run_selftest(void) {
             st_expect(r2 && r2->kind == PN_SPLIT_H &&
                       r2->ratio > 0.30f && r2->ratio < 0.36f,
                       "the pane ratio survives the round-trip", &fails);
+            int ur = 0;
+            if (r2 && r2->kind != PN_LEAF)
+                ur = (r2->left->folder.name_lang == 3) +
+                     (r2->right->folder.name_lang == 3);
+            st_expect(ur == 1, "one pane's name language survives, only it",
+                      &fails);
+            g_app.name_lang = 0;
         }
 
         // --- corrupted / missing files never mutate the live state
@@ -30105,6 +30337,56 @@ static void run_selftest(void) {
                ok1 ? "ok" : "FAILED");
         if (!ok1) printf("[selftest] FAIL: search popup opens\n");
 
+        // (1b) the mouse over the open popup lights up ONLY the popup: the
+        //      folder row behind it (visible left of the popup) must not
+        //      show the hover colour.  Control: with the popup closed the
+        //      same row does light up, so the probe really sees hover.
+        if (ok1 && g_search_popup_open) {
+            int vm0 = g_app.view_mode;
+            g_app.view_mode = MODE_DETAILS;
+            g_app.selected = -1;
+            sel_clear();
+            Layout PL;
+            pane_input_build(&PL, &M);
+            RectI po = search_popup_rect();
+            InputState* rin = platform_get_input();
+            int sx = rin->x, sy = rin->y;
+            rin->x = po.x + po.w / 2;
+            // inside the popup, on a file row (below the column header)
+            rin->y = po.y + po.h - SC(3);
+            int row0 = PL.list.y + PL.list_head_h;
+            if (rin->y < row0 + 2) rin->y = row0 + 2;
+            int px = PL.list.x + SC(3);
+            Color c_on = {0}, c_off = {0};
+            bool got_on = px < po.x && paint_probe(px, rin->y, &c_on);
+            g_search_popup_open = false;
+            bool got_off = paint_probe(px, rin->y, &c_off);
+            g_search_popup_open = true;
+            rin->x = sx;
+            rin->y = sy;
+            g_app.view_mode = vm0;
+            const Color hc = P->row_hover;
+#define NEAR_HOVER(c) (fabsf((c).r - hc.r) < 0.02f && \
+                       fabsf((c).g - hc.g) < 0.02f && \
+                       fabsf((c).b - hc.b) < 0.02f)
+            if (!got_on || !got_off || !NEAR_HOVER(c_off)) {
+                printf("[selftest]   popup hover isolation: skipped "
+                       "(probe=%d/%d on=%.3f,%.3f,%.3f off=%.3f,%.3f,%.3f "
+                       "hover=%.3f,%.3f,%.3f px=%d y=%d list=%d,%d,%d,%d)\n",
+                       (int)got_on, (int)got_off, c_on.r, c_on.g, c_on.b,
+                       c_off.r, c_off.g, c_off.b, hc.r, hc.g, hc.b, px,
+                       po.y + po.h / 2, PL.list.x, PL.list.y, PL.list.w,
+                       PL.list.h);
+            } else {
+                bool iso = !NEAR_HOVER(c_on);
+                printf("[selftest]   hover under the popup stays dark: %s\n",
+                       iso ? "ok" : "FAILED");
+                if (!iso)
+                    printf("[selftest] FAIL: background hovers under popup\n");
+            }
+#undef NEAR_HOVER
+        }
+
         // (2) typing in the popup drives the REAL search of THIS pane
         {
             Layout paneL;
@@ -30557,8 +30839,6 @@ static void run_selftest(void) {
 
         // ---- (A) a FOLDER press+drag must never start a pane drag ----
         {
-            bool saved_hidden = g_show_hidden;
-            g_show_hidden = true;                  // guarantee a file list
             set_view_mode(MODE_DETAILS, false);
             load_dir(home);
             g_app.scroll = 0;
@@ -30592,7 +30872,6 @@ static void run_selftest(void) {
                 printf("[selftest]   folder row: none found (skipped)\n");
             }
             if (!ok) printf("[selftest] FAIL: folder drag must not tile\n");
-            g_show_hidden = saved_hidden;
         }
 
         // ---- (B) workspaces are independent; a new one starts clean ----
@@ -34556,9 +34835,9 @@ static FolderView folder_view_from_app(void) {
     fv.addr_focused = g_app.addr_focused;
     fv.zoom = g_app.zoom;              // per-pane icon size (live value)
     memcpy(fv.col_w, g_app.col_w, sizeof(fv.col_w));   // per-pane columns
+    fv.name_lang = g_app.name_lang;    // per-pane name language
     fv.folder_count = g_folder_count;
     fv.file_count = g_file_count;
-    fv.hidden_total = g_hidden_total;
     fv.entries = g_app.entries;
     return fv;
 }
@@ -34598,9 +34877,9 @@ static void app_push_folder(const FolderView* fv) {
     // real activation (activate_pane) re-syncs g_zoom.
     g_app.zoom = (fv->zoom > 0.01f) ? fv->zoom : 0.6f;
     memcpy(g_app.col_w, fv->col_w, sizeof(g_app.col_w));
+    g_app.name_lang = fv->name_lang;
     g_folder_count = fv->folder_count;
     g_file_count = fv->file_count;
-    g_hidden_total = fv->hidden_total;
     // NOTE: the theme (light) is deliberately NOT pushed: it is global,
     // and a pane that stored an older value would flip the palette on
     // every pane switch. The sort mirrors cmp_entry reads are pushed.
@@ -34749,6 +35028,9 @@ static Pane* pane_clone(const FolderView* fv) {
     // unfocused instead of showing a stale blue address/search box.
     p->folder.search_focused = false;
     p->folder.addr_focused = false;
+    // ... nor its name language: a new pane starts in English and only
+    // changes when the user picks a language in it.
+    p->folder.name_lang = 0;
     p->folder.entries = NULL;
     p->folder.view = NULL;
     if (fv->entries && fv->count > 0) {
@@ -35916,6 +36198,7 @@ static void app_run(bool selftest) {
         // and it can never re-walk a folder that did not change.
         sug_pump();
         if (!selftest) session_tick();  // debounced workspace snapshot
+        if (!selftest) tab_sleep_pump(); // free listings of unused tabs
         // Look for a new release again every 30 minutes while NovaFile
         // stays open (the start-up check covers a fresh launch), so a
         // running app shows the "Update available" card soon after a

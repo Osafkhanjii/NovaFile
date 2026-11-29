@@ -2,8 +2,10 @@
 // See include/translate.h for the contract.
 //
 // Threading: the UI thread calls tr_get() (lookup + enqueue, never blocks
-// on the network); one worker thread batches the queued names, fetches
-// them over HTTPS and stores the results.  One critical section guards the
+// on the network); TR_WORKERS worker threads each take a batch of queued
+// names (newest request first, so the rows on screen come before names
+// queued for a folder the user already left), fetch it over one shared,
+// kept-alive HTTPS connection and store the results.  One critical section guards the
 // table; entries are allocated once and never freed or moved, so a value
 // pointer handed to the UI stays valid for the whole run.
 //
@@ -58,10 +60,17 @@ static HANDLE g_evt = NULL;
 static void (*g_wake)(void) = NULL;
 static volatile LONG g_gen = 0;
 static char g_cache_path[1024] = "";
+static CRITICAL_SECTION g_file_cs;   // cache_append from several workers
+static int g_pending = 0;            // entries in TS_PENDING (under g_cs)
+// One WinHTTP session + connection for every request: WinHTTP keeps the
+// TLS connection alive between requests, so a batch no longer pays a new
+// DNS lookup + TLS handshake (which cost more than the translation).
+static HINTERNET g_ses = NULL, g_con = NULL;
 
 #define TR_RETRY_MS  (2 * 60 * 1000)   // a failed fetch is retried after 2 min
-#define TR_BATCH_MAX 40                // names per request
-#define TR_BATCH_URL 3000              // encoded query bytes per request
+#define TR_BATCH_MAX 80                // names per request
+#define TR_BATCH_URL 6000              // encoded query bytes per request
+#define TR_WORKERS   6                 // requests in flight at once
 
 // ---- table ---------------------------------------------------------------
 static unsigned tr_hash(int lang, const char* s) {
@@ -156,12 +165,15 @@ static void cache_load(void) {
 
 static void cache_append(TrEnt** done, int n) {
     if (!g_cache_path[0] || n <= 0) return;
+    EnterCriticalSection(&g_file_cs);
     FILE* f = fopen(g_cache_path, "ab");
-    if (!f) return;
-    for (int i = 0; i < n; i++)
-        fprintf(f, "%s\t%s\t%s\n", TR_LANGS[done[i]->lang].code,
-                done[i]->text, done[i]->value);
-    fclose(f);
+    if (f) {
+        for (int i = 0; i < n; i++)
+            fprintf(f, "%s\t%s\t%s\n", TR_LANGS[done[i]->lang].code,
+                    done[i]->text, done[i]->value);
+        fclose(f);
+    }
+    LeaveCriticalSection(&g_file_cs);
 }
 
 // ---- HTTPS ---------------------------------------------------------------
@@ -195,16 +207,9 @@ static char* https_get(const char* path) {
     char* body = NULL;
     size_t len = 0, cap = 0;
     bool ok = false;
-    HINTERNET ses = NULL, con = NULL, req = NULL;
-    ses = WinHttpOpen(L"NovaFile", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (ses) {
-        WinHttpSetTimeouts(ses, 5000, 8000, 8000, 10000);
-        con = WinHttpConnect(ses, L"translate.googleapis.com",
-                             INTERNET_DEFAULT_HTTPS_PORT, 0);
-    }
-    if (con)
-        req = WinHttpOpenRequest(con, L"GET", wpath, NULL, WINHTTP_NO_REFERER,
+    HINTERNET req = NULL;
+    if (g_con)
+        req = WinHttpOpenRequest(g_con, L"GET", wpath, NULL, WINHTTP_NO_REFERER,
                                  WINHTTP_DEFAULT_ACCEPT_TYPES,
                                  WINHTTP_FLAG_SECURE);
     if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -237,8 +242,6 @@ static char* https_get(const char* path) {
         }
     }
     if (req) WinHttpCloseHandle(req);
-    if (con) WinHttpCloseHandle(con);
-    if (ses) WinHttpCloseHandle(ses);
     free(wpath);
     if (!ok || !body) { free(body); return NULL; }
     body[len] = 0;
@@ -445,8 +448,12 @@ static DWORD WINAPI tr_worker(LPVOID arg) {
             char* texts[TR_BATCH_MAX];
             int n = 0, lang = -1;
             size_t bytes = 0;
+            bool more = false;
             EnterCriticalSection(&g_cs);
-            for (int k = 0; k < g_n && n < TR_BATCH_MAX; k++) {
+            // Newest first: the names asked for last are the rows on
+            // screen right now (after a language switch or a scroll).
+            for (int k = g_n - 1; k >= 0 && g_pending > 0 &&
+                                  n < TR_BATCH_MAX; k--) {
                 TrEnt* e = g_ents[k];
                 if (e->state != TS_PENDING) continue;
                 if (lang < 0) lang = e->lang;
@@ -455,12 +462,15 @@ static DWORD WINAPI tr_worker(LPVOID arg) {
                 if (n > 0 && bytes + l > TR_BATCH_URL) break;
                 bytes += l;
                 e->state = TS_INFLIGHT;
+                g_pending--;
                 batch[n] = e;
                 texts[n] = e->text;
                 n++;
             }
+            more = g_pending > 0;
             LeaveCriticalSection(&g_cs);
             if (n == 0) break;
+            if (more) SetEvent(g_evt);   // let another worker take the rest
 
             char* res[TR_BATCH_MAX];
             memset(res, 0, sizeof res);
@@ -503,6 +513,7 @@ static DWORD WINAPI tr_worker(LPVOID arg) {
 void tr_init(const char* cache_dir, void (*wake)(void)) {
     if (g_ready) return;
     InitializeCriticalSection(&g_cs);
+    InitializeCriticalSection(&g_file_cs);
     g_wake = wake;
     if (cache_dir && cache_dir[0]) {
         CreateDirectoryA(cache_dir, NULL);
@@ -512,11 +523,21 @@ void tr_init(const char* cache_dir, void (*wake)(void)) {
     }
     g_evt = CreateEventA(NULL, FALSE, FALSE, NULL);
     if (!g_evt) return;
-    HANDLE th = CreateThread(NULL, 0, tr_worker, NULL, 0, NULL);
-    if (!th) return;
-    SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
-    CloseHandle(th);
-    g_ready = true;
+    g_ses = WinHttpOpen(L"NovaFile", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (g_ses) {
+        WinHttpSetTimeouts(g_ses, 5000, 8000, 8000, 10000);
+        g_con = WinHttpConnect(g_ses, L"translate.googleapis.com",
+                               INTERNET_DEFAULT_HTTPS_PORT, 0);
+    }
+    int started = 0;
+    for (int i = 0; i < TR_WORKERS; i++) {
+        HANDLE th = CreateThread(NULL, 0, tr_worker, NULL, 0, NULL);
+        if (!th) continue;
+        CloseHandle(th);
+        started++;
+    }
+    g_ready = started > 0;
 }
 
 bool tr_needed(const char* text, int lang) {
@@ -542,11 +563,13 @@ const char* tr_get(const char* text, int lang) {
     if (!e) {
         e = tab_add(lang, text, h);
         kick = (e != NULL);
+        if (kick) g_pending++;
     } else if (e->state == TS_DONE) {
         out = e->value;
     } else if (e->state == TS_FAIL &&
                (LONG)(GetTickCount() - e->retry_at) >= 0) {
         e->state = TS_PENDING;
+        g_pending++;
         kick = true;
     }
     LeaveCriticalSection(&g_cs);

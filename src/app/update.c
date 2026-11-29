@@ -961,11 +961,47 @@ static DWORD WINAPI up_worker(LPVOID arg) {
     return 0;
 }
 
+// Deletes downloaded installers that are already installed or older
+// (<appdir>\updates\NovaFile-Setup-<ver>.exe with ver <= NOVA_VERSION) and
+// their leftover .part files.  A NEWER package that is waiting to be
+// installed is kept.  A file still in use (the installer that just ran)
+// simply fails to delete and goes on the next start.
+static void up_clean_old_packages(void) {
+    char appdir[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", appdir,
+                                      (DWORD)sizeof appdir);
+    if (n == 0 || n >= sizeof appdir) return;
+    char dir[MAX_PATH + 40], pat[MAX_PATH + 80];
+    snprintf(dir, sizeof dir, "%s\\NovaFile\\%s", appdir, UP_DIR_NAME);
+    snprintf(pat, sizeof pat, "%s\\NovaFile-Setup-*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        char ver[40];
+        snprintf(ver, sizeof ver, "%s", fd.cFileName + 15);  // after "NovaFile-Setup-"
+        char* ext = strstr(ver, ".exe");
+        if (!ext) continue;
+        bool part = strcmp(ext, ".exe.part") == 0;
+        if (!part && strcmp(ext, ".exe") != 0) continue;
+        *ext = '\0';
+        int cmp = nova_ver_cmp(ver, NOVA_VERSION);
+        if (cmp == -2) continue;                 // not a version: leave it
+        if (cmp > 0) continue;   // a newer update (ready or downloading)
+        char f[MAX_PATH * 2];
+        snprintf(f, sizeof f, "%s\\%s", dir, fd.cFileName);
+        DeleteFileA(f);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
 // --------------------------------------------------------- public module
 bool update_init(void) {
     if (!g_up_cs_ready) {
         InitializeCriticalSection(&g_up_cs);
         g_up_cs_ready = true;
+        up_clean_old_packages();
     }
     snprintf(g_up_show, sizeof g_up_show,
              "Not checked yet - click Check for updates.");

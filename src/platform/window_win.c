@@ -118,7 +118,21 @@ static HCURSOR cursor_of(int c) {
     return g_cur_arrow;
 }
 
+// The app decides its cursor while it walks the frame: often a default
+// first (arrow) and the real shape a few lines later (I-beam over a text
+// field).  Applying every request at once showed BOTH shapes each frame -
+// the pointer flickered whenever the window repainted (a blinking caret,
+// a double-click selection).  A request is therefore only remembered here,
+// and the frame's LAST word goes to the screen once, at the start of the
+// next input poll (cursor_commit).
+static int g_cursor_want = NOVA_CURSOR_ARROW;
+
 void platform_set_cursor(int c) {
+    g_cursor_want = c;
+}
+
+static void cursor_commit(void) {
+    int c = g_cursor_want;
     if (c == g_cursor_req) return;   // already showing it
     g_cursor_req = c;
     HCURSOR hc = cursor_of(c);
@@ -135,7 +149,7 @@ void platform_set_cursor(int c) {
 }
 
 int platform_get_cursor(void) {
-    return g_cursor_req;
+    return g_cursor_want;            // what the app last decided
 }
 
 // Make the process DPI aware BEFORE any window or DC exists, otherwise
@@ -649,13 +663,19 @@ bool platform_poll_events(void) {
     // NOTE: g_wheel_raw is deliberately NOT cleared here - sub-notch
     // remainders carry over to the next frame (see the publish block).
 
+    cursor_commit();                 // last frame's final cursor, once
+
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) {
             g_quit_requested = true;
             break;
         }
-        if (msg.message != WM_PAINT) g_msg_activity++;
+        // A worker's wake-up (WM_NULL, platform_wake) is not the user:
+        // it asks for one repaint, not for the full-rate "hot" frames
+        // input gets (see platform_take_wake).
+        if (msg.message != WM_PAINT && msg.message != WM_NULL)
+            g_msg_activity++;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -728,8 +748,16 @@ void platform_wait(int ms) {
 }
 
 // Wake the UI thread from any thread (a worker finished a job).
+static volatile LONG g_woken = 0;
 void platform_wake(void) {
+    InterlockedExchange(&g_woken, 1);
     if (g_hwnd) PostMessageW(g_hwnd, WM_NULL, 0, 0);
+}
+
+// True once after one or more platform_wake calls: something a worker
+// made is waiting to be shown.
+bool platform_take_wake(void) {
+    return InterlockedExchange(&g_woken, 0) != 0;
 }
 
 bool platform_window_minimized(void) {

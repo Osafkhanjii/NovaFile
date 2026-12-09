@@ -184,6 +184,96 @@ static BOOL CALLBACK exr_init_tables(PINIT_ONCE o, PVOID p, PVOID* c) {
 
 static void exr_tables(void) { InitOnceExecuteOnce(&g_once, exr_init_tables, NULL, NULL); }
 
+// ---- reduced DWA output (thumbnails 2x / 4x smaller than the frame) ------
+// The 8x8 inverse DCT is separable: out = T * C * T^t with T the 8-point
+// 1-D transform of idct8x8() below.  The AVERAGE of a step x step square
+// of that output is then  R * C * R^t,  where row j of R is the mean of
+// rows j*step .. j*step+step-1 of T.  So a block's 2x2 (step 4) or 4x4
+// (step 2) averages come straight from its coefficients - exactly the
+// numbers the full decode would average, at a fraction of the work: no
+// 64-pixel IDCT, and colour conversion / half-float packing / summing for
+// 4 or 16 values instead of 64.  R is built from the same 1-D formulas
+// idct8x8 uses, so both routes stay in step.
+static float g_red4[2][8];     // step 4: 2 outputs per axis
+static float g_red2[4][8];     // step 2: 4 outputs per axis
+static INIT_ONCE g_red_once = INIT_ONCE_STATIC_INIT;
+
+static void idct8_1d(const float* r, float* o) {
+    const float a = .5f * cosf(3.14159f / 4.0f);
+    const float b = .5f * cosf(3.14159f / 16.0f);
+    const float c = .5f * cosf(3.14159f / 8.0f);
+    const float d = .5f * cosf(3.f * 3.14159f / 16.0f);
+    const float e = .5f * cosf(5.f * 3.14159f / 16.0f);
+    const float f = .5f * cosf(3.f * 3.14159f / 8.0f);
+    const float g = .5f * cosf(7.f * 3.14159f / 16.0f);
+    float al[4], be[4], th[4], ga[4];
+    al[0] = c * r[2];
+    al[1] = f * r[2];
+    al[2] = c * r[6];
+    al[3] = f * r[6];
+    be[0] = b * r[1] + d * r[3] + e * r[5] + g * r[7];
+    be[1] = d * r[1] - g * r[3] - b * r[5] - e * r[7];
+    be[2] = e * r[1] - b * r[3] + g * r[5] + d * r[7];
+    be[3] = g * r[1] - e * r[3] + d * r[5] - b * r[7];
+    th[0] = a * (r[0] + r[4]);
+    th[3] = a * (r[0] - r[4]);
+    th[1] = al[0] + al[3];
+    th[2] = al[1] - al[2];
+    ga[0] = th[0] + th[1];
+    ga[1] = th[3] + th[2];
+    ga[2] = th[3] - th[2];
+    ga[3] = th[0] - th[1];
+    o[0] = ga[0] + be[0];
+    o[1] = ga[1] + be[1];
+    o[2] = ga[2] + be[2];
+    o[3] = ga[3] + be[3];
+    o[4] = ga[3] - be[3];
+    o[5] = ga[2] - be[2];
+    o[6] = ga[1] - be[1];
+    o[7] = ga[0] - be[0];
+}
+
+static BOOL CALLBACK exr_red_init(PINIT_ONCE o, PVOID p, PVOID* c) {
+    (void)o; (void)p; (void)c;
+    float T[8][8];                       // T[n][k]: output n for input e_k
+    for (int k = 0; k < 8; k++) {
+        float in[8] = {0, 0, 0, 0, 0, 0, 0, 0}, out[8];
+        in[k] = 1.0f;
+        idct8_1d(in, out);
+        for (int n = 0; n < 8; n++) T[n][k] = out[n];
+    }
+    for (int k = 0; k < 8; k++) {
+        for (int j = 0; j < 2; j++)
+            g_red4[j][k] = (T[4 * j][k] + T[4 * j + 1][k] + T[4 * j + 2][k] +
+                            T[4 * j + 3][k]) * 0.25f;
+        for (int j = 0; j < 4; j++)
+            g_red2[j][k] = (T[2 * j][k] + T[2 * j + 1][k]) * 0.5f;
+    }
+    return TRUE;
+}
+
+// coefficients (row-major 8x8) -> m x m averages, m = 8 / step
+static void idct_reduced(const float* cf, int m, float* out) {
+    const float (*R)[8] = (m == 2) ? (const float (*)[8])g_red4
+                                   : (const float (*)[8])g_red2;
+    float t[8][4];                       // rows reduced: 8 x m
+    for (int r = 0; r < 8; r++) {
+        const float* row = cf + r * 8;
+        for (int j = 0; j < m; j++) {
+            const float* q = R[j];
+            t[r][j] = q[0] * row[0] + q[1] * row[1] + q[2] * row[2] + q[3] * row[3] +
+                      q[4] * row[4] + q[5] * row[5] + q[6] * row[6] + q[7] * row[7];
+        }
+    }
+    for (int i = 0; i < m; i++) {
+        const float* q = R[i];
+        for (int j = 0; j < m; j++)
+            out[i * m + j] = q[0] * t[0][j] + q[1] * t[1][j] + q[2] * t[2][j] +
+                             q[3] * t[3][j] + q[4] * t[4][j] + q[5] * t[5][j] +
+                             q[6] * t[6][j] + q[7] * t[7][j];
+    }
+}
+
 // ------------------------------------------------------------ zlib inflate
 typedef struct {
     uint16_t fast[512];
@@ -481,6 +571,10 @@ typedef struct {
     bool      dc_only;       // DWA: use only the 8x8 block averages
     bool      dc_sparse;     // ...and write only each block's top-left
                              // pixel (accumulate_dc reads just those)
+    int       red;           // DWA, full AC decode but REDUCED output: 2 or 4
+                             // = each step x step square of a block becomes
+                             // ONE value (its exact average), written to the
+                             // square's top-left pixel; 0 = off
 } XDec;
 
 static uint8_t* grow(uint8_t** p, size_t* cap, size_t need) {
@@ -1032,10 +1126,14 @@ static void idct8x8(float* data) {
 static bool dwa_lossy(int ncomp, uint8_t* const planes[3], const int types[3],
                       int w, int h, const uint16_t** ac, const uint16_t* ac_end,
                       const uint16_t** dc, const uint16_t* dc_end, const bool lin[3],
-                      int dc_mode) {
+                      int dc_mode, int red) {
     // dc_mode: 0 = full decode, 1 = block averages written to every pixel,
     //          2 = block averages written to each block's top-left pixel only
+    // red (dc_mode 0 only): 2 / 4 = reduced output, one exact average per
+    //          red x red square, at that square's top-left pixel
     bool dc_only = dc_mode != 0;
+    int rm = (!dc_only && (red == 2 || red == 4)) ? 8 / red : 0;  // per axis
+    if (rm) InitOnceExecuteOnce(&g_red_once, exr_red_init, NULL, NULL);
     if (w < 1 || h < 1) return true;
     int nbx = (w + 7) / 8, nby = (h + 7) / 8;
     size_t nblk = (size_t)nbx * nby;
@@ -1077,13 +1175,23 @@ static bool dwa_lossy(int ncomp, uint8_t* const planes[3], const int types[3],
                 if (last == 0) {
                     float v = g_h2f[zig[0]] * 3.535536e-01f * 3.535536e-01f;
                     for (int i = 0; i < 64; i++) blk[c][i] = v;
+                } else if (rm) {
+                    constant = false;
+                    float cf[64];
+                    for (int i = 0; i < 64; i++) cf[i] = g_h2f[zig[g_unzig[i]]];
+                    idct_reduced(cf, rm, blk[c]);      // rm x rm averages
                 } else {
                     constant = false;
                     for (int i = 0; i < 64; i++) blk[c][i] = g_h2f[zig[g_unzig[i]]];
                     idct8x8(blk[c]);
                 }
             }
-            int npx = constant ? 1 : 64;
+            if (rm && constant) {
+                // a flat block: its rm x rm averages all equal the value
+                for (int c = 0; c < ncomp; c++)
+                    for (int i = 1; i < rm * rm; i++) blk[c][i] = blk[c][0];
+            }
+            int npx = rm ? rm * rm : constant ? 1 : 64;
             if (ncomp == 3) {
                 for (int i = 0; i < npx; i++) {
                     float y = blk[0][i], cb = blk[1][i], cr = blk[2][i];
@@ -1091,6 +1199,30 @@ static bool dwa_lossy(int ncomp, uint8_t* const planes[3], const int types[3],
                     blk[1][i] = y - 0.1873f * cb - 0.4682f * cr;
                     blk[2][i] = y + 1.8556f * cb;
                 }
+            }
+            if (rm) {
+                // reduced: value (i, j) goes to pixel (i*red, j*red) of the
+                // block - accumulate_dc reads exactly those pixels
+                for (int c = 0; c < ncomp; c++) {
+                    for (int i = 0; i < rm; i++) {
+                        int yy = i * red;
+                        if (yy >= maxy) break;
+                        size_t row = (size_t)(by * 8 + yy) * w + (size_t)bx * 8;
+                        for (int j = 0; j < rm; j++) {
+                            int xx = j * red;
+                            if (xx >= maxx) break;
+                            uint16_t hv = f2h(blk[c][i * rm + j]);
+                            if (lin[c]) hv = g_dwa_lin[hv];
+                            if (types[c] == PT_HALF) {
+                                memcpy(planes[c] + (row + xx) * 2, &hv, 2);
+                            } else {
+                                float fv = g_h2f[hv];
+                                memcpy(planes[c] + (row + xx) * 4, &fv, 4);
+                            }
+                        }
+                    }
+                }
+                continue;
             }
             for (int c = 0; c < ncomp; c++) {
                 // a constant block converts its one value once, not 64 times
@@ -1303,7 +1435,7 @@ static bool dwa_decode(const XHdr* h, XDec* D, const uint8_t* in, size_t n,
         int types[3] = {h->ch[r].type, h->ch[g].type, h->ch[b].type};
         bool lin[3] = {true, true, true};
         fine = dwa_lossy(3, planes, types, pl[r].nx, pl[r].ny, &acp, ace, &dcp, dce, lin,
-                         D->dc_only ? (D->dc_sparse ? 2 : 1) : 0);
+                         D->dc_only ? (D->dc_sparse ? 2 : 1) : 0, D->red);
         done_ch[r] = done_ch[g] = done_ch[b] = true;
     }
     for (int c = 0; c < h->nch && fine; c++) {
@@ -1312,7 +1444,7 @@ static bool dwa_decode(const XHdr* h, XDec* D, const uint8_t* in, size_t n,
         int types[3] = {h->ch[c].type, 0, 0};
         bool lin[3] = {!h->ch[c].plin, false, false};
         fine = dwa_lossy(1, planes, types, pl[c].nx, pl[c].ny, &acp, ace, &dcp, dce, lin,
-                         D->dc_only ? (D->dc_sparse ? 2 : 1) : 0);
+                         D->dc_only ? (D->dc_sparse ? 2 : 1) : 0, D->red);
     }
     free(done_ch);
     if (!fine) goto done;
@@ -1585,10 +1717,12 @@ static int block_runs(const int* map, int start, int n, int idx[2], int cnt[2]) 
 // its top-left pixel by dwa_lossy mode 2), so it is read once and added
 // with the block's pixel count as weight - 1/64 of the reads, the same sums.
 // Only used when every selected channel is unsampled (xs = ys = 1).
+// st = the square size one stored value stands for: 8 (DC-only blocks)
+// or 4 / 2 (reduced decode, XDec.red).
 static void accumulate_dc(const XHdr* h, XAcc* A, const XPlane* pl, const uint8_t* out,
-                          int x0, int x1, int y0, int y1) {
-    for (int y = y0; y <= y1; y += 8) {
-        int bh = (y1 - y + 1) < 8 ? (y1 - y + 1) : 8;
+                          int x0, int x1, int y0, int y1, int st) {
+    for (int y = y0; y <= y1; y += st) {
+        int bh = (y1 - y + 1) < st ? (y1 - y + 1) : st;
         int oyi[2], oyc[2];
         int ny = block_runs(A->ymap, y - A->dy0, bh, oyi, oyc);
         if (ny == 0) continue;
@@ -1600,8 +1734,8 @@ static void accumulate_dc(const XHdr* h, XAcc* A, const XPlane* pl, const uint8_
             rows[k] = out + pl[c].off + (size_t)(y - y0) * pl[c].nx * tsize(h->ch[c].type);
             types[k] = h->ch[c].type;
         }
-        for (int x = x0; x <= x1; x += 8) {
-            int bw = (x1 - x + 1) < 8 ? (x1 - x + 1) : 8;
+        for (int x = x0; x <= x1; x += st) {
+            int bw = (x1 - x + 1) < st ? (x1 - x + 1) : st;
             int oxi[2], oxc[2];
             int nx = block_runs(A->xmap, x - A->dx0, bw, oxi, oxc);
             if (nx == 0) continue;
@@ -1704,6 +1838,7 @@ typedef struct {
     int dx0, dy0, dx1, dy1;
     XAcc* A;                 // shared maps; A->acc is thread 0's sum buffer
     bool dc_only, dc_sparse;
+    int red;                 // reduced DWA output step (0 = off)
 } XRun;
 
 typedef struct {
@@ -1723,6 +1858,7 @@ static void run_slice(XWork* w) {
     memset(&D, 0, sizeof D);
     D.dc_only = R->dc_only;
     D.dc_sparse = R->dc_sparse;
+    D.red = R->red;
     XPlane* pl = (XPlane*)malloc((size_t)h->nch * sizeof(XPlane));
     D.rowc = (int*)malloc((size_t)h->nch * sizeof(int));
     w->ok = pl && D.rowc;
@@ -1763,7 +1899,8 @@ static void run_slice(XWork* w) {
         uint8_t* planes = NULL;
         bool good = decode_chunk(h, &D, c, dsz, x0, x1, y0, y1, pl, &planes);
         if (good) {
-            if (D.dc_sparse) accumulate_dc(h, &A, pl, planes, x0, x1, y0, y1);
+            if (D.dc_sparse) accumulate_dc(h, &A, pl, planes, x0, x1, y0, y1, 8);
+            else if (D.red) accumulate_dc(h, &A, pl, planes, x0, x1, y0, y1, D.red);
             else accumulate(h, &A, pl, planes, x0, x1, y0, y1);
             w->decoded++;
         }
@@ -1804,7 +1941,11 @@ static int exr_run_chunks(const XRun* R, long long W, long long H) {
     // capped at ~64 MB so a huge preview never balloons memory
     double work = (double)W * (double)H / (R->dc_only ? 64.0 : 1.0);
     int nt = (int)(work / (1024.0 * 1024.0)) + 1;
-    int cpus = exr_cpu_count() - 1;
+    // several frames decode at once (one per thumbnail worker): they share
+    // the cores instead of each one asking for all of them
+    static volatile LONG active = 0;
+    LONG act = InterlockedIncrement(&active);
+    int cpus = (exr_cpu_count() - 1) / (int)act;
     if (cpus < 1) cpus = 1;
     if (nt > cpus) nt = cpus;
     if (nt > EXR_MAX_THREADS) nt = EXR_MAX_THREADS;
@@ -1846,6 +1987,7 @@ static int exr_run_chunks(const XRun* R, long long W, long long H) {
             if (!own) wk[t].acc = NULL;
         }
     }
+    InterlockedDecrement(&active);
     int decoded = 0;
     for (int t = 0; t < nt; t++) {
         decoded += wk[t].decoded;
@@ -1923,15 +2065,32 @@ static bool exr_preview_impl(const uint8_t* data, size_t size, int max_w, int ma
     // averages alone (no AC data, no inverse DCT - ~10x faster) and cap the
     // preview at that 1/8 resolution. The cap costs at most 25% size versus
     // the request, invisible in a cell that size.
+    // The same idea one and two steps finer (XDec.red): a frame 3x+ / 1.5x+
+    // bigger than the preview is built from exact 4x4 / 2x2 averages taken
+    // straight from the DCT coefficients, capped at 1/4 / 1/2 resolution
+    // (again at most 25% under the request).  A 4K frame for a big 1024px
+    // thumbnail then costs a fraction of the full decode.
     bool dwa = (h->comp == C_DWAA || h->comp == C_DWAB);
-    if (dwa && fw >= ow * 6 && fh >= oh * 6 && (ow * 8 > fw || oh * 8 > fh)) {
-        double s8 = s;
-        if (dispw * s8 > fw / 8.0) s8 = (fw / 8.0) / dispw;
-        if (disph * s8 > fh / 8.0) s8 = (fh / 8.0) / disph;
-        ow = (int)(dispw * s8);
-        oh = (int)(disph * s8);
-        if (ow < 1) ow = 1;
-        if (oh < 1) oh = 1;
+    int red_step = 0;
+    if (dwa) {
+        static const int steps[3] = {8, 4, 2};
+        for (int i = 0; i < 3; i++) {
+            int st = steps[i];
+            if ((long long)fw * 4 < (long long)ow * st * 3 ||
+                (long long)fh * 4 < (long long)oh * st * 3)
+                continue;
+            if ((long long)ow * st > fw || (long long)oh * st > fh) {
+                double sc = s;
+                if (dispw * sc > fw / (double)st) sc = (fw / (double)st) / dispw;
+                if (disph * sc > fh / (double)st) sc = (fh / (double)st) / disph;
+                ow = (int)(dispw * sc);
+                oh = (int)(disph * sc);
+                if (ow < 1) ow = 1;
+                if (oh < 1) oh = 1;
+            }
+            if (st < 8) red_step = st;
+            break;
+        }
     }
 
     A.dx0 = dx0;
@@ -1953,9 +2112,15 @@ static bool exr_preview_impl(const uint8_t* data, size_t size, int max_w, int ma
     pick_channels(h, &A);
     D.dc_only = (h->comp == C_DWAA || h->comp == C_DWAB) && fw >= ow * 8 && fh >= oh * 8;
     D.dc_sparse = D.dc_only;
+    bool unsampled = true;
     for (int k = 0; k < 4; k++)
         if (A.sel[k] >= 0 && (h->ch[A.sel[k]].xs != 1 || h->ch[A.sel[k]].ys != 1))
-            D.dc_sparse = false;
+            unsampled = false;
+    if (!unsampled) D.dc_sparse = false;
+    // reduced output needs plain channels, and every preview pixel covering
+    // at least red_step source pixels (one square never splits 3 ways)
+    D.red = (!D.dc_only && red_step && unsampled && getenv("NOVA_EXR_FULL") == NULL &&
+             fw >= ow * red_step && fh >= oh * red_step) ? red_step : 0;
 
     // chunk list
     int ncx = 1, ncy;
@@ -1979,7 +2144,7 @@ static bool exr_preview_impl(const uint8_t* data, size_t size, int max_w, int ma
     run.ncx = ncx; run.cw = cw; run.chh = chh; run.nchunks = nchunks;
     run.dx0 = dx0; run.dy0 = dy0; run.dx1 = dx1; run.dy1 = dy1;
     run.A = &A;
-    run.dc_only = D.dc_only; run.dc_sparse = D.dc_sparse;
+    run.dc_only = D.dc_only; run.dc_sparse = D.dc_sparse; run.red = D.red;
     int decoded = exr_run_chunks(&run, W, H);
     if (!decoded) goto fail;
 

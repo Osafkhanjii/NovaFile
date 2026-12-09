@@ -92,6 +92,10 @@ extern int  WINAPI SHGetPathFromIDListA(const void* pidl, char* path);
 #include "video_thumb.h" // Media Foundation frame when the shell has none
 #include "translate.h"   // file names shown in English (or another language)
 #include "../platform/shell_ole.h"   // native menu + drag-out
+#ifndef COBJMACROS
+#define COBJMACROS       // the C call macros of the WIC interfaces below
+#endif
+#include <wincodec.h>    // thumbnail cache: opaque pictures stored as JPEG
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -603,6 +607,7 @@ typedef struct {
     unsigned int stamp;
     unsigned char tries;   // failed attempts so far
     unsigned int retry_at; // frame when the next attempt is allowed
+    int big1;              // 1 + slot of the same file decoded BIGGER (0 = none)
 } ThumbBmp;
 static ThumbBmp g_tbmps[THUMB_BMP_CACHE];
 static unsigned int g_tbmp_stamp = 1;
@@ -786,6 +791,9 @@ typedef enum {
 } DropZone;
 static bool g_drag_split = false;
 static bool g_drag_split_armed = false;   // pressed in a pane, might drag
+// A press on a pane's path label: opens the location panel on release.
+static void* g_title_click_pane = NULL;
+static int g_title_click_x = 0, g_title_click_y = 0;
 static int g_drag_start_x = 0, g_drag_start_y = 0;
 static int g_col_drag = -1;             // header divider being dragged
 static int g_col_drag_x0 = 0, g_col_drag_w0 = 0;
@@ -1185,6 +1193,9 @@ static int tts_frame_chars(const InputState* in, unsigned int* out, int cap) {
 static long g_tc_ui_shell = 0;
 static __thread bool g_tc_on_worker = false;
 static void tc_init(void);
+// This window is the MAIN one (see instance_claim) - extra windows start
+// fresh and leave shared chores to it.
+static bool g_primary = true;
 static void tc_shutdown(void);
 static void tc_drain(void);
 static bool tc_request(const char* path, int w, int h, int bg, int slot);
@@ -1267,6 +1278,17 @@ static int g_side_scroll = 0;
 static char g_crumb_label[CRUMB_MAX][80];
 static char g_crumb_path[CRUMB_MAX][1024];
 static int g_crumb_n = 0;
+// Where a crumb click jumped FROM, kept for one double-click interval: a
+// double-click on the bar edits the path that was double-clicked, not the
+// crumb its first click happened to land on.
+static struct {
+    char path[1024];
+    int hist, fwd;
+    void* pane;
+    DWORD tick;
+    char recents[RECENT_MAX][1024];    // the sidebar's Recents, untouched
+    int recent_n;
+} g_crumb_undo;
 
 // The hamburger menu's labels are GENERATED from the command registry
 // (menu_label() below), so the shortcut column can never go stale when
@@ -2390,7 +2412,10 @@ static int col_w_of(int k);   // per-pane Details column width (below)
 static void settings_save(void) {
     if (!g_set_file[0]) return;
     char tmp[1400];
-    int w = snprintf(tmp, sizeof(tmp), "%s.tmp", g_set_file);
+    // per-process name: two NovaFile windows saving at once never share
+    // (and never truncate) one half-written temp file
+    int w = snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", g_set_file,
+                     (unsigned long)GetCurrentProcessId());
     if (w <= 0 || (size_t)w >= sizeof(tmp)) return;
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
@@ -3241,9 +3266,12 @@ static void clip_set(char** paths, int count, ClipMode mode) {
 }
 
 // A cut item stays in the list but is drawn dimmed until it is pasted -
-// Explorer's cue that the row is queued for a move.
+// Explorer's cue that the row is queued for a move.  Once anything newer
+// reached the Windows clipboard the cut is no longer pending.
+static bool clip_system_unchanged(void);
 static bool clip_cut_path(const char* path) {
     if (g_clip.mode != CLIP_CUT || !path || !path[0]) return false;
+    if (!clip_system_unchanged()) return false;
     for (int i = 0; i < g_clip.count; i++)
         if (g_clip.paths[i] && strcmp(g_clip.paths[i], path) == 0) return true;
     return false;
@@ -3292,12 +3320,19 @@ static HGLOBAL clip_hdrop_pack(char** paths, int count) {
 }
 
 // The inverse: a freshly allocated array (free with sel_paths_free) and
-// its length, or NULL when the block holds nothing usable.
+// its length, or NULL when the block holds nothing usable.  Each path is
+// converted at its own length, so a deep path is never cut at a fixed
+// buffer size.
 static char** clip_hdrop_unpack(HGLOBAL h, int* out_n) {
     *out_n = 0;
     if (!h) return NULL;
     CtxDropFiles* df = (CtxDropFiles*)GlobalLock(h);
     if (!df) return NULL;
+    SIZE_T total = GlobalSize(h);
+    if (total < sizeof(CtxDropFiles) || df->pFiles >= total) {
+        GlobalUnlock(h);
+        return NULL;
+    }
     const unsigned char* base = (const unsigned char*)df + df->pFiles;
     int n = 0;
     if (df->fWide) {
@@ -3309,22 +3344,26 @@ static char** clip_hdrop_unpack(HGLOBAL h, int* out_n) {
     }
     char** out = (n > 0) ? (char**)calloc((size_t)n, sizeof(char*)) : NULL;
     int got = 0;
-    while (out && got < n) {
-        char tmp[1024];
+    const wchar_t* wp = (const wchar_t*)base;
+    const char* ap = (const char*)base;
+    for (int i = 0; out && i < n; i++) {
+        char* s = NULL;
         if (df->fWide) {
-            const wchar_t* p = (const wchar_t*)base;
-            for (int i = 0; i < got; i++) p += wcslen(p) + 1;
-            if (WideCharToMultiByte(CP_ACP, 0, p, -1, tmp, sizeof tmp, NULL,
-                                    NULL) <= 0)
-                break;
+            int need = WideCharToMultiByte(CP_ACP, 0, wp, -1, NULL, 0, NULL,
+                                           NULL);
+            if (need > 0 && (s = (char*)malloc((size_t)need)) != NULL &&
+                WideCharToMultiByte(CP_ACP, 0, wp, -1, s, need, NULL,
+                                    NULL) <= 0) {
+                free(s);
+                s = NULL;
+            }
+            wp += wcslen(wp) + 1;
         } else {
-            const char* p = (const char*)base;
-            for (int i = 0; i < got; i++) p += strlen(p) + 1;
-            snprintf(tmp, sizeof tmp, "%s", p);
+            s = _strdup(ap);
+            ap += strlen(ap) + 1;
         }
-        out[got] = _strdup(tmp);
-        if (!out[got]) break;
-        got++;
+        if (s && s[0]) out[got++] = s;      // skip an unconvertible entry
+        else free(s);
     }
     GlobalUnlock(h);
     if (got <= 0) { free(out); return NULL; }
@@ -3339,34 +3378,131 @@ static char** clip_hdrop_unpack(HGLOBAL h, int* out_n) {
 // in-memory round trip in the selftest.
 static bool g_clip_quiet = false;
 
+// The Windows clipboard's change counter as it stood right after the
+// app's own Cut / Copy.  When it differs at paste time, another program
+// (Explorer, a browser, a text copy) put something newer there - and the
+// newer thing wins, exactly as it does in Explorer.
+static DWORD g_clip_seq = 0;
+
+// "Preferred DropEffect": the shell's way to say whether the files on the
+// clipboard were CUT (move on paste) or COPIED.  Explorer writes it on
+// every Cut / Copy and reads it on Paste.
+static UINT clip_fmt_effect(void) {
+    static UINT f = 0;
+    if (!f) f = RegisterClipboardFormatA("Preferred DropEffect");
+    return f;
+}
+
+// Another program can hold the clipboard open for a moment (clipboard
+// managers, Office); a few short retries keep a Ctrl+C / Ctrl+V from
+// failing at random.
+static bool clip_open(void) {
+    for (int i = 0; i < 8; i++) {
+        if (OpenClipboard((HWND)platform_window_handle())) return true;
+        Sleep(8);
+    }
+    return false;
+}
+
 static void clip_export_system(void) {
     if (g_clip_quiet || g_clip.count <= 0) return;
     HGLOBAL h = clip_hdrop_pack(g_clip.paths, g_clip.count);
     if (!h) return;
-    if (!OpenClipboard((HWND)platform_window_handle())) { GlobalFree(h); return; }
+    HGLOBAL fx = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (fx) {
+        DWORD* d = (DWORD*)GlobalLock(fx);
+        if (d) {
+            *d = (g_clip.mode == CLIP_CUT)
+                     ? DROPEFFECT_MOVE
+                     : (DROPEFFECT_COPY | DROPEFFECT_LINK);
+            GlobalUnlock(fx);
+        }
+    }
+    if (!clip_open()) {
+        GlobalFree(h);
+        if (fx) GlobalFree(fx);
+        g_clip_seq = GetClipboardSequenceNumber();
+        return;
+    }
     EmptyClipboard();
     if (!SetClipboardData(CF_HDROP, h)) GlobalFree(h);   // else OS owns it
+    if (fx && !SetClipboardData(clip_fmt_effect(), fx)) GlobalFree(fx);
     CloseClipboard();
+    g_clip_seq = GetClipboardSequenceNumber();
 }
 
-// Take what ANOTHER application put there. Only CF_HDROP is honoured, and
-// another process' "cut" cannot be observed - so this is always a COPY.
+// Take what ANOTHER application put there. Only CF_HDROP is honoured; a
+// Cut made in Explorer arrives as a move (Preferred DropEffect), anything
+// else as a copy.
 static bool clip_import_system(void) {
     if (g_clip_quiet) return false;
-    if (!OpenClipboard((HWND)platform_window_handle())) return false;
+    if (!IsClipboardFormatAvailable(CF_HDROP)) return false;
+    if (!clip_open()) return false;
     bool ok = false;
     HGLOBAL h = (HGLOBAL)GetClipboardData(CF_HDROP);
     if (h) {
+        ClipMode mode = CLIP_COPY;
+        HGLOBAL fx = (HGLOBAL)GetClipboardData(clip_fmt_effect());
+        if (fx && GlobalSize(fx) >= sizeof(DWORD)) {
+            const DWORD* d = (const DWORD*)GlobalLock(fx);
+            if (d) {
+                if ((*d & DROPEFFECT_MOVE) && !(*d & DROPEFFECT_COPY))
+                    mode = CLIP_CUT;
+                GlobalUnlock(fx);
+            }
+        }
         int n = 0;
         char** paths = clip_hdrop_unpack(h, &n);
         if (paths && n > 0) {
-            clip_set(paths, n, CLIP_COPY);
+            clip_set(paths, n, mode);
             ok = (g_clip.count > 0);
         }
         sel_paths_free(paths, n);
     }
     CloseClipboard();
+    g_clip_seq = GetClipboardSequenceNumber();
     return ok;
+}
+
+// True while the Windows clipboard still holds what the app itself put
+// (or last took) there.  Always true in a verification run, which never
+// looks at the real clipboard.
+static bool clip_system_unchanged(void) {
+    return g_clip_quiet || GetClipboardSequenceNumber() == g_clip_seq;
+}
+
+// Right before a paste: if something newer reached the Windows clipboard
+// since the app's own Cut / Copy, that newer content is what gets pasted -
+// files copied in Explorer arrive here, and text copied anywhere means
+// there is nothing to paste (Explorer's rule too).
+static void clip_sync_system(void) {
+    if (g_clip_quiet) return;
+    if (clip_has() && clip_system_unchanged()) return;
+    if (!clip_import_system()) {
+        clip_clear();
+        g_clip_seq = GetClipboardSequenceNumber();
+    }
+}
+
+// Whether a paste has something to work with - cheap enough for building
+// a menu (it never opens the clipboard).
+static bool clip_can_paste(void) {
+    if (clip_has() && clip_system_unchanged()) return true;
+    return !g_clip_quiet && IsClipboardFormatAvailable(CF_HDROP);
+}
+
+// A cut is consumed by its paste: the Windows clipboard is emptied too
+// (when it still holds that cut), or a second paste would try to move the
+// same, already moved, files again.
+static void clip_consume_cut(void) {
+    bool ours = clip_system_unchanged();
+    clip_clear();
+    if (g_clip_quiet || !ours) return;
+    if (clip_open()) {
+        EmptyClipboard();
+        CloseClipboard();
+    }
+    g_clip_seq = GetClipboardSequenceNumber();
 }
 
 // ---- small path helpers ----
@@ -6221,6 +6357,47 @@ static HBITMAP tbmp_any_size(const char* src, const ThumbBmp* self) {
     return best;
 }
 
+// The same file already decoded at THIS size or bigger, in another slot:
+// it scales down crisply, so this size needs no decode, no disk read and
+// no second cache file - zooming out (or a smaller copy of a picture
+// elsewhere on screen) is instant and the cache folder stops growing one
+// file per 32px step.  The match is remembered (big1), so a cell drawn
+// every frame re-checks one slot, not the whole cache.
+static HBITMAP tbmp_bigger(const char* src, ThumbBmp* self, int w, int h) {
+    size_t n = strlen(src);
+    if (self->big1 > 0 && self->big1 <= THUMB_BMP_CACHE) {
+        ThumbBmp* t = &g_tbmps[self->big1 - 1];
+        if (t != self && t->used && !t->pending && t->hbm &&
+            strncmp(t->key, src, n) == 0 && t->key[n] == '|') {
+            const char* k = t->key + n + 1;
+            int kw = atoi(k);
+            const char* bar = strchr(k, '|');
+            int kh = bar ? atoi(bar + 1) : 0;
+            if (kw >= w && kh >= h) {
+                t->stamp = ++g_tbmp_stamp;     // in use: keep it cached
+                return t->hbm;
+            }
+        }
+        self->big1 = 0;
+    }
+    int best = -1, bw = 0;
+    for (int i = 0; i < THUMB_BMP_CACHE; i++) {
+        const ThumbBmp* t = &g_tbmps[i];
+        if (!t->used || t == self || t->pending || !t->hbm) continue;
+        if (strncmp(t->key, src, n) != 0 || t->key[n] != '|') continue;
+        const char* k = t->key + n + 1;
+        int kw = atoi(k);
+        const char* bar = strchr(k, '|');
+        int kh = bar ? atoi(bar + 1) : 0;
+        if (kw < w || kh < h) continue;
+        if (best < 0 || kw < bw) { best = i; bw = kw; }   // nearest bigger
+    }
+    if (best < 0) return NULL;
+    self->big1 = best + 1;
+    g_tbmps[best].stamp = ++g_tbmp_stamp;
+    return g_tbmps[best].hbm;
+}
+
 static int tbmp_fetch_src(DirEntry* e, int* memo, const char* src, int w, int h,
                           HBITMAP* out) {
     if (out) *out = NULL;
@@ -6237,9 +6414,36 @@ static int tbmp_fetch_src(DirEntry* e, int* memo, const char* src, int w, int h,
         if (c->used && strcmp(c->key, key) == 0) s = c;
         else *memo = -1;                      // slot reused: fall through
     }
+    if (!s && (zoom_settling() || g_size_drag)) {
+        // The size is still animating: every frame lands on another 32px
+        // bucket, and minting (and queueing) a fresh size per frame made
+        // the workers decode pictures nobody would ever see - that queue
+        // is what kept the zoom heavy.  Show whatever size of this file
+        // is already decoded (scaled), and ask for the real size once the
+        // zoom has settled.
+        for (int i = 0; i < THUMB_BMP_CACHE; i++) {
+            if (g_tbmps[i].used && strcmp(g_tbmps[i].key, key) == 0) {
+                s = &g_tbmps[i];
+                if (memo) *memo = i;
+                break;
+            }
+        }
+        if (!s) {
+            HBITMAP other = tbmp_any_size(src, NULL);
+            if (out) *out = other;
+            return other ? TBMP_HAVE : TBMP_PENDING;
+        }
+    }
     if (!s) {
         s = tbmp_slot(src, w, h);             // scan once, create on demand
         if (memo) *memo = (int)(s - g_tbmps);
+    }
+    if (s->pending && !s->queued && s->tries == 0) {   // (a failing file
+        HBITMAP big = tbmp_bigger(src, s, w, h);       //  has no bigger one)
+        if (big) {                            // no decode needed at all
+            if (out) *out = big;
+            return TBMP_HAVE;
+        }
     }
     tbmp_service(s, src, w, h);               // queue for the worker if due
     if (s->pending) {
@@ -6300,6 +6504,10 @@ static void tbmp_clear(void) {
                              // build/ab_t4_*.log) - 4 was consistently
                              // SLOWER (sharp 216 vs 162-174, worse scroll):
                              // the 4th thread contends on shell/GDI locks
+#define TC_FAST_MAX 4        // EXTRA workers for the files NovaFile decodes
+                             // itself (EXR / ProRes): pure CPU, no shell,
+                             // so - unlike shell thumbnails - more threads
+                             // really are faster.  1 per 4 CPUs, max 4.
 #define TC_RMAX 64           // finished jobs waiting for the UI thread
 #define TC_DISK_MAX 4000     // .bmp files kept in the cache folder...
 #define TC_DISK_KEEP 3000    // ...trimmed back to this at startup
@@ -6345,6 +6553,15 @@ static int   g_tc_qh = 0;                  // ring head (oldest job)
 static TcJob g_tc_iq[TC_IMAX];             // type-icon jobs: popped BEFORE
 static int   g_tc_iqn = 0;                 // thumbnails (visible-first)
 static int   g_tc_iqh = 0;
+// EXR / ProRes thumbnail jobs: their own queue, taken FIRST by the fast
+// workers (which take nothing else but prefetch) and, after their own
+// queues, by the normal ones too.  Before, a folder of render frames
+// went through the same 3 workers as the shell's icons and thumbnails -
+// on a 20-core PC, 3 cores decoded while the rest sat idle.
+static TcJob g_tc_fq[TC_QMAX];
+static int   g_tc_fqn = 0;
+static int   g_tc_fqh = 0;
+static HANDLE g_tc_fwake = NULL;           // wakes the fast workers only
 // Prefetch list (kind 2 jobs): the EXR frames of the folder on screen,
 // handed over by exr_prefetch_tick() and taken by a worker only when BOTH
 // queues above are empty - warming the off-screen frames never delays a
@@ -6360,7 +6577,7 @@ static volatile LONG g_tc_inflight = 0;    // jobs a worker is running now
 static TcDone g_tc_r[TC_RMAX];
 static int    g_tc_rn = 0;
 static TcDone g_tc_buf[TC_RMAX];            // drain copy-out (UI thread)
-static HANDLE g_tc_thread[TC_THREADS];      // the bounded worker pool
+static HANDLE g_tc_thread[TC_THREADS + TC_FAST_MAX];   // the worker pool
 static int    g_tc_running = 0;             // threads actually started
 static volatile LONG g_tc_stop = 0;
 static char  g_tc_dir[MAX_PATH];
@@ -6435,6 +6652,167 @@ static int tc_cmp_time(const void* a, const void* b) {
         return (x->t.dwLowDateTime < y->t.dwLowDateTime) ? -1 : 1;
     return 0;
 }
+// ---- compact cache files: opaque thumbnails as JPEG (WIC) -------------
+// A thumbnail used to be stored as a raw 32-bit BMP: 147 KB for one
+// 256x144 render frame, so a single folder of 1000 frames took ~150 MB of
+// the 300 MB cap and pushed everything else out.  A picture with no
+// transparency (EXR frames, photos, video frames) is now written as a
+// high-quality JPEG through Windows' own codec (WIC) - ~10x smaller, so
+// the same cap holds ~10x more thumbnails.  Anything with transparency
+// (icons) stays a lossless .bmp.  Old .bmp files keep working.
+static const GUID nv_CLSID_WICFactory =
+    {0xcacaf262, 0x9370, 0x4615, {0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a}};
+static const GUID nv_IID_WICFactory =
+    {0xec5ec8a9, 0xc395, 0x4314, {0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70}};
+static const GUID nv_GUID_Jpeg =
+    {0x19e4a5aa, 0x5662, 0x4fc5, {0xa0, 0xc0, 0x17, 0x58, 0x02, 0x8e, 0x10, 0x57}};
+static const GUID nv_GUID_24bppBGR =
+    {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c}};
+static const GUID nv_GUID_32bppBGRA =
+    {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f}};
+
+static __thread IWICImagingFactory* t_wic = NULL;   // one per thread (COM)
+static __thread bool t_wic_tried = false;
+
+static IWICImagingFactory* tc_wic(void) {
+    if (!t_wic && !t_wic_tried) {
+        t_wic_tried = true;
+        if (FAILED(CoCreateInstance(&nv_CLSID_WICFactory, NULL, CLSCTX_INPROC_SERVER,
+                                    &nv_IID_WICFactory, (void**)&t_wic)))
+            t_wic = NULL;
+    }
+    return t_wic;
+}
+
+static void tc_wic_release(void) {             // the thread is leaving COM
+    if (t_wic) IWICImagingFactory_Release(t_wic);
+    t_wic = NULL;
+    t_wic_tried = false;
+}
+
+// Write top-down BGRA pixels (alpha ignored: the picture is opaque) as a
+// JPEG.  False = no WIC / any failure (the caller then writes a .bmp).
+static bool tc_jpeg_write(const char* file, const unsigned char* bgra, int w, int h) {
+    IWICImagingFactory* f = tc_wic();
+    if (!f || w < 1 || h < 1) return false;
+    wchar_t wf[MAX_PATH + 64];
+    if (!MultiByteToWideChar(CP_ACP, 0, file, -1, wf, (int)(sizeof(wf) / sizeof(wf[0]))))
+        return false;
+    UINT stride = ((UINT)w * 3 + 3) & ~3u;
+    unsigned char* rgb = (unsigned char*)malloc((size_t)stride * (size_t)h);
+    if (!rgb) return false;
+    for (int y = 0; y < h; y++) {
+        const unsigned char* sp = bgra + (size_t)y * w * 4;
+        unsigned char* dp = rgb + (size_t)y * stride;
+        for (int x = 0; x < w; x++) {
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+            dp += 3; sp += 4;
+        }
+    }
+    bool ok = false;
+    IWICStream* st = NULL;
+    IWICBitmapEncoder* enc = NULL;
+    IWICBitmapFrameEncode* fr = NULL;
+    IPropertyBag2* props = NULL;
+    if (FAILED(IWICImagingFactory_CreateStream(f, &st))) goto out;
+    if (FAILED(IWICStream_InitializeFromFilename(st, wf, GENERIC_WRITE))) goto out;
+    if (FAILED(IWICImagingFactory_CreateEncoder(f, &nv_GUID_Jpeg, NULL, &enc))) goto out;
+    if (FAILED(IWICBitmapEncoder_Initialize(enc, (IStream*)st, WICBitmapEncoderNoCache)))
+        goto out;
+    if (FAILED(IWICBitmapEncoder_CreateNewFrame(enc, &fr, &props))) goto out;
+    if (props) {
+        PROPBAG2 opt;
+        VARIANT v;
+        memset(&opt, 0, sizeof opt);
+        opt.pstrName = (LPOLESTR)L"ImageQuality";
+        VariantInit(&v);
+        v.vt = VT_R4;
+        v.fltVal = 0.92f;                       // visually lossless
+        props->lpVtbl->Write(props, 1, &opt, &v);
+        memset(&opt, 0, sizeof opt);
+        opt.pstrName = (LPOLESTR)L"JpegYCrCbSubsampling";
+        VariantInit(&v);
+        v.vt = VT_UI1;
+        v.bVal = 3;                             // 4:4:4 - crisp colour edges
+        props->lpVtbl->Write(props, 1, &opt, &v);   // (Win8+; else ignored)
+    }
+    if (FAILED(IWICBitmapFrameEncode_Initialize(fr, props))) goto out;
+    if (FAILED(IWICBitmapFrameEncode_SetSize(fr, (UINT)w, (UINT)h))) goto out;
+    {
+        WICPixelFormatGUID fmt = nv_GUID_24bppBGR;
+        if (FAILED(IWICBitmapFrameEncode_SetPixelFormat(fr, &fmt))) goto out;
+        if (!IsEqualGUID(&fmt, &nv_GUID_24bppBGR)) goto out;
+    }
+    if (FAILED(IWICBitmapFrameEncode_WritePixels(fr, (UINT)h, stride, stride * (UINT)h, rgb)))
+        goto out;
+    if (FAILED(IWICBitmapFrameEncode_Commit(fr))) goto out;
+    if (FAILED(IWICBitmapEncoder_Commit(enc))) goto out;
+    ok = true;
+out:
+    if (props) props->lpVtbl->Release(props);
+    if (fr) IWICBitmapFrameEncode_Release(fr);
+    if (enc) IWICBitmapEncoder_Release(enc);
+    if (st) IWICStream_Release(st);
+    free(rgb);
+    return ok;
+}
+
+// A cached JPEG -> 32-bit top-down DIB (alpha 255), or NULL.
+static HBITMAP tc_jpeg_read(const char* file) {
+    IWICImagingFactory* f = tc_wic();
+    if (!f) return NULL;
+    wchar_t wf[MAX_PATH + 64];
+    if (!MultiByteToWideChar(CP_ACP, 0, file, -1, wf, (int)(sizeof(wf) / sizeof(wf[0]))))
+        return NULL;
+    HBITMAP out = NULL;
+    IWICBitmapDecoder* dec = NULL;
+    IWICBitmapFrameDecode* fr = NULL;
+    IWICFormatConverter* cv = NULL;
+    UINT w = 0, h = 0;
+    if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(
+            f, wf, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)))
+        goto out;
+    if (FAILED(IWICBitmapDecoder_GetFrame(dec, 0, &fr))) goto out;
+    if (FAILED(IWICBitmapFrameDecode_GetSize(fr, &w, &h))) goto out;
+    if (w < 8 || h < 8 || w > 4096 || h > 4096) goto out;
+    if (FAILED(IWICImagingFactory_CreateFormatConverter(f, &cv))) goto out;
+    if (FAILED(IWICFormatConverter_Initialize(cv, (IWICBitmapSource*)fr, &nv_GUID_32bppBGRA,
+                                              WICBitmapDitherTypeNone, NULL, 0.0,
+                                              WICBitmapPaletteTypeCustom)))
+        goto out;
+    {
+        BITMAPINFO bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = (LONG)w;
+        bi.bmiHeader.biHeight = -(LONG)h;           // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = NULL;
+        HBITMAP dib = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (!dib || !bits) { if (dib) DeleteObject(dib); goto out; }
+        if (FAILED(IWICFormatConverter_CopyPixels(cv, NULL, w * 4, w * h * 4, (BYTE*)bits))) {
+            DeleteObject(dib);
+            goto out;
+        }
+        out = dib;
+    }
+out:
+    if (cv) IWICFormatConverter_Release(cv);
+    if (fr) IWICBitmapFrameDecode_Release(fr);
+    if (dec) IWICBitmapDecoder_Release(dec);
+    return out;
+}
+
+// The cache folder holds NovaFile's .bmp and .jpg thumbnails (and .tmp
+// files mid-write): the size trim counts the first two.
+static bool tc_cache_file(const char* name) {
+    size_t n = strlen(name);
+    return n > 4 && (_stricmp(name + n - 4, ".bmp") == 0 ||
+                     _stricmp(name + n - 4, ".jpg") == 0);
+}
+
 // Trims the cache folder by file count AND by size, oldest first.  A
 // thumbnail's write time is refreshed whenever it is used (tc_disk_load),
 // so "oldest" means least recently used.
@@ -6442,7 +6820,7 @@ static void tc_disk_sweep(void) {
     if (!g_tc_dir_ok) return;
     if (InterlockedCompareExchange(&g_tc_sweeping, 1, 0) != 0) return;
     char pat[MAX_PATH + 8];
-    snprintf(pat, sizeof(pat), "%s\\*.bmp", g_tc_dir);
+    snprintf(pat, sizeof(pat), "%s\\*.*", g_tc_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) { InterlockedExchange(&g_tc_sweeping, 0); return; }
@@ -6450,6 +6828,7 @@ static void tc_disk_sweep(void) {
     unsigned long long total = 0;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!tc_cache_file(fd.cFileName)) continue;
         n++;
         total += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
     } while (FindNextFileA(h, &fd));
@@ -6467,6 +6846,7 @@ static void tc_disk_sweep(void) {
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (!tc_cache_file(fd.cFileName)) continue;
             if (got >= n) break;
             arr[got].t = fd.ftLastWriteTime;
             arr[got].bytes = ((unsigned long long)fd.nFileSizeHigh << 32) |
@@ -6496,17 +6876,43 @@ static void tc_disk_sweep(void) {
     InterlockedExchange(&g_tc_sweeping, 0);
 }
 
+// Temp files a window left behind (closed mid-write, crashed): removed by
+// the main window at start.  Only ones older than a minute, so a write
+// another window is doing right now is never touched.
+static void tc_disk_clean_tmp(void) {
+    if (!g_tc_dir_ok) return;
+    char pat[MAX_PATH + 8];
+    snprintf(pat, sizeof(pat), "%s\\*.tmp", g_tc_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    FILETIME nowft;
+    GetSystemTimeAsFileTime(&nowft);
+    ULARGE_INTEGER now = {{nowft.dwLowDateTime, nowft.dwHighDateTime}};
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        ULARGE_INTEGER t = {{fd.ftLastWriteTime.dwLowDateTime,
+                             fd.ftLastWriteTime.dwHighDateTime}};
+        if (now.QuadPart - t.QuadPart < 600000000ULL) continue;   // 60 s
+        char f[MAX_PATH + 8];
+        snprintf(f, sizeof(f), "%s\\%s", g_tc_dir, fd.cFileName);
+        DeleteFileA(f);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
 // Cache folder size in bytes (selftest).
 static unsigned long long tc_disk_bytes(void) {
     if (!g_tc_dir_ok) return 0;
     char pat[MAX_PATH + 8];
-    snprintf(pat, sizeof(pat), "%s\\*.bmp", g_tc_dir);
+    snprintf(pat, sizeof(pat), "%s\\*.*", g_tc_dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
     unsigned long long total = 0;
     do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            tc_cache_file(fd.cFileName))
             total += ((unsigned long long)fd.nFileSizeHigh << 32) |
                      fd.nFileSizeLow;
     } while (FindNextFileA(h, &fd));
@@ -6517,6 +6923,8 @@ static unsigned long long tc_disk_bytes(void) {
 static bool tc_disk_has(unsigned long long id) {
     if (!g_tc_dir_ok || !id) return false;
     char f[MAX_PATH + 40];
+    snprintf(f, sizeof(f), "%s\\%016llx.jpg", g_tc_dir, id);
+    if (GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES) return true;
     snprintf(f, sizeof(f), "%s\\%016llx.bmp", g_tc_dir, id);
     return GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES;
 }
@@ -6524,9 +6932,14 @@ static bool tc_disk_has(unsigned long long id) {
 static HBITMAP tc_disk_load(unsigned long long id) {
     if (!g_tc_dir_ok || !id) return NULL;
     char f[MAX_PATH + 40];
-    snprintf(f, sizeof(f), "%s\\%016llx.bmp", g_tc_dir, id);
-    HBITMAP hbm = (HBITMAP)LoadImageA(NULL, f, IMAGE_BITMAP, 0, 0,
-                                      LR_LOADFROMFILE | LR_CREATEDIBSECTION);
+    snprintf(f, sizeof(f), "%s\\%016llx.jpg", g_tc_dir, id);
+    HBITMAP hbm = NULL;
+    if (GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES) hbm = tc_jpeg_read(f);
+    if (!hbm) {
+        snprintf(f, sizeof(f), "%s\\%016llx.bmp", g_tc_dir, id);
+        hbm = (HBITMAP)LoadImageA(NULL, f, IMAGE_BITMAP, 0, 0,
+                                  LR_LOADFROMFILE | LR_CREATEDIBSECTION);
+    }
     if (!hbm) return NULL;
     BITMAP bm;
     if (!GetObjectA(hbm, (int)sizeof(bm), &bm) || bm.bmWidth < 8 ||
@@ -6579,21 +6992,52 @@ static void tc_disk_put(unsigned long long id, HBITMAP hbm) {
     // all-zero alpha plane as fully opaque (smooth_scale's safety pass),
     // so normalise it here instead of letting it become a black rectangle
     // after the next load.
+    bool opaque = true;
     {
         int any = 0;
         for (size_t i = 3; i < bytes; i += 4)
             if (bits[i]) { any = 1; break; }
         if (!any)
             for (size_t i = 3; i < bytes; i += 4) bits[i] = 255;
+        for (size_t i = 3; i < bytes && opaque; i += 4)
+            if (bits[i] != 255) opaque = false;
+    }
+    if (opaque) {
+        // no transparency: a compact JPEG (see tc_jpeg_write).  The rows
+        // are bottom-up here; flip them for the encoder.
+        size_t row = (size_t)sw * 4;
+        unsigned char* td = (unsigned char*)malloc(bytes);
+        if (td) {
+            for (int y = 0; y < sh; y++)
+                memcpy(td + (size_t)y * row, bits + (size_t)(sh - 1 - y) * row, row);
+            char fj[MAX_PATH + 40], tj[MAX_PATH + 64];
+            snprintf(fj, sizeof(fj), "%s\\%016llx.jpg", g_tc_dir, id);
+            snprintf(tj, sizeof(tj), "%s.%lu.tmp", fj,
+                     (unsigned long)GetCurrentProcessId());
+            bool okj = tc_jpeg_write(tj, td, sw, sh);
+            free(td);
+            if (okj && MoveFileExA(tj, fj, MOVEFILE_REPLACE_EXISTING)) {
+                WIN32_FILE_ATTRIBUTE_DATA fa;
+                LONG add = 4096;
+                if (GetFileAttributesExA(fj, GetFileExInfoStandard, &fa))
+                    add = (LONG)fa.nFileSizeLow;
+                free(bits);
+                if (InterlockedExchangeAdd(&g_tc_written, add) + add >= TC_DISK_RECHECK)
+                    tc_disk_sweep();
+                return;
+            }
+            DeleteFileA(tj);                     // fall back to the .bmp
+        }
     }
     BITMAPFILEHEADER bf;
     memset(&bf, 0, sizeof(bf));
     bf.bfType = 0x4D42;
     bf.bfOffBits = (DWORD)(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
     bf.bfSize = bf.bfOffBits + (DWORD)bytes;
-    char f[MAX_PATH + 40], tmp[MAX_PATH + 44];
+    char f[MAX_PATH + 40], tmp[MAX_PATH + 64];
     snprintf(f, sizeof(f), "%s\\%016llx.bmp", g_tc_dir, id);
-    snprintf(tmp, sizeof(tmp), "%s.tmp", f);
+    snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", f,
+             (unsigned long)GetCurrentProcessId());   // one per window
     HANDLE hf = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) { free(bits); return; }
@@ -6764,19 +7208,25 @@ static void tc_icon_job(TcDone* d, const TcJob* job) {
 }
 
 static DWORD WINAPI tc_worker(void* arg) {
-    (void)arg;
+    bool fast = arg != NULL;                // EXR / ProRes decoder only
+    HANDLE wake = fast ? g_tc_fwake : g_tc_wake;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);   // own COM apartment
     g_tc_on_worker = true;
     while (InterlockedCompareExchange(&g_tc_stop, 0, 0) == 0) {
         TcJob job;
         bool got = false;
         EnterCriticalSection(&g_tc_cs);
-        if (g_tc_iqn > 0) {                 // visible-first: type icons
+        if (!fast && g_tc_iqn > 0) {        // visible-first: type icons
             job = g_tc_iq[g_tc_iqh];        // before queued thumbnails
             g_tc_iqh = (g_tc_iqh + 1) % TC_IMAX;
             g_tc_iqn--;
             got = true;
-        } else if (g_tc_qn > 0) {
+        } else if (g_tc_fqn > 0 && (fast || g_tc_qn == 0)) {
+            job = g_tc_fq[g_tc_fqh];        // a frame NovaFile decodes
+            g_tc_fqh = (g_tc_fqh + 1) % TC_QMAX;
+            g_tc_fqn--;
+            got = true;
+        } else if (!fast && g_tc_qn > 0) {
             job = g_tc_q[g_tc_qh];
             g_tc_qh = (g_tc_qh + 1) % TC_QMAX;
             g_tc_qn--;
@@ -6788,15 +7238,18 @@ static DWORD WINAPI tc_worker(void* arg) {
             job.w = job.h = g_pf_tier;
             got = true;
         }
-        if (got) InterlockedIncrement(&g_tc_inflight);
-        bool more = (g_tc_iqn + g_tc_qn) > 0 || g_pf_i < g_pf_n;
+        // a prefetch is invisible work: it is not "in flight" for the
+        // frame pacing (the window would repaint for nothing meanwhile)
+        if (got && job.kind != 2) InterlockedIncrement(&g_tc_inflight);
+        bool more = fast ? (g_tc_fqn > 0 || g_pf_i < g_pf_n)
+                         : (g_tc_iqn + g_tc_qn + g_tc_fqn) > 0 || g_pf_i < g_pf_n;
         LeaveCriticalSection(&g_tc_cs);
         if (!got) {                         // idle: sleep until work arrives
-            if (g_tc_wake) WaitForSingleObject(g_tc_wake, 100);
+            if (wake) WaitForSingleObject(wake, 100);
             else Sleep(6);
             continue;
         }
-        if (more && g_tc_wake) SetEvent(g_tc_wake);   // wake a sibling too
+        if (more && wake) SetEvent(wake);   // wake a sibling too
         if (job.kind == 1) InterlockedIncrement(&g_wpop_i);   // TEMP diag
         else InterlockedIncrement(&g_wpop_t);
 
@@ -6812,7 +7265,6 @@ static DWORD WINAPI tc_worker(void* arg) {
                     DeleteObject(hbm);
                 }
             }
-            InterlockedDecrement(&g_tc_inflight);
             continue;
         }
 
@@ -6868,19 +7320,30 @@ static DWORD WINAPI tc_worker(void* arg) {
         // workers, so the queue drains at full speed.
     }
     g_tc_on_worker = false;
+    tc_wic_release();
     CoUninitialize();
     return 0;
 }
 
 static void tc_init(void) {
     tc_disk_init();
-    tc_disk_sweep();
+    if (g_primary) {                 // shared folder: the main window trims
+        tc_disk_sweep();
+        tc_disk_clean_tmp();
+    }
     InitializeCriticalSection(&g_tc_cs);
     InterlockedExchange(&g_tc_stop, 0);
     if (!g_tc_wake) g_tc_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_tc_fwake) g_tc_fwake = CreateEventA(NULL, FALSE, FALSE, NULL);
     g_tc_running = 0;
-    for (int i = 0; i < TC_THREADS; i++) {   // bounded worker pool
-        HANDLE t = CreateThread(NULL, 0, tc_worker, NULL, 0, NULL);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int nfast = (int)si.dwNumberOfProcessors / 4;
+    if (nfast < 1) nfast = 1;
+    if (nfast > TC_FAST_MAX) nfast = TC_FAST_MAX;
+    for (int i = 0; i < TC_THREADS + nfast; i++) {   // bounded worker pool
+        HANDLE t = CreateThread(NULL, 0, tc_worker,
+                                i >= TC_THREADS ? (void*)1 : NULL, 0, NULL);
         if (t) {
             // below the UI thread: decoding a folder of frames can use
             // every core, but the window always gets the CPU first
@@ -6895,6 +7358,7 @@ static void tc_shutdown(void) {
     InterlockedExchange(&g_tc_stop, 1);
     for (int i = 0; i < g_tc_running; i++) {
         if (g_tc_wake) SetEvent(g_tc_wake);   // release a waiting worker
+        if (g_tc_fwake) SetEvent(g_tc_fwake);
         WaitForSingleObject(g_tc_thread[i], 3000);
         CloseHandle(g_tc_thread[i]);
         g_tc_thread[i] = NULL;
@@ -6908,13 +7372,15 @@ static void tc_shutdown(void) {
     g_tc_rn = 0;
     g_tc_qn = 0;
     g_tc_iqn = 0;
-    g_tc_qh = g_tc_iqh = 0;
+    g_tc_fqn = 0;
+    g_tc_qh = g_tc_iqh = g_tc_fqh = 0;
     for (int i = 0; i < g_pf_n; i++) free(g_pf_paths[i]);
     free(g_pf_paths);
     g_pf_paths = NULL;
     g_pf_n = g_pf_i = 0;
     DeleteCriticalSection(&g_tc_cs);
     if (g_tc_wake) { CloseHandle(g_tc_wake); g_tc_wake = NULL; }
+    if (g_tc_fwake) { CloseHandle(g_tc_fwake); g_tc_fwake = NULL; }
 }
 
 // Queue one request (UI thread). False only when the queue is full: the
@@ -6931,14 +7397,21 @@ static bool tc_request(const char* path, int w, int h, int bg, int slot) {
     job.h = h;
     job.bg = bg;
     bool ok = false;
+    bool fast = fast_thumb_name(path);
     EnterCriticalSection(&g_tc_cs);
-    if (g_tc_qn < TC_QMAX) {
+    if (fast && g_tc_fqn < TC_QMAX) {
+        g_tc_fq[(g_tc_fqh + g_tc_fqn) % TC_QMAX] = job;
+        g_tc_fqn++;
+        ok = true;
+        g_ntb_q++;
+    } else if (!fast && g_tc_qn < TC_QMAX) {
         g_tc_q[(g_tc_qh + g_tc_qn) % TC_QMAX] = job;
         g_tc_qn++;
         ok = true;
         g_ntb_q++;
     }
     LeaveCriticalSection(&g_tc_cs);
+    if (ok && fast && g_tc_fwake) SetEvent(g_tc_fwake);
     if (ok && g_tc_wake) SetEvent(g_tc_wake);
     return ok;
 }
@@ -6979,7 +7452,7 @@ static void tc_purge(bool icons, bool thumbs) {
     if (!g_tc_running) return;
     EnterCriticalSection(&g_tc_cs);
     if (icons) g_tc_iqn = 0;
-    if (thumbs) g_tc_qn = 0;
+    if (thumbs) g_tc_qn = g_tc_fqn = 0;
     LeaveCriticalSection(&g_tc_cs);
 }
 
@@ -7060,6 +7533,7 @@ static void exr_prefetch_tick(void) {
     for (int i = 0; i < oldn; i++) free(old[i]);
     free(old);
     if (n > 0 && g_tc_wake) SetEvent(g_tc_wake);
+    if (n > 0 && g_tc_fwake) SetEvent(g_tc_fwake);
 }
 
 // Pull finished jobs into the caches. Once per frame, on the UI thread -
@@ -7193,7 +7667,10 @@ static void ct_load(void) {
 static void ct_save(void) {
     if (!g_ct_ready || !g_ct_index[0]) return;
     char tmp[CT_PATH_MAX];
-    int w = snprintf(tmp, sizeof(tmp), "%s.tmp", g_ct_index);
+    // per-process name: two NovaFile windows saving at once never share
+    // (and never truncate) one half-written temp file
+    int w = snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", g_ct_index,
+                     (unsigned long)GetCurrentProcessId());
     if (w <= 0 || (size_t)w >= sizeof(tmp)) return;
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
@@ -7970,6 +8447,24 @@ static int g_smooth_i = 0;
 static unsigned char g_sm_a[SMOOTH_MAX];
 static unsigned char g_sm_b[SMOOTH_MAX];
 
+// Per-frame budget for BUILDING smooth copies.  While the zoom animates
+// every frame has a new size, and building ~65 cell pictures afresh each
+// frame cost ~90 ms a frame: the zoom ran in visible jerks.  Now a frame
+// spends at most SMOOTH_FRAME_MS building; the other cells draw the
+// nearest copy already made (a tiny scale step, invisible while it moves)
+// and the loop stays "hot" (g_smooth_owed) until every cell is exact.
+#define SMOOTH_FRAME_MS 6.0
+static double g_smooth_spent = 0.0;     // ms built this frame
+static bool   g_smooth_owed = false;    // a cell drew a stand-in this frame
+
+static void smooth_frame_begin(void) {
+    g_smooth_spent = 0.0;
+    g_smooth_owed = false;
+}
+
+// The cached smooth copy of hbm closest to dw x dh (any size), or NULL.
+static HBITMAP smooth_nearest(HBITMAP hbm, int dw, int* ow, int* oh);
+
 static void smooth_scale_clear(void) {
     for (int i = 0; i < SMOOTH_N; i++) {
         if (g_smooth[i].out) DeleteObject(g_smooth[i].out);
@@ -7988,7 +8483,36 @@ static void smooth_drop(HBITMAP src) {
     }
 }
 
+static HBITMAP smooth_nearest(HBITMAP hbm, int dw, int* ow, int* oh) {
+    int best = -1, bd = 0;
+    for (int i = 0; i < SMOOTH_N; i++) {
+        if (!g_smooth[i].out || g_smooth[i].src != hbm) continue;
+        int d = g_smooth[i].dw - dw;
+        if (d < 0) d = -d;
+        if (best < 0 || d < bd) { best = i; bd = d; }
+    }
+    if (best < 0) return NULL;
+    *ow = g_smooth[best].dw;
+    *oh = g_smooth[best].dh;
+    return g_smooth[best].out;
+}
+
+static HBITMAP smooth_scale_build(HBITMAP hbm, int sw, int sh, int dw, int dh);
 static HBITMAP smooth_scale(HBITMAP hbm, int sw, int sh, int dw, int dh) {
+    if (sw < 1 || sh < 1 || dw < 1 || dh < 1) return NULL;
+    for (int i = 0; i < SMOOTH_N; i++) {
+        if (g_smooth[i].out && g_smooth[i].src == hbm &&
+            g_smooth[i].sw == sw && g_smooth[i].sh == sh &&
+            g_smooth[i].dw == dw && g_smooth[i].dh == dh)
+            return g_smooth[i].out;
+    }
+    double t0 = nova_now_ms();
+    HBITMAP out = smooth_scale_build(hbm, sw, sh, dw, dh);
+    g_smooth_spent += nova_now_ms() - t0;
+    return out;
+}
+
+static HBITMAP smooth_scale_build(HBITMAP hbm, int sw, int sh, int dw, int dh) {
     static int nsm = 0;
     if (sw < 1 || sh < 1 || dw < 1 || dh < 1) return NULL;
     if ((long)sw * sh > SMOOTH_MAX / 4 || (long)dw * dh > SMOOTH_MAX / 4) {
@@ -8078,6 +8602,85 @@ static HBITMAP smooth_scale(HBITMAP hbm, int sw, int sh, int dw, int dh) {
     // covers, weighted by the overlap = clean defined edges at any size
     // (10px rows, 240px cells, 4K/DPI alike). Upscales keep bilinear.
     if (dw < sw && dh < sh) {
+        // Separable area average: the same weights as the 2-D overlap
+        // (wx * wy) but computed ONCE per column and per row instead of per
+        // source pixel - the old inner loop did double maths for every
+        // source pixel of every output pixel, the bulk of a zoom frame.
+        // Each output row sums its source rows (each already reduced
+        // across x) into a float row; sums are normalised by the weights.
+        static int   s_x0[1024], s_x1[1024];
+        static float s_wx0[1024], s_wx1[1024], s_xs[1024];
+        static float s_row[1024 * 4];
+        if (dw > 1024) goto box_slow;
+        for (int x = 0; x < dw; x++) {
+            double sx0 = (double)x * sw / dw;
+            double sx1 = (double)(x + 1) * sw / dw;
+            int x0 = (int)sx0;
+            int x1 = (int)(sx1 + 0.9999999) - 1;
+            if (x1 < x0) x1 = x0;
+            if (x1 > sw - 1) x1 = sw - 1;
+            s_x0[x] = x0;
+            s_x1[x] = x1;
+            // first / last column weights (interior columns weigh 1)
+            double e0 = ((double)(x0 + 1) < sx1 ? (double)(x0 + 1) : sx1) - sx0;
+            double e1 = sx1 - ((double)x1 > sx0 ? (double)x1 : sx0);
+            s_wx0[x] = (float)(e0 > 0 ? e0 : 0);
+            s_wx1[x] = (float)(e1 > 0 ? e1 : 0);
+            float tot = 0.0f;
+            for (int xx = x0; xx <= x1; xx++)
+                tot += (xx == x0) ? s_wx0[x] : (xx == x1) ? s_wx1[x] : 1.0f;
+            s_xs[x] = tot;
+        }
+        for (int y = 0; y < dh; y++) {
+            double sy0 = (double)y * sh / dh;
+            double sy1 = (double)(y + 1) * sh / dh;
+            int y0 = (int)sy0;
+            int y1 = (int)(sy1 + 0.9999999) - 1;   // ceil(sy1) - 1
+            if (y1 < y0) y1 = y0;
+            if (y1 > sh - 1) y1 = sh - 1;
+            memset(s_row, 0, (size_t)dw * 4 * sizeof(float));
+            float wys = 0.0f;
+            for (int yy = y0; yy <= y1; yy++) {
+                double wy = ((double)(yy + 1) < sy1 ? (double)(yy + 1) : sy1) -
+                            ((double)yy > sy0 ? (double)yy : sy0);
+                if (wy <= 0.0) continue;
+                float fwy = (float)wy;
+                wys += fwy;
+                const unsigned char* r = g_sm_a + (size_t)yy * sw * 4;
+                for (int x = 0; x < dw; x++) {
+                    int x0 = s_x0[x], x1 = s_x1[x];
+                    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                    const unsigned char* q = r + (size_t)x0 * 4;
+                    float w0 = s_wx0[x];
+                    a0 += q[0] * w0; a1 += q[1] * w0; a2 += q[2] * w0; a3 += q[3] * w0;
+                    for (int xx = x0 + 1; xx < x1; xx++) {
+                        q = r + (size_t)xx * 4;
+                        a0 += q[0]; a1 += q[1]; a2 += q[2]; a3 += q[3];
+                    }
+                    if (x1 > x0) {
+                        q = r + (size_t)x1 * 4;
+                        float w1 = s_wx1[x];
+                        a0 += q[0] * w1; a1 += q[1] * w1; a2 += q[2] * w1; a3 += q[3] * w1;
+                    }
+                    float* acc = s_row + x * 4;
+                    acc[0] += a0 * fwy; acc[1] += a1 * fwy;
+                    acc[2] += a2 * fwy; acc[3] += a3 * fwy;
+                }
+            }
+            unsigned char* o = g_sm_b + (size_t)y * dw * 4;
+            for (int x = 0; x < dw; x++) {
+                float wsum = s_xs[x] * wys;
+                if (wsum < 0.0001f) wsum = 1.0f;
+                float inv = 1.0f / wsum;
+                for (int c = 0; c < 4; c++) {
+                    float v = s_row[x * 4 + c] * inv + 0.5f;
+                    o[c] = (unsigned char)(v > 255.0f ? 255.0f : v);
+                }
+                o += 4;
+            }
+        }
+        goto box_done;
+    box_slow:
         for (int y = 0; y < dh; y++) {
             double sy0 = (double)y * sh / dh;
             double sy1 = (double)(y + 1) * sh / dh;
@@ -8119,6 +8722,7 @@ static HBITMAP smooth_scale(HBITMAP hbm, int sw, int sh, int dw, int dh) {
                 o += 4;
             }
         }
+    box_done:
         {static int nbox; if (nbox++ < 8)
             ndbg("smooth BOX %dx%d->%dx%d\r\n", sw, sh, dw, dh);}
     } else
@@ -8222,7 +8826,32 @@ static void draw_hbitmap(HBITMAP hbm, int x, int y, int w, int h) {
     // alpha, which is what stopped AlphaBlend from wrapping bright AA
     // edges into green. Cached, so the steady state is one lookup.
     int sw = bm.bmWidth, sh = bm.bmHeight;
-    HBITMAP sm = smooth_scale(hbm, sw, sh, dw, dh);
+    HBITMAP sm = NULL;
+    // Over this frame's build budget (or mid-zoom, where the size will
+    // change again next frame anyway): draw the nearest copy already made
+    // if there is one, and build the exact one on a later frame.
+    bool moving = zoom_settling() || g_size_drag;
+    if (moving || g_smooth_spent >= SMOOTH_FRAME_MS) {
+        int nw = 0, nh = 0;
+        HBITMAP near_bm = smooth_nearest(hbm, dw, &nw, &nh);
+        if (near_bm && (nw != dw || nh != dh)) {
+            g_smooth_owed = true;
+            sm = near_bm;
+            sw = nw;
+            sh = nh;
+            HGDIOBJ old0 = SelectObject(src, sm);
+            BLENDFUNCTION bf0;
+            bf0.BlendOp = AC_SRC_OVER;
+            bf0.BlendFlags = 0;
+            bf0.SourceConstantAlpha = 255;
+            bf0.AlphaFormat = AC_SRC_ALPHA;
+            AlphaBlend(dst, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh,
+                       src, 0, 0, sw, sh, bf0);
+            SelectObject(src, old0);
+            return;
+        }
+    }
+    sm = smooth_scale(hbm, sw, sh, dw, dh);
     if (sm) {
         hbm = sm;
         sw = dw;
@@ -8369,7 +8998,10 @@ static void fav_remove_at(int i) {
 static void fav_save(void) {
     if (!g_fav_file[0]) return;
     char tmp[1280];
-    int w = snprintf(tmp, sizeof(tmp), "%s.tmp", g_fav_file);
+    // per-process name: two NovaFile windows saving at once never share
+    // (and never truncate) one half-written temp file
+    int w = snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", g_fav_file,
+                     (unsigned long)GetCurrentProcessId());
     if (w <= 0 || (size_t)w >= sizeof(tmp)) return;
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
@@ -9707,6 +10339,152 @@ static void field_caret(const char* buf, int caret, bool focused, int x0,
     fill(cx, y - SC(1), SC(1), line_h + SC(2), P->text);
 }
 
+// ---- the address field SCROLLS instead of cutting the path off --------
+// A path wider than its box used to end in "...", hiding exactly the part
+// people look for (the deepest folders).  Like a native text box the field
+// now shows a window onto the path: `first` is the byte where the visible
+// run starts.  It only moves when the caret would leave the box, and it
+// never leaves empty room at the end while earlier text is hidden - so a
+// freshly opened field shows the END of the path, Home shows its start,
+// and arrows / a drag walk through the rest.  Nothing is allocated: a
+// couple of measurements a frame on a stack copy.
+static int text_w_range(const char* buf, int from, int to, int px) {
+    int n = to - from;
+    if (n <= 0) return 0;
+    char tmp[1024];
+    if (n >= (int)sizeof tmp) n = (int)sizeof tmp - 1;
+    memcpy(tmp, buf + from, (size_t)n);
+    tmp[n] = '\0';
+    return (int)measure_px(tmp, px);
+}
+
+static int utf8_snap_fwd(const char* buf, int i, int len) {
+    while (i < len && (((unsigned char)buf[i] & 0xC0) == 0x80)) i++;
+    return i;
+}
+
+// The start of the visible run that keeps `caret` inside maxw pixels.
+static int field_scroll_fit(const char* buf, int caret, int first, int maxw,
+                            int px) {
+    int len = (int)strlen(buf);
+    if (len == 0 || maxw <= 0) return 0;
+    if (caret < 0) caret = 0;
+    if (caret > len) caret = len;
+    if (first < 0) first = 0;
+    if (first > len) first = len;
+    first = utf8_snap_fwd(buf, first, len);
+    if (caret < first) first = caret;                 // caret ran off left
+    if (text_w_range(buf, first, caret, px) > maxw) { // caret ran off right
+        int lo = first, hi = caret;                   // fewest bytes hidden
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (text_w_range(buf, mid, caret, px) <= maxw) hi = mid;
+            else lo = mid + 1;
+        }
+        first = utf8_snap_fwd(buf, lo, len);
+    }
+    if (first > 0 && text_w_range(buf, first, len, px) < maxw) {
+        int lo = 0, hi = first;                       // no empty tail room
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (text_w_range(buf, mid, len, px) <= maxw) hi = mid;
+            else lo = mid + 1;
+        }
+        first = utf8_snap_fwd(buf, lo, len);
+    }
+    return first;
+}
+
+// Draw the visible run that starts at `first` - whole characters only, so
+// nothing paints past the box and no "..." replaces real text.
+static void field_text_from(const char* buf, int first, int x0, int y,
+                            int px, int maxw, Color c) {
+    int len = (int)strlen(buf);
+    if (first < 0) first = 0;
+    if (first >= len || maxw <= 0) return;
+    int end = len;
+    if (text_w_range(buf, first, len, px) > maxw) {
+        int lo = first, hi = len;                     // most bytes that fit
+        while (lo < hi) {
+            int mid = lo + (hi - lo + 1) / 2;
+            if (text_w_range(buf, first, mid, px) <= maxw) lo = mid;
+            else hi = mid - 1;
+        }
+        end = lo;
+        while (end > first && (((unsigned char)buf[end] & 0xC0) == 0x80))
+            end--;
+    }
+    char tmp[1024];
+    int n = end - first;
+    if (n >= (int)sizeof tmp) n = (int)sizeof tmp - 1;
+    memcpy(tmp, buf + first, (size_t)n);
+    tmp[n] = '\0';
+    text_px(tmp, x0, y, px, c);
+}
+
+// The scroll position of the address field in the top bar and of the
+// bigger one in the centered popup (they have different widths).  Reset
+// whenever the field is focused afresh.
+static int g_addr_first_inl = 0;
+static int g_addr_first_pop = 0;
+static int g_addr_first_strip = 0;
+// Where the address is being edited in place (no centered popup):
+// 0 = the address bar of the nav row, 1 = the pane's title strip.
+static int g_addr_inline = 0;
+static bool addr_strip_editing(void);   // that edit, live (below)
+
+// A path for a one-line label that is too narrow for it: the root stays,
+// the MIDDLE gives way to "...", and as much of the end as fits is kept -
+// the current folder (what people look for) is never the part cut off.
+// "C:\...\Renders\Shot 0450\Output Frames".  The whole path is one
+// click away (the centered location panel shows all of it).
+static void fit_path_mid(const char* src, char* dst, size_t cap, int max_px,
+                         int px) {
+    if (!dst || cap < 8) return;
+    dst[0] = '\0';
+    if (!src || !src[0] || max_px <= 0) return;
+    if ((int)measure_px(src, px) <= max_px) {
+        snprintf(dst, cap, "%s", src);
+        return;
+    }
+    int len = (int)strlen(src);
+    int head = 0;                                  // the root: "C:\" ...
+    if (len >= 3 && src[1] == ':' && (src[2] == '\\' || src[2] == '/')) {
+        head = 3;
+    } else if (len >= 2 && src[0] == '\\' && src[1] == '\\') {
+        int seps = 0;                              // ... or "\\srv\share\"
+        for (int i = 2; i < len; i++)
+            if ((src[i] == '\\' || src[i] == '/') && ++seps == 2) {
+                head = i + 1;
+                break;
+            }
+    }
+    char tmp[1100];
+    // Earliest separator whose tail still fits behind "root...": the
+    // longest whole-folder tail.
+    for (int i = head; i < len; i++) {
+        if (src[i] != '\\' && src[i] != '/') continue;
+        if (i + 1 >= len) break;
+        snprintf(tmp, sizeof tmp, "%.*s...%s", head, src, src + i);
+        if ((int)measure_px(tmp, px) <= max_px) {
+            snprintf(dst, cap, "%s", tmp);
+            return;
+        }
+    }
+    // Even the last folder name is too long: "..." + as much of its end
+    // as fits.
+    int lo = 0, hi = len;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        snprintf(tmp, sizeof tmp, "...%s", src + mid);
+        if ((int)measure_px(tmp, px) <= max_px) hi = mid;
+        else lo = mid + 1;
+    }
+    while (lo < len && (((unsigned char)src[lo] & 0xC0) == 0x80)) lo++;
+    if (lo >= len) { fit_text(src, dst, cap, max_px, px); return; }
+    snprintf(dst, cap, "...%s", src + lo);
+}
+
 // Click-to-caret (and double-click word select) for a left-aligned run.
 // Returns true when the click landed in the editable text area.
 static bool field_click_caret(const RectI* r, const InputState* in,
@@ -11001,18 +11779,26 @@ static void draw_field(const Layout* L, const RectI* r, const char* buf,
 
     // selection + caret through the shared input style (identical to the
     // search box and the Settings filter); start of the field while the
-    // placeholder shows.
-    if (!is_ph)
-        field_selection(buf, g_app.addr_caret, g_app.addr_anchor,
-                        tx, ty, px, L->text_h, r->x + r->w - SC(4));
-
-    char shown[1024];
-    fit_text(is_ph ? placeholder : buf, shown, sizeof(shown), r->w - SC(16),
-             px);
-    text_px(shown, tx, ty, px, is_ph ? P->dim : P->text);
-
-    field_caret(is_ph ? "" : buf, is_ph ? 0 : g_app.addr_caret, focused,
-                tx, ty, px, L->text_h, r->x + r->w - SC(4));
+    // placeholder shows.  A long path scrolls with the caret instead of
+    // ending in "..." (see field_scroll_fit).
+    if (is_ph) {
+        char shown[1024];
+        fit_text(placeholder, shown, sizeof(shown), r->w - SC(16), px);
+        text_px(shown, tx, ty, px, P->dim);
+        field_caret("", 0, focused, tx, ty, px, L->text_h,
+                    r->x + r->w - SC(4));
+        return;
+    }
+    int first = g_addr_first_inl =
+        field_scroll_fit(buf, g_app.addr_caret, g_addr_first_inl,
+                         r->w - SC(16), px);
+    int car = g_app.addr_caret - first, anc = g_app.addr_anchor - first;
+    if (anc < 0) anc = 0;
+    field_selection(buf + first, car, anc, tx, ty, px, L->text_h,
+                    r->x + r->w - SC(4));
+    field_text_from(buf, first, tx, ty, px, r->w - SC(16), P->text);
+    field_caret(buf + first, car, focused, tx, ty, px, L->text_h,
+                r->x + r->w - SC(4));
 }
 
 // The search box: magnifier on the left, text/placeholder, a clear (x)
@@ -11135,12 +11921,13 @@ static void commit_address(void);    // Enter on the typed path (below)
 // the LIVE window size on every call, so it re-centers automatically on
 // resize, dock and tab changes.  extra_h grows the panel downward for a
 // taller body (the location bar shows a quick-nav action row under its field).
-static RectI overlay_panel_rect(int extra_h) {
+static RectI overlay_panel_rect_w(int extra_h, int want_w) {
     int w = 0, h = 0;
     platform_window_size(&w, &h);
     if (w <= 0 || h <= 0) return (RectI){0, 0, 0, 0};
     int m = SC(12);
     int pw = SC(520);                        // comfortable global width
+    if (want_w > pw) pw = want_w;            // a long path: as wide as it
     if (pw > w - 2 * m) pw = w - 2 * m;
     if (pw < SC(80)) pw = (w > 2 * m) ? (w - 2 * m) : w;
     int ph = SC(64) + extra_h;
@@ -11152,13 +11939,27 @@ static RectI overlay_panel_rect(int extra_h) {
     if (y < 0) y = 0;
     return (RectI){x, y, pw, ph};
 }
+static RectI overlay_panel_rect(int extra_h) {
+    return overlay_panel_rect_w(extra_h, 0);
+}
 static RectI search_popup_rect(void) { return overlay_panel_rect(0); }
 // The location-bar popup: the SAME centered anchor as the search popup, just
 // tall enough for its quick-nav action row PLUS the child-suggestion list
 // (or its one-line loading / empty / error status) below it.  The height is
 // derived from the live suggestion state, so the panel grows with the list
 // and collapses again when there is nothing to show.
-static RectI addr_popup_rect(void)   { return overlay_panel_rect(sug_extra_h()); }
+// Its width follows the path: wide enough to show the whole path at once
+// (up to the window's width), measured when the bar is focused and grown -
+// never shrunk - while typing, so the panel does not jitter per keystroke.
+static int g_addr_pop_w = 0;
+static void addr_popup_grow(void) {
+    int need = (int)measure_px(g_app.addr_buf, SC(14)) +
+               SC(30) + SC(12) + 2 * SC(6) + SC(4);   // field chrome
+    if (need > g_addr_pop_w) g_addr_pop_w = need;
+}
+static RectI addr_popup_rect(void) {
+    return overlay_panel_rect_w(sug_extra_h(), g_addr_pop_w);
+}
 // The inner text-input box (top portion of the panel).
 static RectI search_popup_field_rect(void) {
     RectI o = search_popup_rect();
@@ -11298,6 +12099,7 @@ static void draw_search_popup(const Layout* L, const InputState* in) {
 static void draw_addr_popup(const Layout* L, const InputState* in) {
     addr_popup_sync();
     if (!g_addr_popup_open || !g_addr_popup_pane) return;
+    addr_popup_grow();
     RectI o = addr_popup_rect();            // global: window-centered
     if (o.w <= 0 || o.h <= 0) return;
 
@@ -11328,15 +12130,26 @@ static void draw_addr_popup(const Layout* L, const InputState* in) {
     int maxw = f.w - (tx - f.x) - SC(12);
     if (maxw < SC(20)) maxw = SC(20);
 
-    if (has_path)
-        field_selection(g_app.addr_buf, g_app.addr_caret, g_app.addr_anchor,
-                        tx, ty, px, line_h, f.x + f.w - SC(8));
-    char shown[1024];
-    fit_text(has_path ? g_app.addr_buf : "Type a path, Enter to go",
-             shown, sizeof(shown), maxw, px);
-    text_px(shown, tx, ty, px, has_path ? P->text : P->dim);
-    field_caret(has_path ? g_app.addr_buf : "", g_app.addr_caret, true,
-                tx, ty, px, line_h, f.x + f.w - SC(8));
+    // The WHOLE path: the panel widens to fit it (addr_popup_grow), and a
+    // path longer than even the window scrolls with the caret - the end is
+    // never replaced by "...".
+    if (has_path) {
+        int first = g_addr_first_pop =
+            field_scroll_fit(g_app.addr_buf, g_app.addr_caret,
+                             g_addr_first_pop, maxw, px);
+        int car = g_app.addr_caret - first, anc = g_app.addr_anchor - first;
+        if (anc < 0) anc = 0;
+        field_selection(g_app.addr_buf + first, car, anc, tx, ty, px, line_h,
+                        f.x + f.w - SC(8));
+        field_text_from(g_app.addr_buf, first, tx, ty, px, maxw, P->text);
+        field_caret(g_app.addr_buf + first, car, true, tx, ty, px, line_h,
+                    f.x + f.w - SC(8));
+    } else {
+        char shown[1024];
+        fit_text("Type a path, Enter to go", shown, sizeof(shown), maxw, px);
+        text_px(shown, tx, ty, px, P->dim);
+        field_caret("", 0, true, tx, ty, px, line_h, f.x + f.w - SC(8));
+    }
 
     // Quick-nav action row (navigation preserved): Up + This PC.
     for (int i = 0; i < ADDR_POPUP_ACT_N; i++) {
@@ -11482,7 +12295,8 @@ static void draw_nav_row(const Layout* L, const InputState* in) {
         else icon_refresh(ix, iy, SC(15), c);
     }
 
-    if (g_app.addr_focused)
+    // (an edit in the pane's title strip leaves the crumbs in place here)
+    if (g_app.addr_focused && !addr_strip_editing())
         draw_field(L, &L->addr_field, g_app.addr_buf, true,
                    "Type a path, Enter");
     else
@@ -14324,6 +15138,8 @@ static RectI pane_max_pill_rect(RectI title);
 static RectI pane_close_rect(RectI r);
 static Pane* pane_title_close_at(Pane* p, int x, int y);
 static Pane* pane_title_strip_at(Pane* p, int x, int y);
+static RectI pane_title_text_rect(const Pane* p);
+static Pane* pane_title_path_at(Pane* p, int x, int y);
 // stacked-pane nav strip: a pane below the top row reserves room for its own
 // toolbar at the top of its region (see the definitions by pane_close_rect).
 static int  pane_nav_dy(const Pane* p);
@@ -14359,6 +15175,7 @@ static void paint(void) {
     }
     g_icon_budget = ICONS_PER_FRAME;
     g_tbmp_budget = THUMBS_PER_FRAME;
+    smooth_frame_begin();
     // Round 14 "10x fast load": while the burst is armed (a navigation
     // just happened or a frame ran out of shell time) allow 35ms per
     // frame instead of 10 - up to ~3x the lookups land per frame, so a
@@ -14683,16 +15500,30 @@ static DirEntry* make_pc_entries(size_t* count) {
     return arr;
 }
 
-// Every item is listed - hidden and system ones too (there is no Hidden
-// switch any more).  This only collects the bottom bar's folder / file
-// counts.
+// Windows' own protected files - HIDDEN and SYSTEM at once: $RECYCLE.BIN,
+// System Volume Information, pagefile.sys, desktop.ini...  Nobody made
+// them and nobody opens them, so they are never listed (Explorer's
+// default "Hide protected operating system files").  Plain hidden items
+// (AppData, .git, ProgramData) still are - there is no Hidden switch.
+static bool entry_protected(const DirEntry* e) {
+    const uint32_t hs = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+    return (e->attributes & hs) == hs;
+}
+
+// Drops the protected entries (in place, order kept) and collects the
+// bottom bar's folder / file counts.
 static void filter_entries(DirEntry* arr, size_t* count) {
     g_folder_count = g_file_count = 0;
     if (!arr || !count) return;
+    size_t k = 0;
     for (size_t i = 0; i < *count; i++) {
-        if (arr[i].is_directory) g_folder_count++;
+        if (entry_protected(&arr[i])) continue;
+        if (k != i) arr[k] = arr[i];
+        if (arr[k].is_directory) g_folder_count++;
         else g_file_count++;
+        k++;
     }
+    *count = k;
 }
 
 // ------------------------------------------------------------
@@ -14850,6 +15681,7 @@ static void sug_read(void) {
     int k = 0;
     for (size_t i = 0; i < n && k < SUG_MAX; i++) {
         if (!e[i].is_directory) continue;        // subfolders / drives only
+        if (entry_protected(&e[i])) continue;    // like the listing
         snprintf(g_sug[k].name, sizeof g_sug[k].name, "%s", e[i].name);
         snprintf(g_sug[k].path, sizeof g_sug[k].path, "%s", e[i].path);
         k++;
@@ -15069,6 +15901,7 @@ static bool tree_walk(DirEntry** arr, size_t* n, size_t* cap,
     if (cn > 1) sort_entries(ch, cn);
     bool ok = true;
     for (size_t k = 0; k < cn && ok; k++) {
+        if (entry_protected(&ch[k])) continue;     // like the listing
         ch[k].depth = (uint16_t)(parent->depth + 1);
         ok = tree_push(arr, n, cap, &ch[k]);
         if (ok && ch[k].is_directory && tree_expanded(ch[k].path))
@@ -17144,6 +17977,11 @@ static void focus_address(void) {
     snprintf(g_app.addr_buf, sizeof(g_app.addr_buf), "%s", g_app.current_path);
     g_app.addr_caret = g_app.addr_anchor = (int)strlen(g_app.addr_buf);
     caret_touch();                          // focus gain: solid caret
+    g_addr_first_inl = g_addr_first_pop = 0;  // fresh field: the path's end
+    g_addr_first_strip = 0;
+    g_addr_inline = 0;
+    g_addr_pop_w = 0;
+    addr_popup_grow();
     // The Main Search / Location Bar opens as a GLOBAL window-centered
     // overlay (exactly like the Ctrl+F search popup), NOT confined to this
     // tab/pane's toolbar.  Set here so EVERY way of focusing the address bar
@@ -17151,6 +17989,71 @@ static void focus_address(void) {
     // scoped to the pane that was actually focused.
     g_addr_popup_open = true;
     g_addr_popup_pane = g_active_pane;
+}
+
+// The visible-run start of each address field, kept in step with what the
+// draw shows (field_scroll_fit), so a click maps to the character under
+// the pointer even when the path is scrolled.
+static int addr_first_popup(int px) {
+    RectI f = addr_popup_field_rect();
+    int maxw = f.w - SC(30) - SC(12);
+    if (maxw < SC(20)) maxw = SC(20);
+    return g_addr_first_pop = field_scroll_fit(
+               g_app.addr_buf, g_app.addr_caret, g_addr_first_pop, maxw, px);
+}
+static int addr_first_inline(const RectI* r, int px) {
+    return g_addr_first_inl = field_scroll_fit(
+               g_app.addr_buf, g_app.addr_caret, g_addr_first_inl,
+               r->w - SC(16), px);
+}
+// Caret (double-click: the word) under a click in an address field whose
+// text starts at x0 on screen and is scrolled to `first`.
+static void addr_click_at(const InputState* in, int x0, int px, int first) {
+    g_app.addr_caret = first + text_caret_from_x(g_app.addr_buf + first, x0,
+                                                 px, in->x);
+    if (in->double_click)
+        text_select_word(g_app.addr_buf, &g_app.addr_caret,
+                         &g_app.addr_anchor);
+    else
+        g_app.addr_anchor = g_app.addr_caret;
+}
+// Drag-select: the caret follows the pointer; past the left edge of a
+// scrolled field it steps back one character a frame, so the hidden start
+// of a long path scrolls into view (past the right edge it does already).
+static void addr_drag_to(int mx, int x0, int px, int first) {
+    if (mx < x0 && first > 0)
+        g_app.addr_caret = utf8_prev(g_app.addr_buf, first);
+    else
+        g_app.addr_caret = first + text_caret_from_x(g_app.addr_buf + first,
+                                                     x0, px, mx);
+}
+
+// Double-click on the address bar: edit the path RIGHT THERE in the bar -
+// the same field, the whole path selected (type over it, or copy it) and
+// its end in view - instead of the centered popup a single click opens.
+static void focus_address_inline(void) {
+    focus_address();
+    g_addr_popup_open = false;
+    g_addr_popup_pane = NULL;
+    text_select_all(g_app.addr_buf, &g_app.addr_caret, &g_app.addr_anchor);
+}
+// ... and the same in the pane's own title strip, where the path is shown.
+static void focus_address_strip(void) {
+    focus_address_inline();
+    g_addr_inline = 1;
+}
+static bool addr_strip_editing(void) {
+    return g_app.addr_focused && g_addr_inline == 1 && !g_addr_popup_open;
+}
+static bool addr_strip_hover(const InputState* in) {
+    if (!addr_strip_editing() || !g_active_pane) return false;
+    RectI fr = pane_title_text_rect(g_active_pane);
+    return inside(&fr, in->x, in->y);
+}
+static int addr_first_strip(const RectI* r, int px) {
+    return g_addr_first_strip = field_scroll_fit(
+               g_app.addr_buf, g_app.addr_caret, g_addr_first_strip,
+               r->w - SC(8), px);
 }
 
 static void focus_search(void) {
@@ -17165,6 +18068,7 @@ static void focus_search(void) {
 static void blur_fields(void) {
     g_app.addr_focused = false;
     g_app.search_focused = false;
+    g_addr_inline = 0;
     // The search popup is a floating view of the focused search box: the
     // moment typing focus leaves it (pane switch, address bar, outside
     // click, Escape) it goes away with the focus, never lingering over a
@@ -17292,12 +18196,16 @@ static void set_zoom_target(float z) {
 // Ease the rendered size towards the target: half of the remaining gap per
 // frame, then snap on arrival. ~4 frames (65 ms) for a 10% step - fast
 // enough to feel instant, still animated instead of popping.
-static void zoom_animate(void) {
+// The easing runs on TIME, not frames: the same half-the-gap per 1/60 s
+// whatever the frame rate, so a slow frame never makes the next step
+// jump or the whole animation crawl.
+static void zoom_step(double dt) {
     if (g_zoom != g_zoom_target) {
         float d = g_zoom_target - g_zoom;
-        float step = d * 0.50f;
+        float k = (float)(dt / 16.7);
+        float step = d * (1.0f - (float)pow(0.5, k));
         if (step < 0.0f) step = -step;
-        if (step < 0.02f) step = 0.02f;
+        if (step < 0.02f * k) step = 0.02f * k;
         if (d < 0.0f) step = -step;
         g_zoom += step;
         if ((d > 0.0f && g_zoom >= g_zoom_target) ||
@@ -17307,9 +18215,18 @@ static void zoom_animate(void) {
     g_app.zoom = g_zoom;   // the ACTIVE pane always renders from the live value
 }
 
-// Run the animation to the end (selftest).
+static void zoom_animate(void) {
+    static double last = 0.0;
+    double now = nova_now_ms();
+    double dt = (last > 0.0) ? now - last : 16.7;
+    last = now;
+    if (dt <= 0.0 || dt > 100.0) dt = 16.7;     // first frame after idle
+    zoom_step(dt);
+}
+
+// Run the animation to the end (selftest): 60 fps frames, back to back.
 static void zoom_settle(void) {
-    for (int i = 0; i < 400 && g_zoom != g_zoom_target; i++) zoom_animate();
+    for (int i = 0; i < 400 && g_zoom != g_zoom_target; i++) zoom_step(16.7);
 }
 
 // View mode switch (Details popup menu / F3). Picked from the menu, Icons
@@ -17579,7 +18496,7 @@ static void ctx_build_file(bool is_dir, bool multi, bool mixed) {
 static void ctx_build_bg(void) {
     g_m_n = 0;
     g_sub_open = -1;
-    bool clip = clip_has();
+    bool clip = clip_can_paste();      // also files copied in Explorer
     if (clip) {
         ctx_add("Paste", CTX_CMD_PASTE, true);
         ctx_add("Paste shortcut", CTX_CMD_PASTE_SHORTCUT, true);
@@ -18058,9 +18975,11 @@ static void ctx_run(int cmd) {
         break;
     }
     case CTX_CMD_PASTE:
-        // The app's own clipboard first; if it is empty, whatever another
-        // application put on the Windows clipboard (CF_HDROP).
-        if (!clip_has() && !clip_import_system()) {
+        // The newest Windows clipboard content wins: the app's own Cut /
+        // Copy while it is still there, otherwise whatever another
+        // application (Explorer...) put there as files (CF_HDROP).
+        clip_sync_system();
+        if (!clip_has()) {
             set_status("Clipboard is empty");
             break;
         }
@@ -18070,12 +18989,13 @@ static void ctx_run(int cmd) {
             bool mv = (g_clip.mode == CLIP_CUT);
             if (paste_start(g_clip.paths, g_clip.count, mv,
                             g_app.current_path) && mv)
-                clip_clear();             // a cut is consumed by its paste
+                clip_consume_cut();       // a cut is consumed by its paste
         }
         break;
     case CTX_CMD_PASTE_SHORTCUT:
         // A real .lnk per clipboard entry, written into this folder.
-        if (!clip_has() && !clip_import_system()) {
+        clip_sync_system();
+        if (!clip_has()) {
             set_status("Clipboard is empty");
             break;
         }
@@ -21510,6 +22430,15 @@ static void handle_mouse(const Layout* L, InputState* in) {
         in->wheel = 0;                     // consumed: no scroll this frame
         return;
     }
+    // A click on a pane's path label that never became a pane drag opens
+    // the centered location panel (see the press, by the title [x]).
+    if (!in->left_down && g_title_click_pane) {
+        Pane* tp = g_title_click_pane;
+        int dx = in->x - g_title_click_x, dy = in->y - g_title_click_y;
+        g_title_click_pane = NULL;
+        if (!g_drag_split && tp == g_active_pane && dx * dx + dy * dy <= 25)
+            focus_address();
+    }
     // a press that never grew into a drag must not arm the next one
     if (!in->left_down && !g_drag_split) g_drag_split_armed = false;
     // (g_tab_armed is deliberately NOT cleared here: a plain click on a
@@ -21668,7 +22597,10 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 hand = true;
             else if (field_hover_text(&pf, in))
                 platform_set_cursor(NOVA_CURSOR_IBEAM);
-        } else if (((g_app.addr_focused || L->crumb_n == 0) &&
+        } else if (addr_strip_hover(in)) {
+            platform_set_cursor(NOVA_CURSOR_IBEAM);
+        } else if ((((g_app.addr_focused && !addr_strip_editing()) ||
+                     L->crumb_n == 0) &&
                        field_hover_text(&L->addr_field, in)) ||
                    field_hover_text(&L->search_field, in)) {
             RectI s = L->search_field;
@@ -21692,12 +22624,21 @@ static void handle_mouse(const Layout* L, InputState* in) {
     if (g_text_drag && in->left_down) {
         if (g_text_drag == 1 && g_app.addr_focused) {
             int tx = L->addr_field.x + SC(8);
+            int first;
+            int px = L->text_med;
             if (g_addr_popup_open && g_addr_popup_pane) {
                 RectI pf = addr_popup_field_rect();
                 tx = pf.x + SC(30);
+                first = addr_first_popup(px);
+            } else if (addr_strip_editing() && g_active_pane) {
+                RectI fr = pane_title_text_rect(g_active_pane);
+                tx = fr.x + SC(4);
+                px = L->text_small;
+                first = addr_first_strip(&fr, px);
+            } else {
+                first = addr_first_inline(&L->addr_field, px);
             }
-            g_app.addr_caret = text_caret_from_x(g_app.addr_buf, tx,
-                                                 L->text_med, in->x);
+            addr_drag_to(in->x, tx, px, first);
         } else if (g_text_drag == 2 && g_app.search_focused) {
             int tx = L->search_field.x + SC(26);
             if (g_search_popup_open && g_search_popup_pane) {
@@ -22105,9 +23046,9 @@ static void handle_mouse(const Layout* L, InputState* in) {
             // Click in the path field: place the caret WITHOUT resetting the
             // buffer (focus_address would discard in-progress edits).
             RectI fld = addr_popup_field_rect();
-            field_click_caret(&fld, in, g_app.addr_buf,
-                              &g_app.addr_caret, &g_app.addr_anchor,
-                              fld.x + SC(30), L->text_med);
+            if (inside(&fld, in->x, in->y))
+                addr_click_at(in, fld.x + SC(30), L->text_med,
+                              addr_first_popup(L->text_med));
             g_text_drag = 1;                    // drag-select in the popup
             return;
         }
@@ -22564,11 +23505,52 @@ static void handle_mouse(const Layout* L, InputState* in) {
             }
         }
 
+        // ---- double-click on the address bar: edit the path right there
+        //      in the bar (no centered popup).  If the first click of the
+        //      pair landed on a crumb and jumped there, that jump is taken
+        //      back first - the path edited is the one double-clicked.
+        if (in->double_click && inside(&NL->addr_field, in->x, in->y)) {
+            if (g_crumb_undo.pane == g_active_pane && g_crumb_undo.path[0] &&
+                GetTickCount() - g_crumb_undo.tick <=
+                    GetDoubleClickTime() + 100 &&
+                strcmp(g_crumb_undo.path, g_app.current_path) != 0) {
+                g_app.history_count = g_crumb_undo.hist;
+                g_app.fwd_count = g_crumb_undo.fwd;
+                load_dir(g_crumb_undo.path);
+                memcpy(g_recents, g_crumb_undo.recents, sizeof g_recents);
+                g_recent_n = g_crumb_undo.recent_n;
+                build_sidebar();
+            }
+            g_crumb_undo.path[0] = '\0';
+            focus_address_inline();
+            g_text_drag = 0;
+            return;
+        }
+        // Already editing in the bar itself: a click there only moves the
+        // caret (and starts a drag-select) - it must neither navigate a
+        // crumb hidden under the text nor throw the edit away.
+        if (g_app.addr_focused && !g_addr_popup_open && g_addr_inline == 0 &&
+            inside(&NL->addr_field, in->x, in->y)) {
+            addr_click_at(in, NL->addr_field.x + SC(8), NL->text_med,
+                          addr_first_inline(&NL->addr_field, NL->text_med));
+            g_text_drag = 1;
+            return;
+        }
+
         // ---- breadcrumb pills live INSIDE the address field: test them
         //      first, a click on a segment must navigate, not focus ----
         for (int i = 0; i < NL->crumb_n; i++) {
             const RectI* s = &NL->crumb_seg[i];
             if (s->w > 0 && inside(s, in->x, in->y)) {
+                // remembered for one double-click interval (see above)
+                snprintf(g_crumb_undo.path, sizeof g_crumb_undo.path, "%s",
+                         g_app.current_path);
+                g_crumb_undo.hist = g_app.history_count;
+                g_crumb_undo.fwd = g_app.fwd_count;
+                g_crumb_undo.pane = g_active_pane;
+                g_crumb_undo.tick = GetTickCount();
+                memcpy(g_crumb_undo.recents, g_recents, sizeof g_recents);
+                g_crumb_undo.recent_n = g_recent_n;
                 navigate(g_crumb_path[i], true);
                 return;
             }
@@ -22693,6 +23675,33 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 if (xc != g_active_pane) activate_pane(xc);
                 pane_close_active();
                 return;
+            }
+        }
+
+        // ---- the title strip's PATH label: one click opens the centered
+        //      location panel with the whole path, a double-click edits
+        //      the path right here in the strip.  The single click acts on
+        //      RELEASE, so grabbing the strip to move the pane still works.
+        g_title_click_pane = NULL;
+        if (g_pane_root) {
+            Pane* tp = pane_title_path_at(g_pane_root, in->x, in->y);
+            if (tp) {
+                if (tp != g_active_pane) activate_pane(tp);
+                if (in->double_click) {
+                    focus_address_strip();
+                    g_text_drag = 0;
+                    return;
+                }
+                if (addr_strip_editing()) {
+                    RectI fr = pane_title_text_rect(tp);
+                    addr_click_at(in, fr.x + SC(4), L->text_small,
+                                  addr_first_strip(&fr, L->text_small));
+                    g_text_drag = 1;
+                    return;
+                }
+                g_title_click_pane = tp;
+                g_title_click_x = in->x;
+                g_title_click_y = in->y;
             }
         }
 
@@ -23544,6 +24553,7 @@ static char g_init_path[MAX_PATH + 8];
 static bool g_bench = false;
 static bool g_bench_ops = false;   // copy / delete bench (--bench-ops)
 static bool g_bench_nav = false;   // navigation/icon bench instead of search
+static bool g_bench_exr = false;   // EXR thumbnail / zoom bench
 static char g_bench_root[1024];
 static char g_bench_query[64] = "zeta";
 static int g_bench_runs = 3;
@@ -23576,23 +24586,69 @@ static bool g_sess_dirty = false;  // a workspace change waits for a save
 static unsigned long g_sess_when = 0;   // GetTickCount() of that change
 static bool g_sess_restoring = false;   // suppresses dirty marks (loops)
 
-static void session_init(void) {
+static void session_path_resolve(char* out, size_t cap) {
     // TEST SEAM: NOVA_SESSION_FILE redirects the store exactly like
     // NOVA_SETTINGS_FILE does - verification runs never come near the
     // user's real session data.
-    g_sess_file[0] = '\0';
+    out[0] = '\0';
     char v[1100];
     DWORD n = GetEnvironmentVariableA("NOVA_SESSION_FILE", v, (DWORD)sizeof(v));
     if (n > 0 && n < sizeof(v)) {
-        snprintf(g_sess_file, sizeof(g_sess_file), "%s", v);
+        snprintf(out, cap, "%s", v);
         return;
     }
-    char dir[1200], p[1400];
+    char dir[1200];
     if (ct_app_dir(dir, sizeof(dir))) {
-        int w = snprintf(p, sizeof(p), "%s\\session.txt", dir);
-        if (w > 0 && (size_t)w < sizeof(p))
-            snprintf(g_sess_file, sizeof(g_sess_file), "%s", p);
+        int w = snprintf(out, cap, "%s\\session.txt", dir);
+        if (w <= 0 || (size_t)w >= cap) out[0] = '\0';
     }
+}
+
+// ---- MAIN window vs EXTRA windows -------------------------------------
+// Every launch of NovaFile is its own window and its own process.  The
+// FIRST one is the main window: it restores the saved session (its tabs)
+// and keeps saving it.  Every window opened while it runs is an EXTRA
+// window: it starts fresh - one new tab, nothing from the old session -
+// and never writes the session file, so it can neither show the main
+// window's tabs again nor overwrite them.  The once-per-start chores that
+// touch shared files (cache trim, update check) also run in the main
+// window only, so opening several windows at once never has them racing
+// each other.  When the main window closes, the next NovaFile started
+// becomes the main window and gets the saved tabs back.
+// The flag is a named mutex per session store (a test's redirected store
+// gets its own), held by the main window's UI thread until it exits.
+static HANDLE g_primary_mutex = NULL;
+
+static void instance_claim(void) {
+    char p[1400];
+    session_path_resolve(p, sizeof p);
+    for (char* c = p; *c; c++)                       // paths: any case
+        if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+    char name[80];
+    snprintf(name, sizeof name, "Local\\NovaFile.Main.%016llx",
+             tc_hash(p[0] ? p : "novafile"));
+    g_primary_mutex = CreateMutexA(NULL, TRUE, name);
+    if (g_primary_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_primary_mutex);                // someone else's
+        g_primary_mutex = NULL;
+        g_primary = false;
+    } else {
+        g_primary = true;                            // (no mutex: alone)
+    }
+    printf("[OK] Window: %s\n", g_primary
+               ? "main (saved session restored and kept)"
+               : "extra (fresh start, session left to the main window)");
+}
+
+static void instance_release(void) {
+    if (!g_primary_mutex) return;
+    ReleaseMutex(g_primary_mutex);
+    CloseHandle(g_primary_mutex);
+    g_primary_mutex = NULL;
+}
+
+static void session_init(void) {
+    session_path_resolve(g_sess_file, sizeof g_sess_file);
 }
 
 // Settings switch side effect (fires on every toggle and on load; at
@@ -23610,6 +24666,7 @@ static void session_apply(bool on) {
 
 static void session_mark_dirty(void) {
     if (!g_opt_restore || g_sess_restoring || !g_sess_file[0]) return;
+    if (!g_primary) return;          // an extra window never saves tabs
     g_sess_dirty = true;
     g_sess_when = GetTickCount();
 }
@@ -23684,6 +24741,7 @@ static Pane* session_leaf_at(Pane* p, int want, int* counter) {
 // snapshot stays untouched ("preserve current state on save failure").
 static void session_save_now(void) {
     g_sess_dirty = false;   // consumed either way: never a retry loop
+    if (!g_primary) return;          // the main window owns the snapshot
     if (!g_opt_restore || !g_sess_file[0] || g_ws_n <= 0 || !g_pane_root)
         return;
     pane_sync_active();     // the live pane's state joins its tree first
@@ -23691,7 +24749,10 @@ static void session_save_now(void) {
     g_ws[g_ws_cur].active = g_active_pane; // a split/close may have
                                            // replaced the stored root
     char tmp[1440];
-    int w = snprintf(tmp, sizeof(tmp), "%s.tmp", g_sess_file);
+    // per-process name: two NovaFile windows saving at once never share
+    // (and never truncate) one half-written temp file
+    int w = snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", g_sess_file,
+                     (unsigned long)GetCurrentProcessId());
     if (w <= 0 || (size_t)w >= sizeof(tmp)) return;
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
@@ -24169,6 +25230,7 @@ static bool app_init(void) {
 
     printf("=== " APP_NAME " " NOVA_VERSION " ===\n");
     printf("C | Win32 platform layer | GDI renderer | stb_sprintf.h\n\n");
+    instance_claim();                   // main window or an extra one
 
     g_app.platform = platform_init();
     if (!g_app.platform) {
@@ -24323,7 +25385,7 @@ static bool app_init(void) {
     // missing / corrupted / stale snapshot must NEVER stop NovaFile
     // from opening - any failure falls through to the fresh default.
     const char* home = platform_get_home_directory();
-    if (g_opt_restore && session_restore()) {
+    if (g_primary && g_opt_restore && session_restore()) {
         // A command-line folder joins the restored session as one
         // extra (cap-aware) tab instead of replacing it.
         if (g_init_path[0] && dir_exists(g_init_path))
@@ -27724,18 +28786,26 @@ static void run_selftest(void) {
         if (!deferred) printf("[selftest] FAIL: shell lookup ignored the budget\n");
     }
 
-    // Every item is listed: hidden / system ones are not filtered out.
+    // Every item is listed except Windows' protected ones (hidden AND
+    // system: $RECYCLE.BIN, desktop.ini...); plain hidden items stay.
     printf("[selftest] hidden files listed...\n");
     {
         navigate(platform_get_home_directory(), true);
-        size_t raw = 0;
+        size_t raw = 0, want = 0, prot = 0;
         DirEntry* all = g_app.platform->get_directory_entries(
             platform_get_home_directory(), &raw);
+        for (size_t i = 0; all && i < raw; i++) {
+            if (entry_protected(&all[i])) prot++;
+            else want++;
+        }
+        bool none_shown = true;
+        for (size_t i = 0; i < g_app.count; i++)
+            if (entry_protected(&g_app.entries[i])) none_shown = false;
         free(all);
-        printf("[selftest] listed=%u on disk=%u\n",
-               (unsigned)g_app.count, (unsigned)raw);
-        if (g_app.count != raw)
-            printf("[selftest] FAIL: an item was filtered out\n");
+        printf("[selftest] listed=%u on disk=%u protected=%u\n",
+               (unsigned)g_app.count, (unsigned)raw, (unsigned)prot);
+        if (g_app.count != want || !none_shown)
+            printf("[selftest] FAIL: listing is not 'all but protected'\n");
     }
 
     // The thumbnail cache folder stays under its size cap (startup sweep).
@@ -34566,6 +35636,106 @@ static void run_bench_ops(void) {
     }
 }
 
+// "--bench-exr <folder>": EXR thumbnails end to end, in the grid.
+//  load  - per zoom level: open the folder with cold in-memory caches
+//          (the disk cache is whatever LOCALAPPDATA holds - empty = cold)
+//          and pump real frames until every visible EXR shows ITS OWN
+//          size: time, frames, slowest frame.
+//  zoom  - Ctrl+wheel-like steps on a loaded grid: every frame's cost
+//          while the size animates and until the pictures are sharp
+//          again (the "jerk" is the slowest frame).
+static bool bench_exr_ready(const DirEntry* e) {
+    if (!exr_is_exr_name(e->path)) return true;
+    if (e->tbmp_idx < 0 || e->tbmp_idx >= THUMB_BMP_CACHE) return false;
+    const ThumbBmp* t = &g_tbmps[e->tbmp_idx];
+    return t->used && !t->pending && t->hbm && strstr(t->key, e->path) == t->key;
+}
+
+static int bench_exr_frame(int w, int h, double* pms, int* nvis) {
+    Layout L;
+    zoom_animate();                       // what the real frame does first
+    compute_layout(&L, w, h);
+    double p0 = nova_now_ms();
+    paint();
+    *pms = nova_now_ms() - p0;
+    int vis = L.rows_visible * L.cols, ready = 0;
+    if (vis > (int)g_app.view_count) vis = (int)g_app.view_count;
+    for (int i = 0; i < vis; i++) {
+        size_t vi = (size_t)(g_app.scroll + i);
+        if (vi >= g_app.view_count) { vis = i; break; }
+        if (bench_exr_ready(&g_app.entries[g_app.view[vi]])) ready++;
+    }
+    *nvis = vis;
+    return ready;
+}
+
+static void run_bench_exr(void) {
+    if (!g_bench_root[0]) { printf("[bench-exr] no folder given\n"); return; }
+    int w = 0, h = 0;
+    platform_window_size(&w, &h);
+    set_view_mode(MODE_ICONS, true);
+    static const float zooms[3] = {0.6f, 1.5f, 3.0f};
+    for (int zi = 0; zi < 3; zi++) {
+        g_zoom = g_zoom_target = zooms[zi];
+        zoom_animate();
+        load_dir(g_bench_root);
+        tbmp_clear();
+        icons_clear();
+        g_app.scroll = 0;
+        double t0 = nova_now_ms(), worst = 0.0, pms = 0.0;
+        int frames = 0, ready = 0, vis = 0;
+        while (nova_now_ms() - t0 < 20000.0) {
+            ready = bench_exr_frame(w, h, &pms, &vis);
+            frames++;
+            if (pms > worst) worst = pms;
+            if (vis > 0 && ready >= vis) break;
+            platform_wait(4);
+        }
+        printf("[bench-exr] load zoom %d%%: %d/%d sharp in %.0f ms, %d frames, "
+               "slowest frame %.1f ms\n", zoom_percent(zooms[zi]), ready, vis,
+               nova_now_ms() - t0, frames, worst);
+    }
+    // zoom steps on the loaded grid (4 wheel notches in, then out)
+    static const float steps[4] = {0.75f, 1.2f, 0.9f, 0.6f};
+    g_zoom = g_zoom_target = 0.6f;
+    zoom_animate();
+    load_dir(g_bench_root);
+    {
+        double pms; int vis, fr = 0;
+        double t0 = nova_now_ms();
+        while (nova_now_ms() - t0 < 20000.0 && fr < 4000) {
+            int r = bench_exr_frame(w, h, &pms, &vis);
+            fr++;
+            if (vis > 0 && r >= vis) break;
+            platform_wait(4);
+        }
+    }
+    for (int si = 0; si < 4; si++) {
+        g_zoom_target = quantize_zoom(steps[si]);
+        double t0 = nova_now_ms(), worst = 0.0, sum = 0.0, anim_worst = 0.0;
+        int frames = 0, anim_frames = 0, ready = 0, vis = 0;
+        double settled_at = -1.0;
+        while (nova_now_ms() - t0 < 20000.0) {
+            bool anim = zoom_settling();
+            double pms;
+            ready = bench_exr_frame(w, h, &pms, &vis);
+            frames++;
+            sum += pms;
+            if (pms > worst) worst = pms;
+            if (anim) { anim_frames++; if (pms > anim_worst) anim_worst = pms; }
+            if (!zoom_settling() && settled_at < 0) settled_at = nova_now_ms() - t0;
+            if (!zoom_settling() && vis > 0 && ready >= vis) break;
+            platform_wait(4);
+        }
+        printf("[bench-exr] zoom to %d%%: animation %d frames (slowest %.1f ms, "
+               "settled %.0f ms) | sharp %d/%d after %.0f ms | %d frames, avg "
+               "%.1f ms, slowest %.1f ms\n", zoom_percent(g_zoom_target),
+               anim_frames, anim_worst, settled_at, ready, vis,
+               nova_now_ms() - t0, frames, frames ? sum / frames : 0.0, worst);
+    }
+    bench_print_mem();
+}
+
 static void run_bench_nav(void) {
     char fix[1024], tmp[MAX_PATH + 16];
     GetTempPathA((DWORD)sizeof tmp, tmp);
@@ -35271,6 +36441,42 @@ static Pane* pane_title_strip_at(Pane* p, int x, int y) {
     return inside(&tr, x, y) ? p : NULL;
 }
 
+// The path label of a pane's title strip (between the folder icon and the
+// [x] / Maximized badge).  Drawing, the in-place edit field and the click
+// test all read this one rect.
+static RectI pane_title_text_rect(const Pane* p) {
+    RectI tt = pane_body_rect(p);
+    bool maxed = (p == pane_max_live());
+    int x0 = tt.x + SC(21);
+    int right = (maxed ? pane_max_pill_rect(tt).x : pane_close_rect(tt).x) -
+                SC(2);
+    if (right < x0 + SC(28)) right = x0 + SC(28);
+    return (RectI){x0, tt.y + SC(2), right - x0, PANE_TITLE_H - SC(4)};
+}
+
+// Which leaf's PATH label is under (x, y)?  Only the drawn text counts (the
+// rest of the strip stays a plain drag handle), the whole box while that
+// path is being edited in place.
+static Pane* pane_title_path_at(Pane* p, int x, int y) {
+    if (!p) return NULL;
+    if (p->kind != PN_LEAF) {
+        Pane* hit = pane_title_path_at(p->left, x, y);
+        return hit ? hit : pane_title_path_at(p->right, x, y);
+    }
+    if (p->rect.w <= 0 || p->rect.h <= 0) return NULL;     // hidden
+    RectI r = pane_title_text_rect(p);
+    if (!(p == g_active_pane && addr_strip_editing())) {
+        const char* path = (p == g_active_pane) ? g_app.current_path
+                                                : p->folder.current_path;
+        if (!path[0]) return NULL;
+        char nm[1100];
+        fit_path_mid(path, nm, sizeof nm, r.w - SC(8), SC(12));
+        int tw = (int)measure_px(nm, SC(12)) + SC(8);
+        if (tw < r.w) r.w = tw;
+    }
+    return inside(&r, x, y) ? p : NULL;
+}
+
 // Switch the borrowed g_app window to another pane. The outgoing pane is
 // synced first (it keeps its path / selection / scroll / tabs / filter),
 // then the incoming pane's stored state becomes the app state.
@@ -35645,14 +36851,43 @@ static void render_pane_view(Pane* p, const Layout* win) {
         // The pane header keeps its folder path (unchanged single-pane
         // design); it simply ends before the [x] now that the split-only
         // search pill is gone.  The address breadcrumb lives in row 2.
+        // A path too long for the strip loses its MIDDLE, never its end
+        // (fit_path_mid); a click opens the centered panel with all of it,
+        // a double-click edits it right here in the strip.
         bool maxed = (p == pane_max_live());
-        int path_w = (maxed ? pane_max_pill_rect(tt).x
-                            : pane_close_rect(tt).x) - SC(6) - (tt.x + SC(25));
+        RectI fr = pane_title_text_rect(p);
+        int path_w = fr.w - SC(8);
         if (path_w < SC(20)) path_w = SC(20);
-        char nm[512];
-        fit_text(g_app.current_path, nm, sizeof(nm), path_w, L.text_small);
-        text_px(nm, tt.x + SC(25), tt.y + (PANE_TITLE_H - L.text_small) / 2,
-                L.text_small, act ? P->text : P->dim);
+        int ty = tt.y + (PANE_TITLE_H - L.text_small) / 2;
+        if (act && addr_strip_editing()) {
+            rrect(fr.x, fr.y, fr.w, fr.h, SC(4), P->field, focus_border(),
+                  1.5f);
+            int px = L.text_small, tx = fr.x + SC(4);
+            int line_h = renderer_text_height(g_app.renderer, (float)px);
+            if (line_h < 1) line_h = px;
+            int ly = fr.y + (fr.h - line_h) / 2;
+            int lim = fr.x + fr.w - SC(2);
+            if (g_app.addr_buf[0]) {
+                int first = addr_first_strip(&fr, px);
+                int car = g_app.addr_caret - first;
+                int anc = g_app.addr_anchor - first;
+                if (anc < 0) anc = 0;
+                field_selection(g_app.addr_buf + first, car, anc, tx, ly, px,
+                                line_h, lim);
+                field_text_from(g_app.addr_buf, first, tx, ly, px, path_w,
+                                P->text);
+                field_caret(g_app.addr_buf + first, car, true, tx, ly, px,
+                            line_h, lim);
+            } else {
+                field_caret("", 0, true, tx, ly, px, line_h, lim);
+            }
+        } else {
+            char nm[1100];
+            fit_path_mid(g_app.current_path, nm, sizeof(nm), path_w,
+                         L.text_small);
+            text_px(nm, tt.x + SC(25), ty, L.text_small,
+                    act ? P->text : P->dim);
+        }
         RectI xr = pane_close_rect(tt);
         bool ch = inside(&xr, in->x, in->y);
         int cx = xr.x + (xr.w - SC(9)) / 2, cy = xr.y + (xr.h - SC(9)) / 2;
@@ -36077,16 +37312,34 @@ static RectI splitter_handle_rect(Pane* p) {
 #define HOT_TAIL_MS   1200   // full rate this long after the last activity
 #define BEAT_IDLE_MS   500   // idle repaint (status clock, retries)
 #define BEAT_CARET_MS   80   // a focused text field: keep the caret blinking
+#define WORK_FG_MS      33   // background work, window in front: ~30 fps
+#define WORK_BG_MS     250   // ... window behind another app: 4 fps
 
-static bool app_busy(void) {
-    if (g_tc_qn > 0 || g_tc_iqn > 0 || g_tc_rn > 0 ||
+// Two kinds of "busy" pace the frames differently:
+//  - app_work_busy: something is being made in the BACKGROUND (icons and
+//    thumbnails landing, a folder scan, a copy).  The picture changes a
+//    little at a time, so ~30 repaints a second show it just as fast -
+//    at half the CPU - and a window in the background only needs a few.
+//    Running every loading window at 60 full repaints a second is what
+//    made several NovaFile windows together slow the whole PC down.
+//  - app_anim_busy: the user is moving something (zoom, drags, the
+//    sidebar sliding, a held button) - that keeps the full 60.
+static bool app_work_busy(void) {
+    if (g_tc_qn > 0 || g_tc_iqn > 0 || g_tc_fqn > 0 || g_tc_rn > 0 ||
         InterlockedCompareExchange(&g_tc_inflight, 0, 0) > 0)
         return true;                         // icons / thumbnails landing
     if (g_srch_state == SRCH_RUN) return true;               // folder scan
     if (InterlockedCompareExchange(&g_props_running, 0, 0)) return true;
     if (paste_busy()) return true;                           // copy / move
     if (del_busy()) return true;                             // delete
-    if (zoom_settling() || g_shell_burst > 0) return true;   // animations
+    if (g_shell_burst > 0) return true;      // catching up on thumbnails
+    if (folder_watch_pending()) return true;      // a folder change lands soon
+    return false;
+}
+
+static bool app_anim_busy(void) {
+    if (zoom_settling()) return true;                        // animations
+    if (g_smooth_owed) return true;      // cells still drawn from a stand-in
     if (g_drag_split || g_tab_drag || g_splitter_drag || g_size_drag)
         return true;
     if (g_rad_open || g_close_pending) return true;
@@ -36096,7 +37349,6 @@ static bool app_busy(void) {
     if (g_sb_drag) return true;
     if (g_side_anim != (g_opt_sidebar ? 1.0f : 0.0f)) return true;   // sliding
     if (g_tip_pending) return true;                                  // tooltip due
-    if (folder_watch_pending()) return true;      // a folder change lands soon
     return false;
 }
 
@@ -36119,6 +37371,7 @@ static void app_run(bool selftest) {
     int frames = 0;
     DWORD last_active = GetTickCount();
     DWORD last_paint = 0;
+    bool work_wake = false;              // a worker result waits for paint
 #ifdef NOVA_DEMO
     if (!selftest && demo_init()) {
         // scripted, invisible recording at a steady 30 frames a second
@@ -36151,7 +37404,8 @@ static void app_run(bool selftest) {
 
     if (selftest && !g_smoke) run_selftest();
     if (g_bench) {                     // benchmark mode: measure, then out
-        if (g_bench_nav) run_bench_nav();
+        if (g_bench_exr) run_bench_exr();
+        else if (g_bench_nav) run_bench_nav();
         else if (g_bench_ops) run_bench_ops();
         else run_bench();
         g_app.running = false;
@@ -36164,7 +37418,7 @@ static void app_run(bool selftest) {
         update_init();
         g_ents[CMD_UPD_SOURCE].how = update_source_text();
         g_ents[CMD_UPD_STATUS].how = update_status_text();
-        if (g_update_auto) update_startup();
+        if (g_update_auto && g_primary) update_startup();   // main window
     }
 
     // First start ever: the short welcome tour (never in test runs).
@@ -36206,7 +37460,8 @@ static void app_run(bool selftest) {
         {
             static DWORD last_upd = 0;
             if (!last_upd) last_upd = GetTickCount();
-            if (!selftest && !g_bench && g_update_auto && !update_ready() &&
+            if (!selftest && !g_bench && g_update_auto && g_primary &&
+                !update_ready() &&
                 GetTickCount() - last_upd > 30u * 60u * 1000u) {
                 last_upd = GetTickCount();
                 update_kick_check(false);
@@ -36232,19 +37487,34 @@ static void app_run(bool selftest) {
         }
 
         DWORD now = GetTickCount();
-        if (platform_last_activity() > 0 || app_busy()) last_active = now;
+        if (platform_last_activity() > 0 || app_anim_busy()) last_active = now;
         bool hot = selftest || (now - last_active) < HOT_TAIL_MS;
         bool minimized = platform_window_minimized();
         int beat = app_beat_ms();
+        // Background work: a repaint every work_ms while it lasts, plus
+        // one right after any worker's wake-up (the result shows at once).
+        bool fg = g_app.hwnd && GetForegroundWindow() == (HWND)g_app.hwnd;
+        int work_ms = fg ? WORK_FG_MS : WORK_BG_MS;
+        if (platform_take_wake()) work_wake = true;
+        bool work = work_wake || app_work_busy();
+        int since = (int)(now - last_paint);
         if (!minimized &&
-            (hot || last_paint == 0 || (int)(now - last_paint) >= beat)) {
+            (hot || last_paint == 0 || since >= beat ||
+             (work && since >= work_ms))) {
             platform_invalidate();
             paint();
             last_paint = now;
+            work_wake = false;
         }
 
         if (selftest && ++frames >= 3) break;
-        if (hot && !minimized) {
+        if (work && !hot && !minimized) {
+            // Work in the background: sleep until the next work frame (or
+            // input, or a worker's wake-up - MsgWaitForMultipleObjects).
+            int wait = work_ms - (int)(GetTickCount() - last_paint);
+            if (wait < 1) wait = 1;
+            platform_wait(wait);
+        } else if (hot && !minimized) {
             // Full rate: ~60 frames a second, but the wait ends the moment
             // input arrives (MsgWaitForMultipleObjects), and the time the
             // frame itself took is subtracted.  The old blind Sleep(16)
@@ -36281,6 +37551,7 @@ static void app_shutdown(void) {
     // be a double free).
     pane_sync_active();
     session_save_now();      // final snapshot (no-op when the switch is OFF)
+    instance_release();      // the next NovaFile started is the main one
     g_app.view = NULL;
     g_app.view_count = 0;
     g_app.entries = NULL;
@@ -36341,6 +37612,10 @@ int main(int argc, char* argv[]) {
         else if (strcmp(argv[i], "--bench-nav") == 0) {
             g_bench = true;
             g_bench_nav = true;
+        }
+        else if (strcmp(argv[i], "--bench-exr") == 0) {
+            g_bench = true;
+            g_bench_exr = true;
         }
         else if (strncmp(argv[i], "--bench-query=", 14) == 0)
             snprintf(g_bench_query, sizeof g_bench_query, "%s", argv[i] + 14);

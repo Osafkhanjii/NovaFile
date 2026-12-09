@@ -138,6 +138,7 @@ void platform_invalidate(void);                   // request a repaint
 int  platform_last_activity(void);   // messages (non-paint) the last poll handled
 void platform_wait(int ms);          // wait for a message or ms, whichever first
 void platform_wake(void);            // any thread: wake the UI loop now
+bool platform_take_wake(void);   // a wake arrived since the last call
 bool platform_window_minimized(void);
 // Files dropped onto the window since the last call (Explorer drag-in).
 // Returns the count; *out = malloc'd array of malloc'd paths (caller frees).

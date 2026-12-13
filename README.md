@@ -429,4 +429,4 @@ Copyright (c) 2026 NovaFile. **All rights reserved.**
 
 This repository is published for viewing only. No license is granted
 to use, copy, modify, merge, publish, distribute, sublicense, or sell
-the code, assets, or installer.
+the code, assets, or installer. See `LICENSE`.

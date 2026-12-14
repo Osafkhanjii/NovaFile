@@ -41,8 +41,19 @@ AppId={{7F3A9C21-5D84-4E6B-9C07-2A81F4D6B3E5}
 AppName=NovaFile Explorer
 AppVersion={#AppVer}
 AppPublisher={#Publisher}
+AppPublisherURL=https://novafile-website.netlify.app
+AppSupportURL=https://novafile-website.netlify.app
+AppUpdatesURL=https://github.com/Osafkhanjii/NovaFile/releases
+; Full version metadata on setup.exe: heuristic/ML antivirus engines score
+; an installer with empty company/description/copyright fields as more
+; suspicious (false positives such as "ObfuscatedPoly" on VirusTotal).
 VersionInfoVersion={#AppVerNum}
 VersionInfoProductTextVersion={#AppVer}
+VersionInfoCompany={#Publisher}
+VersionInfoDescription={#MyAppName} Setup
+VersionInfoCopyright=Copyright (c) {#Publisher}
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#AppVerNum}
 DefaultDirName={localappdata}\Programs\NovaFile
 DefaultGroupName=NovaFile Explorer
 DisableProgramGroupPage=yes

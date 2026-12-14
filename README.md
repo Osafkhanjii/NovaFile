@@ -231,7 +231,7 @@ is in this repository. Output: `build\NovaFile.exe` (~955 KB).
 | Enter or Right             | Open folder / run file          |
 | Backspace or Left          | Go to the parent folder         |
 | F3                         | Details <-> Icons               |
-| Ctrl+wheel                 | Size in / out (10% steps, animated) |
+| Ctrl+wheel                 | Size in / out (20% steps, animated) |
 | Zoom popup slider (drag)   | Set the size directly (15%-100%) |
 | Zoom popup + / -           | Size larger / smaller           |
 | Bottom view control (click)| Step view: Details -> List -> Tree -> Icons -> XL |

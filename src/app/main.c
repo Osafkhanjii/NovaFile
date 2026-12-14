@@ -482,6 +482,8 @@ typedef struct {
                            // image list - the crisp source for ANY cell
                            // size; bmp32 stays the 32px fallback
     unsigned char big_state; // 0 = not tried yet, 1 = HD ok, 2 = no HD
+    bool is_file;          // a listing said "regular file" (not a folder):
+                           // the worker may take its TYPE icon by name
     unsigned int stamp;
     unsigned char tries;   // failed attempts (retried, not cached forever)
     unsigned int retry_at; // frame of the next allowed attempt
@@ -496,7 +498,9 @@ static bool g_ole_ready = false;
 // frame gets a budget: the rest keep their drawn/old fallback and are
 // retried on the next frame (state "pending").
 #define ICONS_PER_FRAME 512        // hard caps ... per FRAME the shell work
-#define THUMBS_PER_FRAME 32        // gets at most these many calls
+#define THUMBS_PER_FRAME 128       // gets at most these many calls
+                                   // (thumbnails only QUEUE now - a whole
+                                   // page goes out in one frame, not 3)
 #define FRAME_SHELL_MS 10          // ... and never more than this many ms
 // Round 14 "10x fast load": while a folder is STILL FILLING IN (a
 // navigation happened or a frame ran out of time = queued shell work)
@@ -608,6 +612,8 @@ typedef struct {
     unsigned char tries;   // failed attempts so far
     unsigned int retry_at; // frame when the next attempt is allowed
     int big1;              // 1 + slot of the same file decoded BIGGER (0 = none)
+    unsigned int bytes;    // pixel memory of hbm (set when a worker's
+                           // result lands; see tbmp_trim)
 } ThumbBmp;
 static ThumbBmp g_tbmps[THUMB_BMP_CACHE];
 static unsigned int g_tbmp_stamp = 1;
@@ -3783,7 +3789,10 @@ static void fsq_flush(FsQueue* q) {
         HANDLE th[8];
         int nt = 0;
         for (int t = 1; t < want; t++) {
-            th[nt] = CreateThread(NULL, 64 * 1024, fsq_worker, q,
+            // 256 KB RESERVED (only touched pages cost memory): CopyFile
+            // runs inside other software's hooks too (antivirus, cloud
+            // sync), and 64 KB could overflow there under a big paste.
+            th[nt] = CreateThread(NULL, 256 * 1024, fsq_worker, q,
                                   STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
             if (th[nt]) nt++;
         }
@@ -5599,6 +5608,26 @@ static void build_sidebar(void) {
     }
 
     side_add(SIDE_HEAD, "Storage", NULL, false);
+#ifdef NOVA_DEMO
+    // DEMO BUILD ONLY: NOVA_DEMO_DRIVES ("C:\=System;D:\=Projects") replaces
+    // the drive list, so product recordings never show the recording
+    // machine's own drive labels.
+    const char* demo_drives = getenv("NOVA_DEMO_DRIVES");
+    if (demo_drives && demo_drives[0]) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "%s", demo_drives);
+        for (char* tok = strtok(buf, ";"); tok && g_side_n < SIDE_MAX; tok = strtok(NULL, ";")) {
+            char* eq = strchr(tok, '=');
+            if (!eq) continue;
+            *eq = 0;
+            side_add(SIDE_ITEM, eq + 1, tok, false);
+            if (g_side_n > 0)
+                drive_space(tok, &g_side[g_side_n - 1].disk_total,
+                            &g_side[g_side_n - 1].disk_free);
+        }
+        goto demo_places;
+    }
+#endif
     char drives[512];
     DWORD n = GetLogicalDriveStringsA((DWORD)sizeof(drives), drives);
     if (n > 0 && n < sizeof(drives)) {
@@ -5616,9 +5645,17 @@ static void build_sidebar(void) {
         }
     }
 
+#ifdef NOVA_DEMO
+demo_places:
+#endif
     side_add(SIDE_HEAD, "Places", NULL, false);
     side_add(SIDE_ITEM, "This PC", THIS_PC, false);
     const char* home = platform_get_home_directory();
+#ifdef NOVA_DEMO
+    // DEMO BUILD ONLY: NOVA_DEMO_HOME stands in for the user's profile
+    // folder (its name and its Desktop / Documents / ... children).
+    if (getenv("NOVA_DEMO_HOME")) home = getenv("NOVA_DEMO_HOME");
+#endif
     side_add(SIDE_ITEM, path_name(home), home, false);
 
     static const char* sub[] = {"Desktop", "Downloads", "Documents", "Music",
@@ -5721,6 +5758,8 @@ static volatile LONG g_nj_in, g_nj_nosym, g_nj_noicon, g_nj_small, g_nj_big;
 // capture.  LONG + InterlockedAdd because the WORKER threads count now.
 // Printed by --bench-nav.
 static volatile LONG g_t_sfi_ms, g_t_jum_ms;
+static volatile LONG g_t_dsk_us, g_t_ext_us, g_n_dsk, g_n_ext, g_t_put_us;   // bench
+static volatile LONG g_t_job_us, g_n_job, g_t_gap_us;   // bench
 static double qpc_ms(void) {
     static LARGE_INTEGER freq;
     LARGE_INTEGER now;
@@ -5785,7 +5824,7 @@ static void jumbo_into(IconEnt* e, int sys_idx) {
 
 // Forward: the production icon path hands the whole resolve to the
 // worker (defined with the other tc_* plumbing below).
-static bool tc_request_icon(const char* path, int slot);
+static bool tc_request_icon(const char* path, int slot, bool is_file);
 static void tc_purge(bool icons, bool thumbs);
 
 static void icon_fetch(IconEnt* e, const char* path) {
@@ -5811,7 +5850,7 @@ static void icon_fetch(IconEnt* e, const char* path) {
             g_icon_starved = true;
             return;                             // retry later
         }
-        if (tc_request_icon(path, (int)(e - g_icons))) {
+        if (tc_request_icon(path, (int)(e - g_icons), e->is_file)) {
             g_icon_budget--;
             e->queued = true;
             return;
@@ -5877,7 +5916,7 @@ static void icon_fetch(IconEnt* e, const char* path) {
     e->retry_at = g_app.frame + 8;
 }
 
-static HICON icon_for(const char* path, bool is_dir) {
+static HICON icon_for_ex(const char* path, bool is_dir, bool listed) {
     if (!path || !path[0]) return NULL;
 
     for (int i = 0; i < ICON_CACHE; i++) {
@@ -5917,13 +5956,19 @@ static HICON icon_for(const char* path, bool is_dir) {
     e->stamp = ++g_icon_stamp;
     e->icon = NULL;
     e->pending = true;
+    // Only a LISTING knows for sure that this is a file and not a folder
+    // named "x.jpg"; other callers' is_dir is a guess and keeps the full
+    // per-path lookup.
+    e->is_file = listed && !is_dir;
 
     // LARGE icons (32px) survive being scaled up into the grid much better
     // than 16px ones. The caller falls back to a drawn icon until the
     // lookup has actually run.
-    (void)is_dir;
     icon_fetch(e, path);
     return e->icon;
+}
+static HICON icon_for(const char* path, bool is_dir) {
+    return icon_for_ex(path, is_dir, false);
 }
 
 // Memoized variant used while painting: remembers which cache slot this
@@ -5942,7 +5987,7 @@ static HICON icon_for_e(DirEntry* e) {
         }
         e->icon_idx = -1;                    // slot reused: rescan
     }
-    HICON ic = icon_for(e->path, e->is_directory);
+    HICON ic = icon_for_ex(e->path, e->is_directory, true);
     for (int i = 0; i < ICON_CACHE; i++) {   // learn the slot ONCE
         if (g_icons[i].used && _stricmp(g_icons[i].path, e->path) == 0) {
             e->icon_idx = i;
@@ -6411,8 +6456,15 @@ static int tbmp_fetch_src(DirEntry* e, int* memo, const char* src, int w, int h,
     ThumbBmp* s = NULL;
     if (memo && *memo >= 0 && *memo < THUMB_BMP_CACHE) {
         ThumbBmp* c = &g_tbmps[*memo];
-        if (c->used && strcmp(c->key, key) == 0) s = c;
-        else *memo = -1;                      // slot reused: fall through
+        if (c->used && strcmp(c->key, key) == 0) {
+            s = c;
+            // drawn now = recently used: without this a picture found
+            // through the memo kept the stamp of its FIRST draw, and the
+            // cache evicted cells that were on screen (reload loop)
+            c->stamp = ++g_tbmp_stamp;
+        } else {
+            *memo = -1;                       // slot reused: fall through
+        }
     }
     if (!s && (zoom_settling() || g_size_drag)) {
         // The size is still animating: every frame lands on another 32px
@@ -6504,10 +6556,12 @@ static void tbmp_clear(void) {
                              // build/ab_t4_*.log) - 4 was consistently
                              // SLOWER (sharp 216 vs 162-174, worse scroll):
                              // the 4th thread contends on shell/GDI locks
-#define TC_FAST_MAX 4        // EXTRA workers for the files NovaFile decodes
-                             // itself (EXR / ProRes): pure CPU, no shell,
-                             // so - unlike shell thumbnails - more threads
-                             // really are faster.  1 per 4 CPUs, max 4.
+#define TC_FAST_MAX 8        // EXTRA workers for the files NovaFile decodes
+                             // itself (EXR / ProRes / JPEG): pure CPU, no
+                             // shell, so - unlike shell thumbnails - more
+                             // threads really are faster.  1 per 2 CPUs,
+                             // max 8 (below-normal priority: the window
+                             // and other programs always come first).
 #define TC_RMAX 64           // finished jobs waiting for the UI thread
 #define TC_DISK_MAX 4000     // .bmp files kept in the cache folder...
 #define TC_DISK_KEEP 3000    // ...trimmed back to this at startup
@@ -6529,6 +6583,9 @@ typedef struct {
     int bg;                  // 0xRRGGBB cell colour for the OLE fallback
     int kind;                // 0 = thumbnail job, 1 = type-icon job,
                              // 2 = prefetch: warm the DISK cache only
+    int disk_missed;         // kind 0: the disk stage already looked
+    unsigned long long id;   // ...and this is its disk-cache id
+    LONG gen;                // g_tc_gen when queued (purge = new gen)
 } TcJob;
 
 typedef struct {
@@ -6562,6 +6619,33 @@ static TcJob g_tc_fq[TC_QMAX];
 static int   g_tc_fqn = 0;
 static int   g_tc_fqh = 0;
 static HANDLE g_tc_fwake = NULL;           // wakes the fast workers only
+// DISK STAGE: every picture thumbnail starts here.  A hit in the disk
+// cache is one small file read (~0.5 ms) and no shell at all, so ANY idle
+// worker - the CPU-only fast ones included - serves this queue first.
+// Only a miss moves on to g_tc_q, where the (few) shell workers extract
+// it.  Before, a cached thumbnail waited behind every queued type-icon
+// lookup of the folder (~8 ms of shell work each): a page of 65 pictures
+// that were all on disk took ~300 ms to appear instead of ~15 ms.
+static TcJob g_tc_dq[TC_QMAX];
+static int   g_tc_dqn = 0;
+static int   g_tc_dqh = 0;
+// Bumped by every thumbnail purge: a disk-stage miss that was popped
+// BEFORE the purge is dropped instead of being passed on to the shell /
+// CPU queue for a listing that is already gone.
+static volatile LONG g_tc_gen = 0;
+// WRITE QUEUE: a freshly extracted thumbnail's pixels, waiting to be
+// encoded into the disk cache (~2.5 ms each).  The shell workers only
+// extract; the idle CPU workers do the writing, so a cold folder fills in
+// about a third faster.  Full queue = the shell worker writes it itself.
+#define TC_PUT_MAX 64
+typedef struct {
+    unsigned long long id;
+    unsigned char* bits;
+    int w, h;
+} TcPut;
+static TcPut g_tc_pq[TC_PUT_MAX];
+static int   g_tc_pqn = 0;
+static int   g_tc_pqh = 0;
 // Prefetch list (kind 2 jobs): the EXR frames of the folder on screen,
 // handed over by exr_prefetch_tick() and taken by a worker only when BOTH
 // queues above are empty - warming the off-screen frames never delays a
@@ -6570,6 +6654,10 @@ static HANDLE g_tc_fwake = NULL;           // wakes the fast workers only
 static char** g_pf_paths = NULL;            // owned list (worker reads)
 static int    g_pf_n = 0, g_pf_i = 0;
 static int    g_pf_tier = 256;
+// JPEG photos are prefetched too, at the box size the grid asked for last
+// (set by tc_request): scrolling a big photo folder - above all on a hard
+// disk - then paints from the disk cache instead of waiting.
+static int    g_pf_bw = 0, g_pf_bh = 0;
 // Idle workers sleep on this event instead of polling every 6 ms (three
 // threads x 166 wake-ups a second while nothing at all was queued).
 static HANDLE g_tc_wake = NULL;
@@ -6805,6 +6893,282 @@ out:
     return out;
 }
 
+// JPEG photos: NovaFile decodes them ITSELF (WIC, on the CPU workers)
+// instead of asking the shell.  The shell's thumbnailer works one picture
+// at a time however many threads ask (measured: 3 threads ~23 ms per
+// 12 MP photo, 8 threads ~118 ms each - the same ~40 a second), while a
+// WIC decode scales inside the JPEG decoder and runs on every idle core.
+// The EXIF orientation is applied like Explorer does (portrait phone
+// shots stay upright).  Any failure returns NULL and the shell takes over
+// exactly as before.
+// ---- hard disks ----------------------------------------------------
+// A spinning disk reads ~150 MB/s in ONE stream but only a few MB/s when
+// many threads pull different files at once (every switch is a seek).  So
+// on a hard disk the thumbnail workers read one picture file at a time,
+// whole, through this gate - and decode it afterwards in parallel, from
+// memory.  SSDs and network drives are left exactly as they were.
+static volatile LONG g_hdd_kind[26];         // 0 unknown, 1 HDD, 2 not
+static HANDLE g_hdd_gate[26];                // one reader per hard disk
+typedef struct { DWORD id, type; BYTE extra[1]; } NvStorageQuery;
+typedef struct { DWORD version, size; BOOLEAN seek_penalty; } NvSeekPenalty;
+static int hdd_of(const char* path) {        // drive index 0..25, or -1
+    if (!path || !isalpha((unsigned char)path[0]) || path[1] != ':') return -1;
+    int d = toupper((unsigned char)path[0]) - 'A';
+    if (d < 0 || d >= 26) return -1;
+    LONG k = g_hdd_kind[d];
+    if (k == 0) {
+        k = 2;
+        char root[4] = {(char)('A' + d), ':', '\\', 0};
+        if (GetDriveTypeA(root) == DRIVE_FIXED) {
+            char dev[8] = {'\\', '\\', '.', '\\', (char)('A' + d), ':', 0};
+            HANDLE h = CreateFileA(dev, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_EXISTING, 0, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                NvStorageQuery q = {7 /* StorageDeviceSeekPenaltyProperty */,
+                                    0 /* PropertyStandardQuery */, {0}};
+                NvSeekPenalty sp;
+                DWORD got = 0;
+                memset(&sp, 0, sizeof sp);
+                if (DeviceIoControl(h, 0x2D1400 /* IOCTL_STORAGE_QUERY_PROPERTY */,
+                                    &q, (DWORD)sizeof q, &sp, (DWORD)sizeof sp,
+                                    &got, NULL) &&
+                    got >= sizeof sp && sp.seek_penalty)
+                    k = 1;
+                CloseHandle(h);
+            }
+            // TEST SEAM: NOVA_TEST_HDD=1 treats every fixed drive as a hard
+            // disk, so the gated path can be exercised on an SSD machine.
+            if (getenv("NOVA_TEST_HDD")) k = 1;
+        }
+        if (k == 1 && !g_hdd_gate[d]) {
+            HANDLE g = CreateSemaphoreA(NULL, 1, 1, NULL);
+            if (g && InterlockedCompareExchangePointer((PVOID*)&g_hdd_gate[d],
+                                                       g, NULL) != NULL)
+                CloseHandle(g);                   // another worker won
+        }
+        if (k == 1 && !g_hdd_gate[d]) k = 2;
+        InterlockedExchange(&g_hdd_kind[d], k);
+    }
+    return k == 1 ? d : -1;
+}
+static void hdd_enter(int d) {
+    if (d >= 0 && g_hdd_gate[d]) WaitForSingleObject(g_hdd_gate[d], 30000);
+}
+static void hdd_leave(int d) {
+    if (d >= 0 && g_hdd_gate[d]) ReleaseSemaphore(g_hdd_gate[d], 1, NULL);
+}
+// The whole file in memory (malloc'ed), read in one sequential pass
+// through the disk's gate.  NULL = too big / unreadable.
+static unsigned char* hdd_read_all(const wchar_t* wf, int d, DWORD* out_n) {
+    HANDLE h = CreateFileW(wf, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    LARGE_INTEGER sz;
+    unsigned char* buf = NULL;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 &&
+        sz.QuadPart <= (64ll << 20)) {
+        buf = (unsigned char*)malloc((size_t)sz.QuadPart);
+        if (buf) {
+            DWORD n = (DWORD)sz.QuadPart, got = 0, total = 0;
+            hdd_enter(d);
+            while (total < n && ReadFile(h, buf + total, n - total, &got, NULL) &&
+                   got > 0)
+                total += got;
+            hdd_leave(d);
+            if (total != n) { free(buf); buf = NULL; }
+            else *out_n = n;
+        }
+    }
+    CloseHandle(h);
+    return buf;
+}
+
+static bool jpeg_thumb_name(const char* path) {
+    const char* e = path ? get_file_extension(path) : NULL;
+    return e && (_stricmp(e, "jpg") == 0 || _stricmp(e, "jpeg") == 0 ||
+                 _stricmp(e, "jpe") == 0 || _stricmp(e, "jfif") == 0);
+}
+static const GUID nv_IID_WICSourceTransform =      // IWICBitmapSourceTransform
+    {0x3B16811B, 0x6A43, 0x4EC9, {0xB7, 0x13, 0x3D, 0x5A, 0x0C, 0x13, 0xB9, 0x40}};
+// This MinGW's wincodec.h has no IWICBitmapSourceTransform: its vtable,
+// in the Windows SDK's order.
+typedef struct NvWicXf NvWicXf;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE* QueryInterface)(NvWicXf*, REFIID, void**);
+    ULONG (STDMETHODCALLTYPE* AddRef)(NvWicXf*);
+    ULONG (STDMETHODCALLTYPE* Release)(NvWicXf*);
+    HRESULT (STDMETHODCALLTYPE* CopyPixels)(NvWicXf*, const WICRect*, UINT,
+                                            UINT, WICPixelFormatGUID*,
+                                            WICBitmapTransformOptions, UINT,
+                                            UINT, BYTE*);
+    HRESULT (STDMETHODCALLTYPE* GetClosestSize)(NvWicXf*, UINT*, UINT*);
+    HRESULT (STDMETHODCALLTYPE* GetClosestPixelFormat)(NvWicXf*,
+                                                       WICPixelFormatGUID*);
+    HRESULT (STDMETHODCALLTYPE* DoesSupportTransform)(NvWicXf*,
+                                                      WICBitmapTransformOptions,
+                                                      BOOL*);
+} NvWicXfVtbl;
+struct NvWicXf { const NvWicXfVtbl* lpVtbl; };
+static HBITMAP wic_jpeg_thumb(const char* path, int w, int h) {
+    IWICImagingFactory* f = tc_wic();
+    if (!f || !path) return NULL;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    if (w >= 96 && w < 256) { w = 256; h = 256; }   // the shell's HD rule
+    if (w > 1024) w = 1024;
+    if (h > 1024) h = 1024;
+    wchar_t wf[1024];
+    if (MultiByteToWideChar(CP_ACP, 0, path, -1, wf, 1024) <= 0) return NULL;
+    HBITMAP out = NULL;
+    IWICBitmapDecoder* dec = NULL;
+    IWICBitmapFrameDecode* fr = NULL;
+    IWICMetadataQueryReader* mq = NULL;
+    IWICBitmapScaler* sc = NULL;
+    IWICBitmapFlipRotator* rot = NULL;
+    IWICFormatConverter* cv = NULL;
+    IWICBitmapSource* src = NULL;
+    NvWicXf* xf = NULL;
+    IWICBitmap* small = NULL;
+    unsigned char* sbuf = NULL;
+    IWICStream* st = NULL;
+    unsigned char* whole = NULL;
+    UINT iw = 0, ih = 0;
+    int hdd = hdd_of(path);
+    DWORD nwhole = 0;
+    if (hdd >= 0) whole = hdd_read_all(wf, hdd, &nwhole);
+    if (whole) {                                 // hard disk: from memory
+        if (FAILED(IWICImagingFactory_CreateStream(f, &st)) ||
+            FAILED(IWICStream_InitializeFromMemory(st, whole, nwhole)) ||
+            FAILED(IWICImagingFactory_CreateDecoderFromStream(
+                f, (IStream*)st, NULL, WICDecodeMetadataCacheOnDemand, &dec)))
+            goto out;
+    } else if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(
+                   f, wf, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                   &dec))) {
+        goto out;
+    }
+    if (FAILED(IWICBitmapDecoder_GetFrame(dec, 0, &fr))) goto out;
+    if (FAILED(IWICBitmapFrameDecode_GetSize(fr, &iw, &ih)) || iw < 1 || ih < 1)
+        goto out;
+    int orient = 1;
+    if (SUCCEEDED(IWICBitmapFrameDecode_GetMetadataQueryReader(fr, &mq)) && mq) {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(
+                mq, L"/app1/ifd/{ushort=274}", &pv)) && pv.vt == VT_UI2)
+            orient = pv.uiVal;
+        PropVariantClear(&pv);
+    }
+    if (orient < 1 || orient > 8) orient = 1;
+    bool swap = orient >= 5;                    // 90 / 270 degree turns
+    // fit the (turned) picture into the box; never enlarge it
+    double ow = swap ? ih : iw, oh = swap ? iw : ih;
+    double k = (double)w / ow;
+    if ((double)h / oh < k) k = (double)h / oh;
+    if (k > 1.0) k = 1.0;
+    UINT tw = (UINT)(ow * k + 0.5), th = (UINT)(oh * k + 0.5);
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    UINT sw = swap ? th : tw, sh = swap ? tw : th;   // before the turn
+    src = (IWICBitmapSource*)fr;
+    // Let the JPEG decoder itself shrink by 1/2, 1/4 or 1/8 (it skips most
+    // of the work): a 12 MP photo then decodes ~8x faster.  The Fant
+    // scaler below only finishes the last step, so quality is unchanged.
+    {
+        UINT d = 8;
+        while (d > 1 && ((iw + d - 1) / d < sw || (ih + d - 1) / d < sh)) d /= 2;
+        if (d > 1 &&
+            SUCCEEDED(IWICBitmapFrameDecode_QueryInterface(
+                fr, &nv_IID_WICSourceTransform, (void**)&xf)) && xf) {
+            UINT cw = (iw + d - 1) / d, ch = (ih + d - 1) / d;
+            WICPixelFormatGUID fmt = nv_GUID_24bppBGR;
+            if (SUCCEEDED(xf->lpVtbl->GetClosestSize(xf, &cw, &ch)) &&
+                cw >= sw && ch >= sh && cw <= iw && ch <= ih &&
+                SUCCEEDED(xf->lpVtbl->GetClosestPixelFormat(xf, &fmt)) &&
+                IsEqualGUID(&fmt, &nv_GUID_24bppBGR)) {
+                UINT stride = (cw * 3 + 3) & ~3u;
+                sbuf = (unsigned char*)malloc((size_t)stride * ch);
+                if (sbuf &&
+                    SUCCEEDED(xf->lpVtbl->CopyPixels(
+                        xf, NULL, cw, ch, &fmt, WICBitmapTransformRotate0,
+                        stride, stride * ch, sbuf)) &&
+                    SUCCEEDED(IWICImagingFactory_CreateBitmapFromMemory(
+                        f, cw, ch, &fmt, stride, stride * ch, sbuf, &small))) {
+                    src = (IWICBitmapSource*)small;
+                    iw = cw;
+                    ih = ch;
+                }
+            }
+        }
+    }
+    if (sw != iw || sh != ih) {
+        if (FAILED(IWICImagingFactory_CreateBitmapScaler(f, &sc)) ||
+            FAILED(IWICBitmapScaler_Initialize(sc, src, sw, sh,
+                                               WICBitmapInterpolationModeFant)))
+            goto out;
+        src = (IWICBitmapSource*)sc;
+    }
+    if (orient != 1) {
+        static const WICBitmapTransformOptions tr[9] = {
+            WICBitmapTransformRotate0, WICBitmapTransformRotate0,
+            WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate180,
+            WICBitmapTransformFlipVertical,
+            // 5 / 7 (mirrored turns): WIC flips AFTER it rotates, so the
+            // pairs are the other way round than the EXIF names suggest
+            // (checked against all 8 tags)
+            (WICBitmapTransformOptions)(WICBitmapTransformRotate270 |
+                                        WICBitmapTransformFlipHorizontal),
+            WICBitmapTransformRotate90,
+            (WICBitmapTransformOptions)(WICBitmapTransformRotate90 |
+                                        WICBitmapTransformFlipHorizontal),
+            WICBitmapTransformRotate270};
+        if (FAILED(IWICImagingFactory_CreateBitmapFlipRotator(f, &rot)) ||
+            FAILED(IWICBitmapFlipRotator_Initialize(rot, src, tr[orient])))
+            goto out;
+        src = (IWICBitmapSource*)rot;
+    }
+    if (FAILED(IWICImagingFactory_CreateFormatConverter(f, &cv)) ||
+        FAILED(IWICFormatConverter_Initialize(cv, src, &nv_GUID_32bppBGRA,
+                                              WICBitmapDitherTypeNone, NULL,
+                                              0.0, WICBitmapPaletteTypeCustom)))
+        goto out;
+    {
+        BITMAPINFO bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = (LONG)tw;
+        bi.bmiHeader.biHeight = -(LONG)th;          // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = NULL;
+        HBITMAP dib = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (!dib || !bits) { if (dib) DeleteObject(dib); goto out; }
+        if (FAILED(IWICFormatConverter_CopyPixels(cv, NULL, tw * 4, tw * th * 4,
+                                                  (BYTE*)bits))) {
+            DeleteObject(dib);
+            goto out;
+        }
+        unsigned char* p = (unsigned char*)bits;      // a JPEG is opaque
+        for (size_t i = 3, n = (size_t)tw * th * 4; i < n; i += 4) p[i] = 255;
+        out = dib;
+    }
+out:
+    if (cv) IWICFormatConverter_Release(cv);
+    if (rot) IWICBitmapFlipRotator_Release(rot);
+    if (sc) IWICBitmapScaler_Release(sc);
+    if (mq) IWICMetadataQueryReader_Release(mq);
+    if (small) IWICBitmap_Release(small);
+    if (xf) xf->lpVtbl->Release(xf);
+    free(sbuf);
+    if (fr) IWICBitmapFrameDecode_Release(fr);
+    if (dec) IWICBitmapDecoder_Release(dec);
+    if (st) IWICStream_Release(st);
+    free(whole);                                 // after everything reading it
+    return out;
+}
+
 // The cache folder holds NovaFile's .bmp and .jpg thumbnails (and .tmp
 // files mid-write): the size trim counts the first two.
 static bool tc_cache_file(const char* name) {
@@ -6961,16 +7325,19 @@ static HBITMAP tc_disk_load(unsigned long long id) {
     return hbm;
 }
 
-static void tc_disk_put(unsigned long long id, HBITMAP hbm) {
-    if (!g_tc_dir_ok || !id || !hbm) return;
+// The bitmap's pixels, bottom-up 32bpp (malloc'd, NULL on failure): a
+// quick copy, so the worker can hand the bitmap to the window FIRST and
+// encode + write the cache file afterwards (tc_disk_put_bits) - the
+// ~2.5 ms JPEG encode no longer delays the picture on screen.
+static unsigned char* tc_dib_bits(HBITMAP hbm, int* pw, int* ph) {
     BITMAP bm;
-    if (!GetObjectA(hbm, (int)sizeof(bm), &bm) || bm.bmWidth < 1 ||
+    if (!hbm || !GetObjectA(hbm, (int)sizeof(bm), &bm) || bm.bmWidth < 1 ||
         bm.bmHeight < 1 || bm.bmWidth > 4096 || bm.bmHeight > 4096)
-        return;
+        return NULL;
     int sw = bm.bmWidth, sh = bm.bmHeight;
     size_t bytes = (size_t)sw * (size_t)sh * 4;
     unsigned char* bits = (unsigned char*)malloc(bytes);
-    if (!bits) return;
+    if (!bits) return NULL;
     BITMAPINFOHEADER bi;
     memset(&bi, 0, sizeof(bi));
     bi.biSize = sizeof(BITMAPINFOHEADER);
@@ -6986,7 +7353,26 @@ static void tc_disk_put(unsigned long long id, HBITMAP hbm) {
                         DIB_RGB_COLORS);
         ReleaseDC(NULL, dc);
     }
-    if (!got) { free(bits); return; }
+    if (!got) { free(bits); return NULL; }
+    *pw = sw;
+    *ph = sh;
+    return bits;
+}
+
+// Write bits (from tc_dib_bits; freed here) as cache file `id`.
+static void tc_disk_put_bits(unsigned long long id, unsigned char* bits,
+                             int sw, int sh) {
+    if (!bits) return;
+    if (!g_tc_dir_ok || !id) { free(bits); return; }
+    size_t bytes = (size_t)sw * (size_t)sh * 4;
+    BITMAPINFOHEADER bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.biSize = sizeof(BITMAPINFOHEADER);
+    bi.biWidth = sw;
+    bi.biHeight = sh;                            // bottom-up, 32bpp
+    bi.biPlanes = 1;
+    bi.biBitCount = 32;
+    bi.biCompression = BI_RGB;
     // GDI may hand back zeros in the BI_RGB alpha byte. A saved bitmap
     // must look exactly like what paint() drew, and paint() treats an
     // all-zero alpha plane as fully opaque (smooth_scale's safety pass),
@@ -7053,6 +7439,32 @@ static void tc_disk_put(unsigned long long id, HBITMAP hbm) {
     LONG add = (LONG)(bytes + sizeof(bf) + sizeof(bi));
     if (InterlockedExchangeAdd(&g_tc_written, add) + add >= TC_DISK_RECHECK)
         tc_disk_sweep();
+}
+
+// Queue the write for an idle worker; false = queue full (write it now).
+static bool tc_put_queue(unsigned long long id, unsigned char* bits, int w,
+                         int h) {
+    bool ok = false;
+    EnterCriticalSection(&g_tc_cs);
+    if (g_tc_pqn < TC_PUT_MAX) {
+        TcPut* p = &g_tc_pq[(g_tc_pqh + g_tc_pqn) % TC_PUT_MAX];
+        p->id = id;
+        p->bits = bits;
+        p->w = w;
+        p->h = h;
+        g_tc_pqn++;
+        ok = true;
+    }
+    LeaveCriticalSection(&g_tc_cs);
+    if (ok && g_tc_fwake) SetEvent(g_tc_fwake);
+    return ok;
+}
+
+static void tc_disk_put(unsigned long long id, HBITMAP hbm) {
+    if (!g_tc_dir_ok || !id || !hbm) return;
+    int sw = 0, sh = 0;
+    unsigned char* bits = tc_dib_bits(hbm, &sw, &sh);
+    tc_disk_put_bits(id, bits, sw, sh);
 }
 
 static HBITMAP tc_disk_lookup(const char* path, int w, int h) {
@@ -7147,6 +7559,10 @@ static HBITMAP tc_extract(const TcJob* j) {
     // a blank icon. A file NovaFile cannot read still gets that shell icon.
     HBITMAP ex = fast_thumb_bitmap(j->path, j->w, j->h);
     if (ex) return ex;
+    if (jpeg_thumb_name(j->path) && !nova_no_shell()) {
+        ex = wic_jpeg_thumb(j->path, j->w, j->h);
+        if (ex) return ex;                  // else: the shell, as before
+    }
     if (video_is_video_name(j->path)) {
         // Videos: the shell's REAL thumbnail, else one frame through Media
         // Foundation (some PCs register no .mov thumbnailer although
@@ -7160,9 +7576,13 @@ static HBITMAP tc_extract(const TcJob* j) {
         if (video_frame_preview(j->path, tw, th, &px, &pw, &ph))
             return bgra_to_dib(px, pw, ph);
     }
+    // On a hard disk the shell reads the file too: one at a time there.
+    int hdd = hdd_of(j->path);
+    hdd_enter(hdd);
     HBITMAP hbm = shell_thumb_bitmap(j->path, j->w, j->h);
     if (!hbm && j->w >= 48 && previewable(j->path))
         hbm = tc_decode_image(j->path, j->w, j->h, j->bg);
+    hdd_leave(hdd);
     return hbm;
 }
 
@@ -7171,12 +7591,101 @@ static HBITMAP tc_extract(const TcJob* j) {
 // (~2.5ms, disk-backed) plus the 256px jumbo capture (~1.6ms).  Both are
 // per-path and thread-safe; running them on this bounded worker pool is
 // what takes shell latency out of scrolling and first paint.
+// Does every file of this extension show the SAME icon?  Then the icon
+// comes from the name alone (SHGFI_USEFILEATTRIBUTES): no file is opened,
+// which on a hard disk is one seek less per item.  Types that draw a
+// per-file icon - programs, icons, shortcuts, and anything whose
+// DefaultIcon is "%1" or that has an IconHandler - keep the per-path
+// lookup.  The registry answer is remembered per extension.
+#define TI_MAX 256
+static CRITICAL_SECTION g_ti_cs;
+static bool g_ti_ready = false;
+static char g_ti_ext[TI_MAX][16];
+static signed char g_ti_ok[TI_MAX];
+static int g_ti_n = 0;
+static bool ti_reg_has(const char* key, const char* sub) {
+    char k[300];
+    snprintf(k, sizeof k, "%s%s", key, sub);
+    HKEY h;
+    if (RegOpenKeyExA(HKEY_CLASSES_ROOT, k, 0, KEY_READ, &h) != ERROR_SUCCESS)
+        return false;
+    RegCloseKey(h);
+    return true;
+}
+static bool ti_reg_default(const char* key, char* out, DWORD cap) {
+    HKEY h;
+    out[0] = 0;
+    if (RegOpenKeyExA(HKEY_CLASSES_ROOT, key, 0, KEY_READ, &h) != ERROR_SUCCESS)
+        return false;
+    DWORD type = 0, n = cap - 1;
+    LONG r = RegQueryValueExA(h, NULL, NULL, &type, (BYTE*)out, &n);
+    RegCloseKey(h);
+    if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        out[0] = 0;
+        return false;
+    }
+    out[n < cap ? n : cap - 1] = 0;
+    return out[0] != 0;
+}
+static bool ti_type_icon_uncached(const char* ext) {
+    static const char* per_file[] = {
+        "exe", "dll", "ico", "cur", "ani", "lnk", "url", "scr", "cpl",
+        "msc", "pif", "msi", "appref-ms", "library-ms", "website", "sys",
+        "ocx", "icl", "com", "search-ms", "searchconnector-ms", NULL};
+    for (int i = 0; per_file[i]; i++)
+        if (_stricmp(ext, per_file[i]) == 0) return false;
+    char dot[24], prog[260], k[300], val[300];
+    snprintf(dot, sizeof dot, ".%s", ext);
+    if (ti_reg_has(dot, "\\shellex\\IconHandler")) return false;
+    snprintf(k, sizeof k, "SystemFileAssociations\\%s", dot);
+    if (ti_reg_has(k, "\\shellex\\IconHandler")) return false;
+    if (ti_reg_default(dot, prog, sizeof prog)) {
+        if (ti_reg_has(prog, "\\shellex\\IconHandler")) return false;
+        snprintf(k, sizeof k, "%s\\DefaultIcon", prog);
+        if (ti_reg_default(k, val, sizeof val) && strstr(val, "%1"))
+            return false;
+    }
+    snprintf(k, sizeof k, "%s\\DefaultIcon", dot);
+    if (ti_reg_default(k, val, sizeof val) && strstr(val, "%1")) return false;
+    return true;
+}
+static bool ti_type_icon(const char* path) {
+    const char* slash = strrchr(path, '\\');
+    const char* name = slash ? slash + 1 : path;
+    const char* dot = strrchr(name, '.');
+    if (!dot || !dot[1] || strlen(dot + 1) >= sizeof g_ti_ext[0]) return false;
+    const char* ext = dot + 1;
+    if (!g_ti_ready) return false;
+    EnterCriticalSection(&g_ti_cs);
+    for (int i = 0; i < g_ti_n; i++)
+        if (_stricmp(g_ti_ext[i], ext) == 0) {
+            bool r = g_ti_ok[i] > 0;
+            LeaveCriticalSection(&g_ti_cs);
+            return r;
+        }
+    LeaveCriticalSection(&g_ti_cs);
+    bool r = ti_type_icon_uncached(ext);           // registry: outside the lock
+    EnterCriticalSection(&g_ti_cs);
+    if (g_ti_n < TI_MAX) {
+        snprintf(g_ti_ext[g_ti_n], sizeof g_ti_ext[0], "%s", ext);
+        g_ti_ok[g_ti_n] = r ? 1 : -1;
+        g_ti_n++;
+    }
+    LeaveCriticalSection(&g_ti_cs);
+    return r;
+}
+
 static void tc_icon_job(TcDone* d, const TcJob* job) {
     SHFILEINFOA fi;
     memset(&fi, 0, sizeof(fi));
     bool ok = false;
     double tq0 = qpc_ms();
-    if (is_this_pc(job->path)) {
+    if (job->bg == 1 && ti_type_icon(job->path)) {
+        ok = SHGetFileInfoA(job->path, FILE_ATTRIBUTE_NORMAL, &fi,
+                            (UINT)sizeof(fi),
+                            SHGFI_ICON | SHGFI_LARGEICON |
+                            SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) != 0;
+    } else if (is_this_pc(job->path)) {
         // "This PC" is a display NAME, not a path: SHGetFileInfo must
         // get a PIDL (the CLSID converted), else it finds nothing.
         wchar_t wclsid[128];
@@ -7208,7 +7717,7 @@ static void tc_icon_job(TcDone* d, const TcJob* job) {
 }
 
 static DWORD WINAPI tc_worker(void* arg) {
-    bool fast = arg != NULL;                // EXR / ProRes decoder only
+    bool fast = arg != NULL;                // CPU worker: EXR / ProRes / JPEG
     HANDLE wake = fast ? g_tc_fwake : g_tc_wake;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);   // own COM apartment
     g_tc_on_worker = true;
@@ -7216,7 +7725,26 @@ static DWORD WINAPI tc_worker(void* arg) {
         TcJob job;
         bool got = false;
         EnterCriticalSection(&g_tc_cs);
-        if (!fast && g_tc_iqn > 0) {        // visible-first: type icons
+        // A pending cache write: the CPU workers take it once nothing
+        // visible waits for them; the shell workers only when fully idle.
+        if (g_tc_pqn > 0 &&
+            (fast ? (g_tc_fqn == 0 && g_tc_dqn == 0)
+                  : (g_tc_dqn + g_tc_iqn + g_tc_qn + g_tc_fqn) == 0)) {
+            TcPut put = g_tc_pq[g_tc_pqh];
+            g_tc_pqh = (g_tc_pqh + 1) % TC_PUT_MAX;
+            g_tc_pqn--;
+            LeaveCriticalSection(&g_tc_cs);
+            double tp = qpc_ms();
+            tc_disk_put_bits(put.id, put.bits, put.w, put.h);
+            InterlockedAdd(&g_t_put_us, (LONG)((qpc_ms() - tp) * 1000.0));
+            continue;
+        }
+        if (g_tc_dqn > 0 && (!fast || g_tc_fqn == 0)) {
+            job = g_tc_dq[g_tc_dqh];        // disk stage: cheap, any worker
+            g_tc_dqh = (g_tc_dqh + 1) % TC_QMAX;
+            g_tc_dqn--;
+            got = true;
+        } else if (!fast && g_tc_iqn > 0) { // visible-first: type icons
             job = g_tc_iq[g_tc_iqh];        // before queued thumbnails
             g_tc_iqh = (g_tc_iqh + 1) % TC_IMAX;
             g_tc_iqn--;
@@ -7236,13 +7764,18 @@ static DWORD WINAPI tc_worker(void* arg) {
             snprintf(job.path, sizeof(job.path), "%s", g_pf_paths[g_pf_i++]);
             job.kind = 2;
             job.w = job.h = g_pf_tier;
+            if (!fast_thumb_name(job.path)) {   // a JPEG: the grid's box
+                job.w = g_pf_bw;
+                job.h = g_pf_bh;
+            }
             got = true;
         }
         // a prefetch is invisible work: it is not "in flight" for the
         // frame pacing (the window would repaint for nothing meanwhile)
         if (got && job.kind != 2) InterlockedIncrement(&g_tc_inflight);
-        bool more = fast ? (g_tc_fqn > 0 || g_pf_i < g_pf_n)
-                         : (g_tc_iqn + g_tc_qn + g_tc_fqn) > 0 || g_pf_i < g_pf_n;
+        bool more = fast ? (g_tc_fqn + g_tc_dqn + g_tc_pqn > 0 || g_pf_i < g_pf_n)
+                         : (g_tc_iqn + g_tc_qn + g_tc_fqn + g_tc_dqn) > 0 ||
+                               g_pf_i < g_pf_n;
         LeaveCriticalSection(&g_tc_cs);
         if (!got) {                         // idle: sleep until work arrives
             if (wake) WaitForSingleObject(wake, 100);
@@ -7250,6 +7783,7 @@ static DWORD WINAPI tc_worker(void* arg) {
             continue;
         }
         if (more && wake) SetEvent(wake);   // wake a sibling too
+        double tjob0 = qpc_ms();
         if (job.kind == 1) InterlockedIncrement(&g_wpop_i);   // TEMP diag
         else InterlockedIncrement(&g_wpop_t);
 
@@ -7257,9 +7791,12 @@ static DWORD WINAPI tc_worker(void* arg) {
             // PREFETCH: decode once into the disk cache (skipped when it is
             // already there), so the frame paints from a plain file read
             // the moment it scrolls into view.  Nothing goes to the UI.
-            unsigned long long id = tc_disk_id(job.path, job.w, job.h);
+            unsigned long long id = (job.w > 0 && job.h > 0)
+                                        ? tc_disk_id(job.path, job.w, job.h) : 0;
             if (id && !tc_disk_has(id)) {
-                HBITMAP hbm = fast_thumb_bitmap(job.path, job.w, job.h);
+                HBITMAP hbm = fast_thumb_name(job.path)
+                                  ? fast_thumb_bitmap(job.path, job.w, job.h)
+                                  : wic_jpeg_thumb(job.path, job.w, job.h);
                 if (hbm) {
                     tc_disk_put(id, hbm);
                     DeleteObject(hbm);
@@ -7270,6 +7807,9 @@ static DWORD WINAPI tc_worker(void* arg) {
 
         TcDone done;
         memset(&done, 0, sizeof(done));
+        unsigned char* put_bits = NULL;     // cache file written AFTER the
+        int put_w = 0, put_h = 0;           // result is handed over
+        unsigned long long put_id = 0;
         snprintf(done.key, sizeof(done.key), "%s", job.key);
         done.slot = job.slot;
         done.kind = job.kind;
@@ -7282,11 +7822,60 @@ static DWORD WINAPI tc_worker(void* arg) {
             // 1) memory miss -> DISK (a plain file read, never a shell
             //    call, so the second run of the app paints from cache at
             //    once) 2) disk miss -> shell / OLE, remembered on disk too
-            unsigned long long id = tc_disk_id(job.path, job.w, job.h);
-            HBITMAP hbm = tc_disk_load(id);
+            double tb0 = qpc_ms();
+            unsigned long long id = job.id;
+            HBITMAP hbm = NULL;
+            if (!job.disk_missed) {
+                id = tc_disk_id(job.path, job.w, job.h);
+                hbm = tc_disk_load(id);
+                InterlockedAdd(&g_t_dsk_us, (LONG)((qpc_ms() - tb0) * 1000.0));
+                InterlockedIncrement(&g_n_dsk);
+                if (!hbm && !fast_thumb_name(job.path)) {
+                    // Miss: hand it on and go back for the next cheap job.
+                    // JPEG photos go to the CPU queue (decoded by NovaFile
+                    // on any idle core), the rest to the shell queue (the
+                    // shell workers only).  The job stays "in flight"
+                    // until it sits in its queue, so the window never
+                    // thinks the work is done.
+                    bool cpu = jpeg_thumb_name(job.path);
+                    bool fwd = false;
+                    EnterCriticalSection(&g_tc_cs);
+                    if (job.gen != g_tc_gen) {      // purged meanwhile
+                        fwd = true;
+                        InterlockedDecrement(&g_tc_inflight);
+                    } else if (cpu && g_tc_fqn < TC_QMAX) {
+                        job.disk_missed = 1;
+                        job.id = id;
+                        g_tc_fq[(g_tc_fqh + g_tc_fqn) % TC_QMAX] = job;
+                        g_tc_fqn++;
+                        fwd = true;
+                        InterlockedDecrement(&g_tc_inflight);
+                    } else if (!cpu && g_tc_qn < TC_QMAX) {
+                        job.disk_missed = 1;
+                        job.id = id;
+                        g_tc_q[(g_tc_qh + g_tc_qn) % TC_QMAX] = job;
+                        g_tc_qn++;
+                        fwd = true;
+                        InterlockedDecrement(&g_tc_inflight);
+                    }
+                    LeaveCriticalSection(&g_tc_cs);
+                    if (fwd) {
+                        if (cpu && g_tc_fwake) SetEvent(g_tc_fwake);
+                        if (g_tc_wake) SetEvent(g_tc_wake);
+                        continue;
+                    }
+                }
+            }
+            double tb1 = qpc_ms();
             if (!hbm) {
                 hbm = tc_extract(&job);
-                if (hbm) tc_disk_put(id, hbm);
+                double tb2 = qpc_ms();
+                if (hbm && id && g_tc_dir_ok) {
+                    put_bits = tc_dib_bits(hbm, &put_w, &put_h);
+                    put_id = id;
+                }
+                InterlockedAdd(&g_t_ext_us, (LONG)((tb2 - tb1) * 1000.0));
+                InterlockedIncrement(&g_n_ext);
             }
             done.hbm = hbm;
         }
@@ -7305,6 +7894,7 @@ static DWORD WINAPI tc_worker(void* arg) {
             if (done.big_bmp) DeleteObject(done.big_bmp);
             InterlockedDecrement(&g_tc_inflight);
             LeaveCriticalSection(&g_tc_cs);
+            free(put_bits);
             break;
         }
         g_tc_r[g_tc_rn] = done;
@@ -7315,6 +7905,17 @@ static DWORD WINAPI tc_worker(void* arg) {
         // The UI thread may be idle-waiting: wake it so the result paints
         // now (one wake per batch - later results ride the same frame).
         if (first) platform_wake();
+        if (job.kind == 0) {
+            InterlockedAdd(&g_t_job_us, (LONG)((qpc_ms() - tjob0) * 1000.0));
+            InterlockedIncrement(&g_n_job);
+        }
+        // now, with the picture already on its way to the screen: remember
+        // it on disk for every later visit
+        if (put_bits && !tc_put_queue(put_id, put_bits, put_w, put_h)) {
+            double tp = qpc_ms();
+            tc_disk_put_bits(put_id, put_bits, put_w, put_h);
+            InterlockedAdd(&g_t_put_us, (LONG)((qpc_ms() - tp) * 1000.0));
+        }
         // NO Sleep here: the old 1ms pacing kept the shell free for the
         // UI thread's synchronous icons - those now run ON these
         // workers, so the queue drains at full speed.
@@ -7326,6 +7927,10 @@ static DWORD WINAPI tc_worker(void* arg) {
 }
 
 static void tc_init(void) {
+    if (!g_ti_ready) {
+        InitializeCriticalSection(&g_ti_cs);       // lives for the process
+        g_ti_ready = true;
+    }
     tc_disk_init();
     if (g_primary) {                 // shared folder: the main window trims
         tc_disk_sweep();
@@ -7338,7 +7943,7 @@ static void tc_init(void) {
     g_tc_running = 0;
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    int nfast = (int)si.dwNumberOfProcessors / 4;
+    int nfast = (int)si.dwNumberOfProcessors / 2;
     if (nfast < 1) nfast = 1;
     if (nfast > TC_FAST_MAX) nfast = TC_FAST_MAX;
     for (int i = 0; i < TC_THREADS + nfast; i++) {   // bounded worker pool
@@ -7370,10 +7975,18 @@ static void tc_shutdown(void) {
         if (g_tc_r[i].big_bmp) DeleteObject(g_tc_r[i].big_bmp);
     }
     g_tc_rn = 0;
+    // thumbnails extracted but not yet written: write them now (at most
+    // TC_PUT_MAX small files) so the next start still finds them
+    for (int i = 0; i < g_tc_pqn; i++) {
+        TcPut* p = &g_tc_pq[(g_tc_pqh + i) % TC_PUT_MAX];
+        tc_disk_put_bits(p->id, p->bits, p->w, p->h);
+    }
+    g_tc_pqn = g_tc_pqh = 0;
     g_tc_qn = 0;
     g_tc_iqn = 0;
     g_tc_fqn = 0;
-    g_tc_qh = g_tc_iqh = g_tc_fqh = 0;
+    g_tc_dqn = 0;
+    g_tc_qh = g_tc_iqh = g_tc_fqh = g_tc_dqh = 0;
     for (int i = 0; i < g_pf_n; i++) free(g_pf_paths[i]);
     free(g_pf_paths);
     g_pf_paths = NULL;
@@ -7396,23 +8009,28 @@ static bool tc_request(const char* path, int w, int h, int bg, int slot) {
     job.w = w;
     job.h = h;
     job.bg = bg;
+    job.gen = g_tc_gen;
     bool ok = false;
     bool fast = fast_thumb_name(path);
+    if (!fast && jpeg_thumb_name(path)) {   // the size to prefetch photos at
+        g_pf_bw = w;
+        g_pf_bh = h;
+    }
     EnterCriticalSection(&g_tc_cs);
     if (fast && g_tc_fqn < TC_QMAX) {
         g_tc_fq[(g_tc_fqh + g_tc_fqn) % TC_QMAX] = job;
         g_tc_fqn++;
         ok = true;
         g_ntb_q++;
-    } else if (!fast && g_tc_qn < TC_QMAX) {
-        g_tc_q[(g_tc_qh + g_tc_qn) % TC_QMAX] = job;
-        g_tc_qn++;
+    } else if (!fast && g_tc_dqn < TC_QMAX) {
+        g_tc_dq[(g_tc_dqh + g_tc_dqn) % TC_QMAX] = job;   // disk stage first
+        g_tc_dqn++;
         ok = true;
         g_ntb_q++;
     }
     LeaveCriticalSection(&g_tc_cs);
-    if (ok && fast && g_tc_fwake) SetEvent(g_tc_fwake);
-    if (ok && g_tc_wake) SetEvent(g_tc_wake);
+    if (ok && g_tc_fwake) SetEvent(g_tc_fwake);   // any idle worker serves
+    if (ok && g_tc_wake) SetEvent(g_tc_wake);     // the disk stage
     return ok;
 }
 
@@ -7420,7 +8038,7 @@ static bool tc_request(const char* path, int w, int h, int bg, int slot) {
 // matches the IconEnt by slot+path, so an entry evicted, reused or
 // re-fetched while the job was in flight simply drops the result
 // instead of painting a wrong file's icon.
-static bool tc_request_icon(const char* path, int slot) {
+static bool tc_request_icon(const char* path, int slot, bool is_file) {
     if (!g_tc_running || !path || !path[0]) return false;
     if (InterlockedCompareExchange(&g_tc_stop, 0, 0) != 0) return false;
     TcJob job;
@@ -7429,6 +8047,7 @@ static bool tc_request_icon(const char* path, int slot) {
     snprintf(job.key, sizeof(job.key), "%s", path);
     job.slot = slot;
     job.kind = 1;
+    job.bg = is_file ? 1 : 0;        // icon jobs: bg = "known regular file"
     bool ok = false;
     EnterCriticalSection(&g_tc_cs);
     if (g_tc_iqn < TC_IMAX) {
@@ -7452,7 +8071,10 @@ static void tc_purge(bool icons, bool thumbs) {
     if (!g_tc_running) return;
     EnterCriticalSection(&g_tc_cs);
     if (icons) g_tc_iqn = 0;
-    if (thumbs) g_tc_qn = g_tc_fqn = 0;
+    if (thumbs) {
+        g_tc_qn = g_tc_fqn = g_tc_dqn = 0;
+        InterlockedIncrement(&g_tc_gen);
+    }
     LeaveCriticalSection(&g_tc_cs);
 }
 
@@ -7501,20 +8123,31 @@ static void icon_apply(const TcDone* d) {
 // window or not.  Visible cells are always served first (see tc_worker).
 static char   g_pf_dir[1104];
 static size_t g_pf_seen = (size_t)-1;
+static int    g_pf_seen_bw = -1, g_pf_seen_bh = -1;
 static void exr_prefetch_tick(void) {
     if (!g_tc_running || !cmd_enabled(CMD_THUMBS)) return;
-    if (g_pf_seen == g_app.view_count &&
+    if (g_pf_seen == g_app.view_count && g_pf_seen_bw == g_pf_bw &&
+        g_pf_seen_bh == g_pf_bh &&
         strcmp(g_pf_dir, g_app.current_path) == 0)
         return;
     snprintf(g_pf_dir, sizeof g_pf_dir, "%s", g_app.current_path);
     g_pf_seen = g_app.view_count;
+    g_pf_seen_bw = g_pf_bw;
+    g_pf_seen_bh = g_pf_bh;
+    // photos only while the view actually shows thumbnails (the box is
+    // known) - never for a Details list
+    bool photos = g_pf_bw > 0 && (g_app.view_mode == MODE_ICONS ||
+                                   g_app.view_mode == MODE_XL);
     char** list = NULL;
     int n = 0;
     for (size_t vi = 0; vi < g_app.view_count && n < TC_PF_MAX; vi++) {
         int ei = g_app.view[vi];
         if (ei < 0 || (size_t)ei >= g_app.count) continue;
         const DirEntry* e = &g_app.entries[ei];
-        if (e->is_directory || !fast_thumb_name(e->path)) continue;
+        if (e->is_directory) continue;
+        if (!fast_thumb_name(e->path) &&
+            !(photos && jpeg_thumb_name(e->path)))
+            continue;
         if (!list) {
             list = (char**)malloc(sizeof(char*) * TC_PF_MAX);
             if (!list) return;
@@ -7538,8 +8171,36 @@ static void exr_prefetch_tick(void) {
 
 // Pull finished jobs into the caches. Once per frame, on the UI thread -
 // the ONLY thread that ever touches g_tbmps and g_icons.
+// Memory cap of the decoded thumbnails.  The slot count alone (1024)
+// let big cells grow the cache to 1 GB and more (a 1024px EXR tier is
+// 4 MB a picture) - under heavy use that is where memory ran out.  Above
+// the cap the least recently drawn pictures go first; they come back from
+// the disk cache in a millisecond if they are scrolled to again.
+#define TBMP_BYTES_MAX (192u << 20)
+static void tbmp_trim(void) {
+    unsigned long long total = 0;
+    for (int i = 0; i < THUMB_BMP_CACHE; i++)
+        if (g_tbmps[i].used && g_tbmps[i].hbm) total += g_tbmps[i].bytes;
+    while (total > TBMP_BYTES_MAX) {
+        int victim = -1;
+        for (int i = 0; i < THUMB_BMP_CACHE; i++) {
+            const ThumbBmp* t = &g_tbmps[i];
+            if (!t->used || !t->hbm || !t->bytes || t->pending || t->queued)
+                continue;
+            if (victim < 0 || t->stamp < g_tbmps[victim].stamp) victim = i;
+        }
+        if (victim < 0) break;
+        ThumbBmp* t = &g_tbmps[victim];
+        total -= t->bytes;
+        smooth_drop(t->hbm);
+        DeleteObject(t->hbm);
+        memset(t, 0, sizeof(*t));
+    }
+}
+
 static void tc_drain(void) {
     if (!g_tc_running) return;
+    bool landed = false;
     int n = 0;
     EnterCriticalSection(&g_tc_cs);
     n = g_tc_rn;
@@ -7581,6 +8242,13 @@ static void tc_drain(void) {
             t->hbm = d->hbm;
             t->pending = false;
             t->tries = 0;
+            BITMAP bm;
+            t->bytes = GetObjectA(t->hbm, (int)sizeof bm, &bm)
+                           ? (unsigned int)bm.bmWidthBytes *
+                                 (unsigned int)(bm.bmHeight < 0 ? -bm.bmHeight
+                                                                : bm.bmHeight)
+                           : 0;
+            landed = true;
         } else {
             // Nothing found this time: five fast tries, then a growing
             // gap - but NEVER dropped for good (a busy shell must not
@@ -7594,6 +8262,7 @@ static void tc_drain(void) {
             t->retry_at = g_app.frame + (unsigned int)gap;
         }
     }
+    if (landed) tbmp_trim();     // between draws: nothing is mid-paint
 }
 
 // ============================================================
@@ -23897,7 +24566,11 @@ static void handle_mouse(const Layout* L, InputState* in) {
 
     if (in->wheel != 0) {
         if (in->ctrl_pressed) {
-            adjust_zoom(in->wheel * 0.30f);          // Ctrl+wheel = size (10%)
+            // Ctrl+wheel = size: 20% per notch (was 10%: crossing the
+            // range took ~9 notches - "the wheel has to turn a lot").  Five
+            // notches now go from the smallest to the biggest icons; the
+            // slider and Ctrl +/- still give the fine 10% steps.
+            adjust_zoom(in->wheel * 0.60f);
         } else if (in->y <= SC(TAB_H) && in->x >= L->tabs_x &&
                    in->x <= L->tabs_x + L->tab_area &&
                    L->tab_scroll_max > 0) {
@@ -24554,6 +25227,8 @@ static bool g_bench = false;
 static bool g_bench_ops = false;   // copy / delete bench (--bench-ops)
 static bool g_bench_nav = false;   // navigation/icon bench instead of search
 static bool g_bench_exr = false;   // EXR thumbnail / zoom bench
+static bool g_bench_thumbs = false; // picture thumbnail bench (--bench-thumbs)
+static bool g_bench_stress = false; // heavy-load soak (--bench-stress)
 static char g_bench_root[1024];
 static char g_bench_query[64] = "zeta";
 static int g_bench_runs = 3;
@@ -35736,6 +36411,177 @@ static void run_bench_exr(void) {
     bench_print_mem();
 }
 
+// "--bench-thumbs <folder>": how long until every VISIBLE picture cell
+// shows its own thumbnail, page by page through the folder, starting from
+// an empty memory cache.  Point LOCALAPPDATA at a scratch folder to also
+// start from an empty disk cache (the shell's own cache stays warm, so use
+// fresh files for a truly cold run).
+static bool bench_entry_thumb(const DirEntry* e) {
+    if (e->tbmp_idx < 0 || e->tbmp_idx >= THUMB_BMP_CACHE) return false;
+    const ThumbBmp* t = &g_tbmps[e->tbmp_idx];
+    size_t n = strlen(e->path);
+    return t->used && !t->pending && t->hbm &&
+           strncmp(t->key, e->path, n) == 0 && t->key[n] == '|';
+}
+static void run_bench_thumbs(void) {
+    if (!g_bench_root[0]) {
+        printf("[bench] --bench-thumbs needs a folder\n");
+        return;
+    }
+    set_view_mode(MODE_ICONS, true);
+    // Model "the app has been open a while": the window chrome (sidebar,
+    // tabs) has its icons, then the user opens the picture folder.
+    {
+        char home[1024];
+        snprintf(home, sizeof home, "%s", platform_get_home_directory());
+        load_dir(home);
+        double tw = nova_now_ms();
+        do { paint(); Sleep(1); }
+        while ((g_tc_iqn || g_tc_qn || g_tc_dqn ||
+                InterlockedCompareExchange(&g_tc_inflight, 0, 0)) &&
+               nova_now_ms() - tw < 15000.0);
+    }
+    load_dir(g_bench_root);
+    tbmp_clear();
+    int w = 0, h = 0;
+    platform_window_size(&w, &h);
+    Layout L;
+    compute_layout(&L, w, h);
+    int page = L.rows_visible > 0 ? L.rows_visible * L.cols : 20;
+    long pics = 0;
+    for (size_t i = 0; i < g_app.view_count; i++)
+        if (!g_app.entries[g_app.view[i]].is_directory) pics++;
+    printf("[bench] thumbs '%s': %ld files, %d cells per page, %d CPUs\n",
+           g_bench_root, pics, page, (int)GetActiveProcessorCount(0xFFFF));
+    double t_all = nova_now_ms(), first = 0.0, worst = 0.0;
+    int pages = 0, missing = 0;
+    // the grid scrolls in ROWS: one page = rows_visible rows of L.cols
+    int cols = L.cols > 0 ? L.cols : 1;
+    int rows = L.rows_visible > 0 ? L.rows_visible : 1;
+    for (long row = 0; row * cols < (long)g_app.view_count && pages < 40;
+         row += rows) {
+        long scroll = row * cols;
+        if (row > 0 && getenv("NOVA_BENCH_PAUSE")) {   // the user looks a
+            double tp = nova_now_ms();                   // while: idle frames
+            while (nova_now_ms() - tp < atoi(getenv("NOVA_BENCH_PAUSE"))) {
+                paint();
+                Sleep(16);
+            }
+        }
+        g_app.scroll = (int)row;
+        double t0 = nova_now_ms();
+        int left = 0;
+        for (;;) {
+            compute_layout(&L, w, h);
+            paint();
+            left = 0;
+            for (long i = scroll; i < scroll + page &&
+                                  i < (long)g_app.view_count; i++) {
+                const DirEntry* e = &g_app.entries[g_app.view[(size_t)i]];
+                if (!e->is_directory && !bench_entry_thumb(e)) left++;
+            }
+            if (getenv("NOVA_BENCH_TRACE") && pages == 0)
+                printf("[bench]     t=%.0f left=%d q=%ld d=%ld iq=%d tq=%d rn=%d\n",
+                       nova_now_ms() - t0, left, g_ntb_q, g_ntb_d, g_tc_iqn,
+                       g_tc_qn, g_tc_rn);
+            if (!left || nova_now_ms() - t0 > 20000.0) break;
+            Sleep(1);                     // the real loop idles between frames
+        }
+        double ms = nova_now_ms() - t0;
+        printf("[bench]   jobs %ld x %.2f ms\n", (long)g_n_job,
+               g_n_job ? g_t_job_us / 1000.0 / g_n_job : 0.0);
+        printf("[bench]   page %d: %.0f ms  disk %ld x %.2f ms | extract %ld x %.2f ms + put %.2f ms\n",
+               pages + 1, ms, (long)g_n_dsk,
+               g_n_dsk ? g_t_dsk_us / 1000.0 / g_n_dsk : 0.0, (long)g_n_ext,
+               g_n_ext ? g_t_ext_us / 1000.0 / g_n_ext : 0.0,
+               g_n_ext ? g_t_put_us / 1000.0 / g_n_ext : 0.0);
+        if (left) {                        // why: the first stuck cell
+            for (long i = scroll; i < scroll + page &&
+                                  i < (long)g_app.view_count; i++) {
+                const DirEntry* e = &g_app.entries[g_app.view[(size_t)i]];
+                if (e->is_directory || bench_entry_thumb(e)) continue;
+                const ThumbBmp* t = (e->tbmp_idx >= 0 &&
+                                     e->tbmp_idx < THUMB_BMP_CACHE)
+                                        ? &g_tbmps[e->tbmp_idx] : NULL;
+                printf("[bench]   stuck #%ld idx=%d scroll=%d key='%s' "
+                       "pend=%d q=%d tries=%d hbm=%p\n", i, e->tbmp_idx,
+                       g_app.scroll, t ? t->key : "-", t ? t->pending : -1,
+                       t ? t->queued : -1, t ? t->tries : -1,
+                       t ? (void*)t->hbm : NULL);
+                break;
+            }
+        }
+        missing += left;
+        if (!pages) first = ms;
+        if (ms > worst) worst = ms;
+        pages++;
+    }
+    double all = nova_now_ms() - t_all;
+    printf("[bench] THUMBS first page %.0f ms | %d pages %.0f ms "
+           "(%.0f ms/page, worst %.0f) | %d never arrived\n",
+           first, pages, all, pages ? all / pages : 0.0, worst, missing);
+    bench_print_mem();
+}
+
+// "--bench-stress <folder>[;folder...]": heavy load - every folder is
+// opened in every view, scrolled top to bottom page by page while the
+// size changes, again and again.  Prints GDI / USER handles and memory
+// per round: a leak or a handle ceiling shows as a number that keeps
+// climbing (Windows stops a process at 10,000 of either).
+static void run_bench_stress(void) {
+    char roots[8][1024];
+    int nr = 0;
+    {
+        char buf[sizeof g_bench_root];
+        snprintf(buf, sizeof buf, "%s", g_bench_root);
+        for (char* t = strtok(buf, ";"); t && nr < 8; t = strtok(NULL, ";"))
+            snprintf(roots[nr++], sizeof roots[0], "%s", t);
+    }
+    if (!nr) { printf("[bench] --bench-stress needs folders\n"); return; }
+    int rounds = g_bench_runs > 0 ? g_bench_runs : 3;
+    int w = 0, h = 0;
+    platform_window_size(&w, &h);
+    static const int modes[] = {MODE_ICONS, MODE_XL, MODE_DETAILS, MODE_LIST};
+    static const float zooms[] = {0.45f, 1.05f, 3.0f, 0.6f, 2.25f};
+    for (int r = 0; r < rounds; r++) {
+        double t0 = nova_now_ms();
+        long frames = 0;
+        for (int f = 0; f < nr; f++) {
+            for (int m = 0; m < 4; m++) {
+                set_view_mode(modes[m], true);
+                load_dir(roots[f]);
+                for (int z = 0; z < 5; z++) {
+                    g_zoom = g_zoom_target = quantize_zoom(zooms[(z + r) % 5]);
+                    g_app.zoom = g_zoom;
+                    Layout L;
+                    compute_layout(&L, w, h);
+                    // ~40 page jumps spread over the whole listing
+                    int step = L.rows_visible > 0 ? L.rows_visible : 10;
+                    if (L.max_scroll / 40 > step) step = L.max_scroll / 40;
+                    for (int row = 0; row <= L.max_scroll + step; row += step) {
+                        g_app.scroll = row;
+                        for (int k = 0; k < 2; k++) { paint(); frames++; }
+                    }
+                }
+            }
+        }
+        // let the workers finish what is queued, then read the counters
+        double tw = nova_now_ms();
+        while ((g_tc_iqn || g_tc_qn || g_tc_dqn || g_tc_fqn ||
+                InterlockedCompareExchange(&g_tc_inflight, 0, 0)) &&
+               nova_now_ms() - tw < 20000.0) { paint(); Sleep(2); frames++; }
+        printf("[bench] stress round %d: %.0f ms, %ld frames | GDI %lu "
+               "(peak %lu) USER %lu (peak %lu)\n", r + 1,
+               nova_now_ms() - t0, frames,
+               (unsigned long)GetGuiResources(GetCurrentProcess(), 0),
+               (unsigned long)GetGuiResources(GetCurrentProcess(), 2),
+               (unsigned long)GetGuiResources(GetCurrentProcess(), 1),
+               (unsigned long)GetGuiResources(GetCurrentProcess(), 4));
+        bench_print_mem();
+        fflush(stdout);
+    }
+}
+
 static void run_bench_nav(void) {
     char fix[1024], tmp[MAX_PATH + 16];
     GetTempPathA((DWORD)sizeof tmp, tmp);
@@ -37325,7 +38171,8 @@ static RectI splitter_handle_rect(Pane* p) {
 //  - app_anim_busy: the user is moving something (zoom, drags, the
 //    sidebar sliding, a held button) - that keeps the full 60.
 static bool app_work_busy(void) {
-    if (g_tc_qn > 0 || g_tc_iqn > 0 || g_tc_fqn > 0 || g_tc_rn > 0 ||
+    if (g_tc_qn > 0 || g_tc_iqn > 0 || g_tc_fqn > 0 || g_tc_dqn > 0 ||
+        g_tc_rn > 0 ||
         InterlockedCompareExchange(&g_tc_inflight, 0, 0) > 0)
         return true;                         // icons / thumbnails landing
     if (g_srch_state == SRCH_RUN) return true;               // folder scan
@@ -37406,6 +38253,8 @@ static void app_run(bool selftest) {
     if (g_bench) {                     // benchmark mode: measure, then out
         if (g_bench_exr) run_bench_exr();
         else if (g_bench_nav) run_bench_nav();
+        else if (g_bench_thumbs) run_bench_thumbs();
+        else if (g_bench_stress) run_bench_stress();
         else if (g_bench_ops) run_bench_ops();
         else run_bench();
         g_app.running = false;
@@ -37612,6 +38461,14 @@ int main(int argc, char* argv[]) {
         else if (strcmp(argv[i], "--bench-nav") == 0) {
             g_bench = true;
             g_bench_nav = true;
+        }
+        else if (strcmp(argv[i], "--bench-stress") == 0) {
+            g_bench = true;
+            g_bench_stress = true;
+        }
+        else if (strcmp(argv[i], "--bench-thumbs") == 0) {
+            g_bench = true;
+            g_bench_thumbs = true;
         }
         else if (strcmp(argv[i], "--bench-exr") == 0) {
             g_bench = true;

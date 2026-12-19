@@ -21,6 +21,7 @@ SOURCES = \
     $(SRC_DIR)/renderer/renderer_gl.c \
     $(SRC_DIR)/ui/ui_framework.c \
     $(SRC_DIR)/app/update.c \
+    $(SRC_DIR)/app/usage.c \
     $(SRC_DIR)/app/translate.c \
     $(SRC_DIR)/app/main.c
 

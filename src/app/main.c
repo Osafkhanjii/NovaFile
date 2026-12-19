@@ -87,6 +87,7 @@ extern int  WINAPI SHGetPathFromIDListA(const void* pidl, char* path);
 #include "ui.h"
 #include "version.h"
 #include "update.h"
+#include "usage.h"       // anonymous once-a-day usage count
 #include "exr.h"        // OpenEXR thumbnails (Windows has no .exr codec)
 #include "mov.h"        // ProRes .mov thumbnails (Windows has no ProRes codec)
 #include "video_thumb.h" // Media Foundation frame when the shell has none
@@ -1620,6 +1621,7 @@ enum {                                  // entry ids (index into g_ents)
     CMD_UPD_STATUS, CMD_UPD_RESTART, CMD_UPD_NOTES,
     CMD_RESTORE_SESSION,
     CMD_SIDEBAR, CMD_HELP, CMD_WELCOMED,
+    CMD_USAGE,
     CMD_COUNT
 };
 
@@ -1634,6 +1636,7 @@ static bool  g_opt_welcomed = false;
 // store; the URL itself lives in %LOCALAPPDATA%\NovaFile\updates.cfg so a
 // release host can be configured without touching this file.
 static bool g_update_auto = true;
+static bool g_opt_usage = true;        // anonymous usage count (usage.c)
 
 static bool cmd_run(int id);           // button rows: run without a key
 
@@ -2090,6 +2093,11 @@ static SetEnt g_ents[CMD_COUNT] = {
         .desc="Your settings are saved here automatically.",
         .how=NULL,                       // drawn as the live store path
         .cat=SCAT_ADV, .kind=EK_DOC },
+    [CMD_USAGE] = { .id="usage_count", .name="Anonymous usage count",
+        .desc="Once a day, tell the NovaFile website that this copy is in use.",
+        .how="Sends only a random ID and the app version. Never names, files or folders.",
+        .cat=SCAT_ADV, .kind=EK_OPTION, .rebindable=true,
+        .has_sw=true, .var=&g_opt_usage, .dval=true },
 
     // ---- Updates ----
     // Hidden rows below (source URL, auto-check toggle, restart, notes)
@@ -38268,6 +38276,7 @@ static void app_run(bool selftest) {
         g_ents[CMD_UPD_SOURCE].how = update_source_text();
         g_ents[CMD_UPD_STATUS].how = update_status_text();
         if (g_update_auto && g_primary) update_startup();   // main window
+        if (g_primary && !platform_offscreen_mode()) usage_start(&g_opt_usage);
     }
 
     // First start ever: the short welcome tour (never in test runs).

@@ -57,6 +57,7 @@ if errorlevel 1 goto :failed
     src\renderer\renderer_gl.c ^
     src\ui\ui_framework.c ^
     src\app\update.c ^
+    src\app\usage.c ^
     src\app\translate.c ^
     src\app\main.c ^
     -mwindows ^

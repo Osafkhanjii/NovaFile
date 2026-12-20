@@ -23,6 +23,18 @@ exit /b 1
 :build
 if not exist build mkdir build
 
+REM "compile.bat tests" also compiles the self test and the benchmarks in and
+REM writes build\NovaFile_tests.exe.  Without it that code stays out of the
+REM program (about a fifth of its size) and --selftest only does --smoke.
+set "OUT=build\NovaFile.exe"
+set "MAP=build\NovaFile.map"
+set "EXTRA="
+if /i "%~1"=="tests" (
+    set "OUT=build\NovaFile_tests.exe"
+    set "MAP=build\NovaFile_tests.map"
+    set "EXTRA=-DNOVA_TESTS"
+)
+
 REM App icon (water-wave circle): embed NovaFile.ico into the exe. The
 REM build still succeeds without windres - just with the default icon.
 set "RESOBJ="
@@ -45,7 +57,7 @@ if errorlevel 1 goto :failed
 "%GCC%" -std=gnu11 -O2 -Wall -Iinclude -Ilib -c src\core\mov.c -o build\mov_fast.o
 if errorlevel 1 goto :failed
 
-"%GCC%" -std=gnu11 -Os -Wall -Iinclude -Ilib ^
+"%GCC%" -std=gnu11 -Os %EXTRA% -Wall -Iinclude -Ilib ^
     %RESOBJ% ^
     src\core\memory.c ^
     src\core\indexer.c ^
@@ -65,13 +77,13 @@ if errorlevel 1 goto :failed
     -ladvapi32 ^
     -lcomdlg32 ^
     -lwinhttp -lbcrypt -lcrypt32 -lwintrust -luuid ^
-    -s -Wl,-Map=build\NovaFile.map ^
-    -o build\NovaFile.exe
+    -s -Wl,-Map=%MAP% ^
+    -o %OUT%
 
 if errorlevel 1 goto :failed
 
 echo.
-echo BUILD OK: build\NovaFile.exe
+echo BUILD OK: %OUT%
 echo.
 echo Controls:
 echo   Up/Down/PageUp/PageDown  Navigate the file list

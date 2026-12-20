@@ -964,3 +964,124 @@ void shmsvc_release(int gen) {
     if (!g_svc_thread || gen == 0) return;
     PostThreadMessageW(g_svc_tid, WM_SVC_RELEASE, (WPARAM)gen, 0);
 }
+
+// ---------------------------------------------------------------------
+// Quick access (Explorer style's navigation pane)
+// ---------------------------------------------------------------------
+typedef HRESULT (WINAPI *ItemFromNameFn)(PCWSTR, IBindCtx*, REFIID, void**);
+
+int shell_quick_access(ShellQuick* out, int max, bool* gallery) {
+    static const GUID iid_item  = {0x43826d1e, 0xe718, 0x42ee, {0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}};
+    static const GUID iid_item2 = {0x7e9fb0d3, 0x919f, 0x4307, {0xab, 0x2e, 0x9b, 0x18, 0x60, 0x31, 0x0c, 0x93}};
+    static const GUID iid_enum  = {0x70629033, 0xe363, 0x4a28, {0xa5, 0x67, 0x0d, 0xb7, 0x80, 0x06, 0xe6, 0xd7}};
+    static const GUID bhid_enum = {0x94f60519, 0x2850, 0x4924, {0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39}};
+    // System.Home.IsPinned
+    static const PROPERTYKEY pinned = {{0x30C8EEF4, 0xA832, 0x41E2, {0xAB, 0x32, 0xE3, 0xC3, 0xCA, 0x28, 0xFD, 0x29}}, 4};
+    int n = 0;
+    if (gallery) *gallery = false;
+    ItemFromNameFn from_name = (ItemFromNameFn)(void*)GetProcAddress(
+        GetModuleHandleA("shell32.dll"), "SHCreateItemFromParsingName");
+    if (!from_name || !out) return 0;
+    IShellItem* it = NULL;
+    if (gallery && SUCCEEDED(from_name(L"::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}",
+                                       NULL, &iid_item, (void**)&it)) && it) {
+        *gallery = true;
+        IShellItem_Release(it);
+    }
+    it = NULL;
+    if (FAILED(from_name(L"shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}", NULL,
+                         &iid_item, (void**)&it)) || !it)
+        return 0;
+    IEnumShellItems* en = NULL;
+    if (SUCCEEDED(IShellItem_BindToHandler(it, NULL, &bhid_enum, &iid_enum,
+                                           (void**)&en)) && en) {
+        IShellItem* k = NULL;
+        while (n < max && IEnumShellItems_Next(en, 1, &k, NULL) == S_OK && k) {
+            SFGAOF at = 0;
+            IShellItem_GetAttributes(k, SFGAO_FOLDER | SFGAO_STREAM, &at);
+            wchar_t *nm = NULL, *pt = NULL;
+            if ((at & SFGAO_FOLDER) && !(at & SFGAO_STREAM) &&   // (no .zip)
+                SUCCEEDED(IShellItem_GetDisplayName(k, SIGDN_NORMALDISPLAY, &nm)) &&
+                SUCCEEDED(IShellItem_GetDisplayName(k, SIGDN_DESKTOPABSOLUTEPARSING, &pt))) {
+                ShellQuick* q = &out[n];
+                memset(q, 0, sizeof *q);
+                bool ok = WideCharToMultiByte(CP_ACP, 0, nm, -1, q->label,
+                                              sizeof q->label, NULL, NULL) > 0 &&
+                          WideCharToMultiByte(CP_ACP, 0, pt, -1, q->path,
+                                              sizeof q->path, NULL, NULL) > 0;
+                if (_stricmp(q->path, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") == 0)
+                    strcpy(q->path, "This PC");
+                else if (q->path[0] == ':') ok = false;     // no real folder
+                IShellItem2* k2 = NULL;
+                if (ok && SUCCEEDED(IShellItem_QueryInterface(k, &iid_item2, (void**)&k2)) && k2) {
+                    BOOL b = FALSE;
+                    if (SUCCEEDED(IShellItem2_GetBool(k2, &pinned, &b))) q->pinned = b != FALSE;
+                    IShellItem2_Release(k2);
+                }
+                if (ok) n++;
+            }
+            CoTaskMemFree(nm);
+            CoTaskMemFree(pt);
+            IShellItem_Release(k);
+            k = NULL;
+        }
+        IEnumShellItems_Release(en);
+    }
+    IShellItem_Release(it);
+    return n;
+}
+
+// Runs a named verb of a shell item, as a click in Explorer's menu would.
+static bool item_verb(IShellItem* it, const char* verb) {
+    static const GUID bhid_ui = {0x3981e225, 0xf559, 0x11d3, {0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5}};
+    IContextMenu* cm = NULL;
+    bool ok = false;
+    if (FAILED(IShellItem_BindToHandler(it, NULL, &bhid_ui, &IID_IContextMenu, (void**)&cm)) || !cm)
+        return false;
+    HMENU m = CreatePopupMenu();
+    if (m && SUCCEEDED(IContextMenu_QueryContextMenu(cm, m, 0, 1, 0x7fff, CMF_NORMAL))) {
+        CMINVOKECOMMANDINFO ci;
+        memset(&ci, 0, sizeof ci);
+        ci.cbSize = sizeof ci;
+        ci.fMask = CMIC_MASK_FLAG_NO_UI;
+        ci.lpVerb = verb;
+        ci.nShow = SW_SHOWNORMAL;
+        ok = SUCCEEDED(IContextMenu_InvokeCommand(cm, &ci));
+    }
+    if (m) DestroyMenu(m);
+    IContextMenu_Release(cm);
+    return ok;
+}
+bool shell_quick_pin(const char* path, bool pin) {
+    static const GUID iid_item = {0x43826d1e, 0xe718, 0x42ee, {0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}};
+    static const GUID iid_enum = {0x70629033, 0xe363, 0x4a28, {0xa5, 0x67, 0x0d, 0xb7, 0x80, 0x06, 0xe6, 0xd7}};
+    static const GUID bhid_enum = {0x94f60519, 0x2850, 0x4924, {0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39}};
+    ItemFromNameFn from_name = (ItemFromNameFn)(void*)GetProcAddress(
+        GetModuleHandleA("shell32.dll"), "SHCreateItemFromParsingName");
+    wchar_t w[1024];
+    IShellItem* it = NULL;
+    bool ok = false;
+    if (!from_name || !MultiByteToWideChar(CP_ACP, 0, path, -1, w, 1024)) return false;
+    if (FAILED(from_name(pin ? w : L"shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}", NULL,
+                         &iid_item, (void**)&it)) || !it)
+        return false;
+    IEnumShellItems* en = NULL;
+    if (pin) {
+        ok = item_verb(it, "pintohome");
+    } else if (SUCCEEDED(IShellItem_BindToHandler(it, NULL, &bhid_enum, &iid_enum,
+                                                  (void**)&en)) && en) {
+        IShellItem* k = NULL;                // the entry INSIDE Quick access
+        while (!ok && IEnumShellItems_Next(en, 1, &k, NULL) == S_OK && k) {
+            wchar_t* pt = NULL;
+            if (SUCCEEDED(IShellItem_GetDisplayName(k, SIGDN_DESKTOPABSOLUTEPARSING, &pt)) &&
+                lstrcmpiW(pt, w) == 0)
+                ok = item_verb(k, "unpinfromhome");
+            CoTaskMemFree(pt);
+            IShellItem_Release(k);
+            k = NULL;
+        }
+        IEnumShellItems_Release(en);
+    }
+    IShellItem_Release(it);
+    return ok;
+}

@@ -517,7 +517,10 @@ void renderer_draw_round_rect(RendererContext* ctx, Rect rect, float radius,
     // asked for a fill-only rounded rect.
     if (stroke.a <= 0.001f) pw = 0;
     HPEN pen = NULL;
-    if (pw >= 1) pen = CreatePen(PS_SOLID, pw, to_colorref(stroke));
+    if (pw == 1) {
+        pen = (HPEN)GetStockObject(DC_PEN);
+        SetDCPenColor(g_mem_dc, to_colorref(stroke));
+    } else if (pw > 1) pen = CreatePen(PS_SOLID, pw, to_colorref(stroke));
     HGDIOBJ old_pen = SelectObject(g_mem_dc, pen ? (HGDIOBJ)pen
                                                  : GetStockObject(NULL_PEN));
     HGDIOBJ old_brush = SelectObject(g_mem_dc, brush);
@@ -526,7 +529,7 @@ void renderer_draw_round_rect(RendererContext* ctx, Rect rect, float radius,
 
     SelectObject(g_mem_dc, old_brush);
     if (old_pen) SelectObject(g_mem_dc, old_pen);
-    if (pen) DeleteObject(pen);
+    if (pen && pw > 1) DeleteObject(pen);
     if (!cached) DeleteObject(brush);
 }
 
@@ -537,15 +540,29 @@ void renderer_draw_line(RendererContext* ctx, float x1, float y1, float x2, floa
     int w = (int)thickness;
     if (w < 1) w = 1;
 
-    HPEN pen = CreatePen(PS_SOLID, w, to_colorref(color));
+    // Same pixels, no pen made and dropped per line: a straight 1 px line
+    // is a thin fill (LineTo leaves the end point out, so does FillRect),
+    // a slanted one uses the stock pen that takes any colour.
+    int ax = (int)x1, ay = (int)y1, bx = (int)x2, by = (int)y2;
+    if (w == 1 && ((ay == by && bx > ax) || (ax == bx && by > ay))) {
+        RECT r = {ax, ay, ay == by ? bx : ax + 1, ay == by ? ay + 1 : by};
+        bool cached = false;
+        HBRUSH b = acquire_brush(to_colorref(color), &cached);
+        FillRect(g_mem_dc, &r, b);
+        if (!cached) DeleteObject(b);
+        return;
+    }
+    HPEN pen = w == 1 ? (HPEN)GetStockObject(DC_PEN)
+                      : CreatePen(PS_SOLID, w, to_colorref(color));
     if (!pen) return;
+    if (w == 1) SetDCPenColor(g_mem_dc, to_colorref(color));
     HGDIOBJ old_pen = SelectObject(g_mem_dc, pen);
 
-    MoveToEx(g_mem_dc, (int)x1, (int)y1, NULL);
-    LineTo(g_mem_dc, (int)x2, (int)y2);
+    MoveToEx(g_mem_dc, ax, ay, NULL);
+    LineTo(g_mem_dc, bx, by);
 
     SelectObject(g_mem_dc, old_pen);
-    DeleteObject(pen);
+    if (w != 1) DeleteObject(pen);
 }
 
 void renderer_draw_text(RendererContext* ctx, const char* text, float x, float y,
@@ -579,10 +596,26 @@ static HDC text_dc(void) {
     return g_text_dc;
 }
 
+// Widths already measured.  The same names, dates and labels are asked for
+// on every frame; a width depends on the text and the pixel size only.
+// The full text is compared, so a hit can never be another string's width.
+#define TW_CACHE 1024                          // a power of two
+typedef struct { unsigned h; short px; short len; float w; char s[60]; } TextW;
+static TextW g_tw[TW_CACHE];
+
 float renderer_text_width(RendererContext* ctx, const char* text, float font_size) {
     if (!ctx || !text) return 0.0f;
     size_t len = strlen(text);
     if (len == 0) return 0.0f;
+    TextW* e = NULL;
+    int px = (int)(font_size + 0.5f);
+    unsigned h = 2166136261u ^ (unsigned)px;
+    if (len < sizeof g_tw[0].s) {
+        for (size_t i = 0; i < len; i++) h = (h ^ (unsigned char)text[i]) * 16777619u;
+        e = &g_tw[(h ^ h >> 15) & (TW_CACHE - 1)];
+        if (e->h == h && e->px == px && e->len == (int)len && memcmp(e->s, text, len) == 0)
+            return e->w;
+    }
     // Metrics must be TRUE at ANY moment, not only inside a paint block:
     // click-to-caret and the per-frame layout measure BEFORE begin_paint,
     // where g_mem_dc does not exist - the old "len * 8" fallback there
@@ -603,6 +636,13 @@ float renderer_text_width(RendererContext* ctx, const char* text, float font_siz
         wide_text_free(&wt);
     }
     if (old) SelectObject(dc, old);
+    if (e && sz.cx > 0) {
+        e->h = h;
+        e->px = (short)px;
+        e->len = (short)len;
+        e->w = (float)sz.cx;
+        memcpy(e->s, text, len);
+    }
     return (float)sz.cx;
 }
 
@@ -616,6 +656,9 @@ int renderer_text_height(RendererContext* ctx, float font_size) {
     // ~1.33em is the Segoe UI cell ratio, only for a missing DC.
     int fb = (int)(font_size * 1.33f + 0.5f);
     if (!ctx) return fb < 1 ? 1 : fb;
+    static short known[257];                   // by pixel size, 0 = not asked yet
+    int px = (int)(font_size + 0.5f);
+    if (px > 0 && px <= 256 && known[px]) return known[px];
     HDC dc = text_dc();
     if (!dc) return fb < 1 ? 1 : fb;
     HFONT use = font_for((int)(font_size + 0.5f));
@@ -623,8 +666,85 @@ int renderer_text_height(RendererContext* ctx, float font_size) {
     TEXTMETRICA tm;
     int h = GetTextMetricsA(dc, &tm) ? tm.tmHeight : 0;
     if (old) SelectObject(dc, old);
-    if (h < 1) h = fb;
+    if (h < 1) return fb;
+    if (px > 0 && px <= 256) known[px] = (short)h;
     return h;
+}
+
+int renderer_text_fit(RendererContext* ctx, const char* text, float font_size, int max_w) {
+    if (!ctx || !text || !text[0] || max_w <= 0) return 0;
+    int len = (int)strlen(text), fit = 0;
+    HDC dc = text_dc();
+    WideText wt;
+    if (!dc || !wide_text(text, &wt)) return len;
+    HFONT old = (HFONT)SelectObject(dc, font_for((int)(font_size + 0.5f)));
+    SIZE sz;
+    GetTextExtentExPointW(dc, wt.w, wt.n, max_w, &fit, NULL, &sz);
+    if (old) SelectObject(dc, old);
+    if (fit > 0 && fit < wt.n && wt.w[fit] >= 0xDC00 && wt.w[fit] <= 0xDFFF)
+        fit--;                                    // never half an emoji
+    int bytes = fit >= wt.n ? len
+              : WideCharToMultiByte(CP_ACP, 0, wt.w, fit, NULL, 0, NULL, NULL);
+    wide_text_free(&wt);
+    return bytes > len ? len : bytes;
+}
+
+// Windows' icon font: "Segoe Fluent Icons" (11), else "Segoe MDL2 Assets"
+// (10) - the same code points for every glyph the app uses.
+static int CALLBACK icon_font_seen(const LOGFONTW* lf, const TEXTMETRICW* tm,
+                                   DWORD type, LPARAM p) {
+    (void)lf; (void)tm; (void)type;
+    *(int*)p = 1;
+    return 0;
+}
+#define ICON_FONT_CACHE 12
+static HFONT icon_font(int px) {
+    static HFONT f[ICON_FONT_CACHE];
+    static int size[ICON_FONT_CACHE], n = 0, rr = 0;
+    static const wchar_t* face = NULL;
+    if (!face) {
+        int seen = 0;
+        LOGFONTW lf;
+        memset(&lf, 0, sizeof lf);
+        lf.lfCharSet = DEFAULT_CHARSET;
+        lstrcpyW(lf.lfFaceName, L"Segoe Fluent Icons");
+        EnumFontFamiliesExW(text_dc(), &lf, (FONTENUMPROCW)icon_font_seen,
+                            (LPARAM)&seen, 0);
+        face = seen ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
+    }
+    for (int i = 0; i < n; i++) if (size[i] == px) return f[i];
+    HFONT h = CreateFontW(-px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                          DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+    if (!h) return (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    int k = n < ICON_FONT_CACHE ? n++ : (rr++ % ICON_FONT_CACHE);
+    if (f[k]) DeleteObject(f[k]);
+    f[k] = h;
+    size[k] = px;
+    return h;
+}
+void renderer_draw_glyph(RendererContext* ctx, unsigned cp, float cx, float cy,
+                         int px, Color color) {
+    if (!ctx || !g_mem_dc || !g_in_paint || px < 1) return;
+    wchar_t w = (wchar_t)cp;
+    HFONT old = (HFONT)SelectObject(g_mem_dc, icon_font(px));
+    static struct { wchar_t cp; short px, cx, cy; } seen[256];
+    int at = (cp * 31 + (unsigned)px) & 255;
+    SIZE sz = {px, px};
+    if (seen[at].cp == w && seen[at].px == px) {
+        sz.cx = seen[at].cx;
+        sz.cy = seen[at].cy;
+    } else if (GetTextExtentPoint32W(g_mem_dc, &w, 1, &sz)) {
+        seen[at].cp = w;
+        seen[at].px = (short)px;
+        seen[at].cx = (short)sz.cx;
+        seen[at].cy = (short)sz.cy;
+    }
+    SetTextColor(g_mem_dc, to_colorref(color));
+    SetBkMode(g_mem_dc, TRANSPARENT);
+    TextOutW(g_mem_dc, (int)(cx - sz.cx / 2.0f + 0.5f), (int)(cy - sz.cy / 2.0f + 0.5f),
+             &w, 1);
+    if (old) SelectObject(g_mem_dc, old);
 }
 
 void renderer_set_scissor(RendererContext* ctx, Rect clip) {

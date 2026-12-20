@@ -108,7 +108,9 @@ extern int  WINAPI SHGetPathFromIDListA(const void* pidl, char* path);
 // Round 12 HD diagnosis: NOVA_DEBUG=1 appends draw-path decisions to
 // nova_debug.txt (thumb results, icon captures, scaler failures).
 static void ndbg(const char* fmt, ...) {
-    if (!getenv("NOVA_DEBUG")) return;
+    static int on = -1;                        // asked once, not per call
+    if (on < 0) on = getenv("NOVA_DEBUG") != NULL;
+    if (!on) return;
     static FILE* f = NULL;
     if (!f) f = fopen("nova_debug.txt", "a");
     if (!f) return;
@@ -160,20 +162,30 @@ static void legacy_line_fix(char* s, size_t cap) {
 #define APP_NAME       "Nova File"
 #define WIN_W          1280
 #define WIN_H           720
-#define TOOLBAR_H        72   // two rows: tabs (34) + nav/breadcrumb (38)
-#define TAB_H            34
-#define NAV_H            38
-#define STATUS_H         34   // bottom bar: path + size slider + view button
+// g_exm: the "File Explorer" interface style is on (see explorer_mode.c).
+// The chrome metrics below follow it, so layout, drawing and hit tests all
+// switch together.  false = the NovaFile style, unchanged.
+static bool g_exm = false;
+static int  g_ex_theme = 0;    // its theme: 0 follow Windows, 1 dark, 2 light
+#define TOOLBAR_H (g_exm ? 136 : 72)  // two rows: tabs (34) + nav/breadcrumb
+                               // (38); Explorer: 42 + 48 + command bar (46)
+#define TAB_H     (g_exm ? 42 : 34)
+#define NAV_H     (g_exm ? 48 : 38)
+#define NAV_CTL_H (g_exm ? 32 : 28)   // buttons / fields in the nav row
+#define SEARCH_TX (g_exm ? 10 : 26)   // text origin inside the search box
+#define STATUS_H  (g_exm ? 28 : 34)   // bottom bar: path + size slider + view button
 #define SIDEBAR_W       240
-#define LIST_HEAD_H      26
-#define ROW_H            26
+#define LIST_HEAD_H (g_exm ? 32 : 26)
+#define ROW_H       (g_exm ? 30 : 26)
 #define TEXT_H           16
+// Explorer's default row = 16 px icon, so its rows start from the smallest zoom.
+#define ROW_Z(z)    (g_exm ? 1.0f : (z))
 #define CELL_W          124
 #define CELL_H          142
 #define THUMB_BOX        80
 #define SCROLL_W         14
 #define BTN_H            28
-#define NAV_BTN_COUNT     3    // back / forward / up (icons) - refresh is
+#define NAV_BTN_COUNT (g_exm ? 4 : 3)  // back / forward / up (icons) - refresh is
                                // F5 / the right-click menu / hamburger
 #define TAB_MAX           20    // hard cap on open tabs, workspace-wide
 #define MENU_MAX          8
@@ -281,7 +293,7 @@ struct Pane {
 #define THUMB_BMP_CACHE 1024  // shell thumbnails (path + size keyed)
 #define RECENT_MAX        4    // fixed slots in the sidebar (never shifts)
 #define BOOKMARK_MAX      8
-#define SIDE_MAX         48
+#define SIDE_MAX         256  // (Explorer style can open folders in the pane)
 #define THIS_PC        "This PC"   // virtual folder: one row per drive
 
 static float g_dpi = 1.0f;                      // 1.0 = 96 DPI, 2.0 = 4K
@@ -334,8 +346,9 @@ static void ui_scale_step(int delta) {
 // TAB_MIN_W_SM - where titles truncate with an ellipsis instead of the
 // strip starting to scroll.  Only when even that compact minimum cannot
 // fit does the strip scroll (never disappears, never shrinks to nothing).
-#define PANE_TITLE_H      SC(24)
-#define TAB_MAX_W         SC(170)   // comfortable: full title + icon
+static int pane_title_h(void);       // 0 for Explorer style's single pane
+#define PANE_TITLE_H      pane_title_h()
+#define TAB_MAX_W         SC(g_exm ? 240 : 170)   // comfortable: full title + icon
 #define TAB_MIN_W         SC(128)   // still comfortably readable
 #define TAB_MIN_W_SM      SC(84)    // compact: icon + truncated title
 
@@ -443,6 +456,52 @@ static const Palette PAL_MIDNIGHT = {
     /*hl_fg*/    {0.941f, 0.949f, 0.961f, 1.0f}    // light, readable on it
 };
 
+// Windows 11 File Explorer's light and dark colours (Explorer style).
+static const Palette PAL_EX_LIGHT = {
+    /*bg*/       {1.000f, 1.000f, 1.000f, 1.0f},
+    /*panel*/    {0.976f, 0.976f, 0.976f, 1.0f},   // #F9F9F9 menus
+    /*toolbar*/  {0.910f, 0.929f, 0.961f, 1.0f},   // #E8EDF5 tab row
+    /*btn*/      {0.953f, 0.953f, 0.953f, 1.0f},
+    /*btn_hover*/{0.906f, 0.910f, 0.918f, 1.0f},
+    /*head*/     {1.000f, 1.000f, 1.000f, 1.0f},
+    /*row_alt*/  {1.000f, 1.000f, 1.000f, 1.0f},
+    /*row_hover*/{0.898f, 0.953f, 1.000f, 1.0f},   // #E5F3FF
+    /*selected*/ {0.800f, 0.910f, 1.000f, 1.0f},   // #CCE8FF
+    /*text*/     {0.106f, 0.106f, 0.106f, 1.0f},
+    /*dim*/      {0.373f, 0.373f, 0.373f, 1.0f},
+    /*accent*/   {0.000f, 0.404f, 0.753f, 1.0f},   // #0067C0
+    /*border*/   {0.886f, 0.890f, 0.902f, 1.0f},
+    /*folder*/   {0.950f, 0.700f, 0.200f, 1.0f},
+    /*file*/     {0.550f, 0.580f, 0.650f, 1.0f},
+    /*scroll*/   {0.545f, 0.545f, 0.545f, 1.0f},
+    /*field*/    {1.000f, 1.000f, 1.000f, 1.0f},
+    /*paper*/    {1.000f, 1.000f, 1.000f, 1.0f},
+    /*hl_bg*/    {0.600f, 0.788f, 0.937f, 1.0f},
+    /*hl_fg*/    {0.106f, 0.106f, 0.106f, 1.0f}
+};
+static const Palette PAL_EX_DARK = {
+    /*bg*/       {0.098f, 0.098f, 0.098f, 1.0f},   // #191919
+    /*panel*/    {0.173f, 0.173f, 0.173f, 1.0f},   // #2C2C2C menus
+    /*toolbar*/  {0.125f, 0.125f, 0.125f, 1.0f},   // #202020 tab row
+    /*btn*/      {0.176f, 0.176f, 0.176f, 1.0f},
+    /*btn_hover*/{0.239f, 0.239f, 0.239f, 1.0f},
+    /*head*/     {0.098f, 0.098f, 0.098f, 1.0f},
+    /*row_alt*/  {0.098f, 0.098f, 0.098f, 1.0f},
+    /*row_hover*/{0.176f, 0.176f, 0.176f, 1.0f},
+    /*selected*/ {0.302f, 0.302f, 0.302f, 1.0f},   // #4D4D4D
+    /*text*/     {1.000f, 1.000f, 1.000f, 1.0f},
+    /*dim*/      {0.671f, 0.671f, 0.671f, 1.0f},
+    /*accent*/   {0.298f, 0.761f, 1.000f, 1.0f},   // #4CC2FF
+    /*border*/   {0.231f, 0.231f, 0.231f, 1.0f},
+    /*folder*/   {0.950f, 0.700f, 0.200f, 1.0f},
+    /*file*/     {0.550f, 0.580f, 0.650f, 1.0f},
+    /*scroll*/   {0.624f, 0.624f, 0.624f, 1.0f},
+    /*field*/    {0.216f, 0.216f, 0.216f, 1.0f},   // #373737
+    /*paper*/    {0.933f, 0.941f, 0.953f, 1.0f},
+    /*hl_bg*/    {0.059f, 0.353f, 0.612f, 1.0f},
+    /*hl_fg*/    {1.000f, 1.000f, 1.000f, 1.0f}
+};
+
 // Which palette is live: 0 Midnight (default), 1 Dark, 2 Light.  The
 // index persists on its own settings line ("palette"); a missing line
 // (older files) simply keeps the default.
@@ -460,7 +519,14 @@ static const Palette* pal_at(int i) {
          : i == PAL_DARK_I  ? &PAL_DARK
          :                    &PAL_MIDNIGHT;
 }
-static void pal_apply(void) { P = pal_at(g_pal_idx); }
+static const Palette* ex_palette(void);            // explorer_mode.c
+static void pal_apply(void) { P = g_exm ? ex_palette() : pal_at(g_pal_idx); }
+// The theme the settings row shows / steps: each style keeps its own.
+static int theme_idx(void) { return g_exm ? g_ex_theme : g_pal_idx; }
+static const char* theme_name(int i) {
+    if (!g_exm) return pal_name(i);
+    return i == 2 ? "Light" : i == 1 ? "Dark" : "Same as Windows";
+}
 
 // ------------------------------------------------------------
 // Caches: Windows shell thumbnails + icons
@@ -630,6 +696,8 @@ typedef struct {
     bool is_file;            // open with the OS instead of navigating
     unsigned long long disk_total, disk_free;   // Storage drive rows only
     RectI rect;
+    // Explorer style: tree depth, chevron (0 none, 1 closed, 2 open), pin
+    unsigned char depth, exp, pinned;
 } SideRow;
 
 static SideRow g_side[SIDE_MAX];
@@ -648,7 +716,7 @@ static int g_bookmark_n = 0;
 typedef struct {
     RectI toolbar, status, sidebar, list;
     RectI side_panel;
-    RectI nav_btns[NAV_BTN_COUNT];
+    RectI nav_btns[4];
     RectI view_btn;            // view menu button in the bottom bar
     RectI count_lbl;                  // "N folders - N files"
     RectI zoom_lbl;                   // "150%" left of nothing / right side
@@ -666,6 +734,15 @@ typedef struct {
     RectI set_btn;             // gear: opens the Settings panel (row 1)
     RectI side_btn;            // hide / show the sidebar (row 1)
     RectI cap_min, cap_max, cap_close;  // window controls in the tab row
+    RectI mode_sw[2];          // style switch: File Explorer | NovaFile
+    RectI exb[9];              // Explorer style: command bar buttons (EXB_*)
+    // Explorer style, grouped by date ("Today", "Yesterday"...): a LINE is
+    // a group heading or one row of items; g_app.scroll counts lines.
+    // grp_n = 0 everywhere else - the uniform rows below are then in force.
+    bool hlist;    // Explorer's List: a line is a COLUMN of `cols` names and
+                   // the list scrolls sideways
+    int grp_n, grp_lines, grp_head_h;
+    struct { int bucket, first, n, line, y; } grp[8];
     RectI tab_rects[TAB_MAX];
     int   tab_drawn;
     int   tabs_x;          // strip origin (wheel / drag auto-scroll)
@@ -699,6 +776,73 @@ typedef struct {
     bool show_extra_cols;
     int name_w;
 } Layout;
+
+// ---- Explorer style (explorer_mode.c, #included further down) ----
+enum { EXB_NEW = 0, EXB_CUT, EXB_COPY, EXB_PASTE, EXB_RENAME, EXB_DELETE,
+       EXB_SORT, EXB_VIEW, EXB_SPLIT, EXB_N };
+static bool g_ex_more = false, g_ex_more_next = false;   // full right-click menu
+static Color mixc(Color a, Color b, float t);
+static void ex_apply(bool on);
+static void ex_theme_tick(void);
+static void ex_glyph(unsigned cp, RectI r, int px, Color c);
+static void ex_text(const char* s, int x, RectI r, int px, Color c);
+static bool ex_icon(int cmd, int x, int y, int s, Color c);
+static void ex_shadow(const RectI* r);
+static bool g_cmp_ex = false;                // cmp_entry: grouped order
+static int  g_exg_key = 2, g_exg_dir = -1;   // its own sort (newest first)
+static bool g_exg_dl = true;                 // Downloads is grouped (saved)
+static bool ex_groupable(const char* path);
+static bool g_ex_pc_plain = false;           // This PC: another view than Tiles (saved)
+static bool ex_tiles(void);
+static int  ex_cmp_drive(const DirEntry* x, const DirEntry* y);
+static void ex_draw_tiles(const Layout* L, const InputState* in);
+static bool ex_sort_grouped(const DirEntry* a, size_t n);
+static int  ex_cmp(const DirEntry* x, const DirEntry* y);
+static bool ex_set_group(int g);
+static size_t ex_group_layout(Layout* L, int body_h, size_t rows);
+static int  ex_line(const Layout* L, int line, int* y, int* n);
+static bool ex_compact(void);
+static void ex_cells(Layout* L, int list_w, int body_h);
+static void ex_hbar(Layout* L, size_t rows);
+static bool ex_pos(const Layout* L, int vi, RectI* r);
+static int  ex_compact_at(const Layout* L, int x, int y);
+static void ex_draw_compact(const Layout* L, const InputState* in);
+static void ex_view_level(int lv);
+static void ex_view_step(int d);
+static bool ex_anchor(const Layout* L);
+static int  ex_off(const Layout* L);
+static bool ex_cell(const Layout* L, int vi, RectI* r);
+static void ex_show(const Layout* L, int vi);
+static int  ex_skip(const Layout* L, int vi, int dir);
+static int  ex_item_at(const Layout* L, int x, int y);
+static void ex_draw_groups(const Layout* L, const InputState* in);
+static bool ex_group_click(const Layout* L, const InputState* in);
+static void ex_wrap_name(const char* s, int x, int y, int w, int px, Color c);
+static bool ex_side_click(int row, const InputState* in);
+static void ex_pill_layout(Layout* L, int w, int y1, int bh);
+static void ex_cmdbar_layout(Layout* L, int w);
+static void ex_draw_pill(const Layout* L, const InputState* in);
+static void ex_draw_tabs(const Layout* L, const InputState* in);
+static void ex_draw_cmdbar(const Layout* L, const InputState* in);
+static void ex_build_sidebar(void);
+static void ex_draw_sidebar(const Layout* L, const InputState* in);
+static void ex_draw_header(const Layout* L, const InputState* in);
+static void ex_draw_status(const Layout* L, const InputState* in, bool active);
+static void ex_date(uint64_t filetime, char* out, size_t cap);
+static void ex_size(uint64_t bytes, char* out, size_t cap);
+static const char* ex_type(const DirEntry* e);
+static void ex_run(int cmd, const DirEntry* e);
+static bool ex_click(const Layout* L, InputState* in);
+static void ex_build_short(bool is_dir, bool multi);
+static bool ex_strip_on(void);
+static int  ex_strip_n(void);
+static int  g_ex_base = -1;                  // first system row in g_xn
+static void ex_compose(void);
+static void ex_open_side(int row, int x, int y);
+static void ex_open_addr(int x, int y);
+static void ex_zip_pump(void);
+static void ex_draw_strip(void);
+static bool ex_strip_click(int x, int y);
 
 typedef struct {
     PlatformAPI* platform;
@@ -948,6 +1092,13 @@ typedef enum {
     // Explorer extras
     CTX_CMD_SHELL_MENU,       // "Show more options" - the real shell menu
     CTX_CMD_TERMINAL,         // "Open in Terminal" (this folder / that one)
+    // Explorer style (explorer_mode.c)
+    CTX_CMD_EX_STAR, CTX_CMD_EX_SPLIT, CTX_CMD_EX_CLOSEPANE,
+    CTX_CMD_EX_MAXPANE, CTX_CMD_EX_SIDEBAR, CTX_CMD_EX_TREE,
+    CTX_CMD_EX_NEWWIN, CTX_CMD_EX_PIN, CTX_CMD_EX_PASTEIN, CTX_CMD_EX_SHARE,
+    CTX_CMD_EX_COMPRESS, CTX_CMD_EX_ZIP, CTX_CMD_EX_7Z, CTX_CMD_EX_TAR,
+    CTX_CMD_EX_ZIPMORE, CTX_CMD_EX_ADDRCOPY, CTX_CMD_EX_ADDREDIT,
+    CTX_CMD_EX_TILES,
 } CtxCmd;
 
 static CtxRow g_m[CTX_MAX];    // the open menu's root rows + submenu children
@@ -975,6 +1126,10 @@ static int    g_ctx_tab = -1;             // right-clicked TAB index (tab menu)
 static char   g_ctx_side_path[1024];
 static char   g_ctx_side_label[128];
 static bool   g_ctx_side_file;
+// Explorer style: while this is on, the right-click menu and its commands
+// act on a row of the navigation pane instead of the selected files.
+static bool     g_ctx_onside = false;
+static DirEntry g_side_ent;
 
 // ---- multi-selection ----
 // g_app.selected stays the PRIMARY row (the last one clicked); g_sel[] is
@@ -1008,7 +1163,7 @@ static void sel_remove(int vi) {
 static DirEntry* ctx_target(void);
 static char** sel_paths(int* out_count) {
     *out_count = 0;
-    if (g_sel_n <= 0) {
+    if (g_sel_n <= 0 || g_ctx_onside) {
         // No stored set (a menu opened straight from the keyboard): the
         // right-clicked target IS the selection - one resolver for every
         // command, so no action can silently act on nothing.
@@ -1308,7 +1463,8 @@ static const char* MODE_NAMES[VIEW_MENU_MAX] = {
 
 // The two thumbnail modes (Icons / XL icons) share the grid layout.
 static bool mode_is_grid(void) {
-    return g_app.view_mode == MODE_ICONS || g_app.view_mode == MODE_XL;
+    return g_app.view_mode == MODE_ICONS || g_app.view_mode == MODE_XL ||
+           (g_exm && (g_app.view_mode == MODE_LIST || ex_tiles()));
 }
 
 static const char* view_mode_name(void) {
@@ -1347,7 +1503,7 @@ static bool dir_exists(const char* path) {
 
 // "This PC" is a virtual folder (no real path) - handled specially.
 static bool is_this_pc(const char* p) {
-    return p && _stricmp(p, THIS_PC) == 0;
+    return p && (p[0] | 32) == 't' && _stricmp(p, THIS_PC) == 0;
 }
 
 // ------------------------------------------------------------
@@ -1382,6 +1538,77 @@ static bool path_under_desktop(const char* p) {
 static bool is_drive_root(const char* p) {
     return p && p[0] && p[1] == ':' &&
            (p[2] == '\0' || ((p[2] == '\\' || p[2] == '/') && p[3] == '\0'));
+}
+
+static bool g_res_show_path;           // defined below
+// Places that must never be cut, renamed or deleted: a whole drive, and
+// the folders Windows itself lives in.  0 = free, 1 = drive, 2 = system.
+static char g_lock_path[7][300];
+static int  g_lock_n = -1;
+static size_t g_lock_parent = 0;       // longest folder that holds one
+static void lock_add(const char* p) {
+    size_t n = p ? strlen(p) : 0;
+    while (n > 3 && (p[n - 1] == '\\' || p[n - 1] == '/')) n--;
+    if (n <= 3 || n >= sizeof g_lock_path[0] || g_lock_n >= 7) return;
+    memcpy(g_lock_path[g_lock_n], p, n);
+    g_lock_path[g_lock_n++][n] = '\0';
+    while (n > 0 && p[n - 1] != '\\') n--;
+    if (n > g_lock_parent) g_lock_parent = n;
+}
+static void lock_init(void) {
+    char b[300];
+    const char* win = getenv("SystemRoot");
+    const char* home = getenv("USERPROFILE");
+    g_lock_n = 0;
+    lock_add(win);
+    if (win) { snprintf(b, sizeof b, "%s\\System32", win); lock_add(b); }
+    lock_add(getenv("ProgramFiles"));
+    lock_add(getenv("ProgramFiles(x86)"));
+    lock_add(getenv("ProgramData"));
+    lock_add(home);
+    if (home) {                                   // its parent: C:\Users
+        snprintf(b, sizeof b, "%s", home);
+        char* cut = strrchr(b, '\\');
+        if (cut) { *cut = '\0'; lock_add(b); }
+    }
+}
+static int path_lock(const char* p) {
+    if (!p || !p[0]) return 0;
+    if (is_drive_root(p)) return 1;
+    if (is_this_pc(p) || p[0] == ':') return 2;
+    if (g_lock_n < 0) lock_init();
+    for (int i = 0; i < g_lock_n; i++) {
+        size_t n = strlen(g_lock_path[i]);
+        if (_strnicmp(p, g_lock_path[i], n) == 0 &&
+            (p[n] == '\0' || ((p[n] == '\\' || p[n] == '/') && p[n + 1] == '\0')))
+            return 2;
+    }
+    return 0;
+}
+static const char* lock_text(int lock) {
+    return lock == 1 ? "A drive cannot be cut, renamed or deleted"
+                     : "Windows needs this folder - it cannot be cut, renamed or deleted";
+}
+// The same question for the current selection (what the commands act on).
+static int sel_lock(void) {
+    if (g_lock_n < 0) lock_init();
+    if (g_sel_n <= 0 || g_ctx_onside) {
+        DirEntry* t = ctx_target();
+        return t ? path_lock(t->path) : 0;
+    }
+    // deep inside a folder there is nothing to protect: skip the walk
+    if (!g_app.search_buf[0] && !g_res_show_path && !is_this_pc(g_app.current_path) &&
+        strlen(g_app.current_path) > g_lock_parent)
+        return 0;
+    for (int i = 0; i < g_sel_n; i++) {
+        int vi = g_sel[i];
+        if (vi < 0 || (size_t)vi >= g_app.view_count) continue;
+        int ei = g_app.view[vi];
+        if (ei < 0 || (size_t)ei >= g_app.count) continue;
+        int k = path_lock(g_app.entries[ei].path);
+        if (k) return k;
+    }
+    return 0;
 }
 
 // Monotonic milliseconds with sub-ms precision (QPC). One shared origin,
@@ -1515,6 +1742,7 @@ static bool g_view_menu_lang = false;
 // The name language of the pane in g_app (the active pane, or the pane
 // being drawn while it is swapped in): its own pick, else the default.
 static int pane_name_lang(void) {
+    if (g_exm) return TR_LANG_ORIGINAL;   // NovaFile style only
     int k = g_app.name_lang - 1;
     return (k >= 0 && k < TR_LANG_COUNT) ? k : g_name_lang;
 }
@@ -1621,7 +1849,7 @@ enum {                                  // entry ids (index into g_ents)
     CMD_UPD_STATUS, CMD_UPD_RESTART, CMD_UPD_NOTES,
     CMD_RESTORE_SESSION,
     CMD_SIDEBAR, CMD_HELP, CMD_WELCOMED,
-    CMD_USAGE,
+    CMD_USAGE, CMD_EXMODE,
     CMD_COUNT
 };
 
@@ -1662,6 +1890,12 @@ static SetEnt g_ents[CMD_COUNT] = {
         .key='S', .mods=M_CTRL, .dkey='S', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .key_gated=false,
         .var=&g_opt_sidebar, .dval=true },
+    [CMD_EXMODE] = { .id="explorer_style", .name="File Explorer style",
+        .desc="ON = looks and feels like Windows File Explorer. OFF = the NovaFile style.",
+        .how="Or the switch at the top of the window. Features and shortcuts stay the same.",
+        .cat=SCAT_APPEARANCE, .kind=EK_OPTION,
+        .rebindable=true, .has_sw=true, .key_gated=false,
+        .var=&g_exm, .dval=false, .apply=ex_apply },
     [CMD_WELCOMED] = { .id="welcome_seen", .name="Welcome tour seen",
         .desc="The first-start welcome tour was shown.",
         .how="Hidden.", .cat=SCAT_ADV, .kind=EK_OPTION, .hidden=true,
@@ -2328,7 +2562,9 @@ static void set_entry_default(int id) {
 }
 
 static void settings_defaults(void) {
+    bool style = g_exm;             // resetting never swaps the interface
     for (int i = 0; i < CMD_COUNT; i++) set_entry_default(i);
+    g_exm = style;
     for (int i = 0; i < CMD_COUNT; i++) {
         const SetEnt* e = &g_ents[i];
         if (e->kind == EK_OPTION && e->apply && e->var) e->apply(*e->var);
@@ -2449,6 +2685,9 @@ static void settings_save(void) {
     // way - the command table only stores booleans.  Older builds skip
     // the unknown id; a missing line keeps the Midnight default.
     fprintf(f, "palette\t%d\t0\t1\n", g_pal_idx);
+    fprintf(f, "ex_theme\t%d\t0\t1\n", g_ex_theme);   // Explorer style's own
+    fprintf(f, "ex_dl_group\t%d\t0\t1\n", g_exg_dl ? 1 : 0);
+    fprintf(f, "ex_pc_plain\t%d\t0\t1\n", g_ex_pc_plain ? 1 : 0);
     // Details column widths (Size, Modified, Type): own line.
     // The ACTIVE pane's widths: the next start begins with the layout the
     // user last set up.
@@ -2495,6 +2734,19 @@ static void settings_load(void) {
             if (end2 && (*end2 == '\0' || *end2 == '\t') &&
                 pi >= 0 && pi < PAL_COUNT_N)
                 g_pal_idx = (int)pi;
+            continue;
+        }
+        if (strncmp(line, "ex_dl_group\t", 12) == 0) {
+            g_exg_dl = atoi(line + 12) != 0;
+            continue;
+        }
+        if (strncmp(line, "ex_pc_plain\t", 12) == 0) {
+            g_ex_pc_plain = atoi(line + 12) != 0;
+            continue;
+        }
+        if (strncmp(line, "ex_theme\t", 9) == 0) {
+            int t = atoi(line + 9);
+            if (t >= 0 && t <= 2) g_ex_theme = t;
             continue;
         }
         // Details column widths: "cols<TAB>size<TAB>modified<TAB>type".
@@ -2777,6 +3029,7 @@ static void set_build_rows(void) {
     g_set_row_n = 0;
     const char* q = g_set_filter;
     for (int k = 0; k < SROW_N; k++) {
+        if (g_exm && SROWS[k].id == SROW_LANG) continue;   // NovaFile style only
         if (q[0] && !set_has_ci(SROWS[k].name, q) &&
             !set_has_ci(SROWS[k].desc, q) && !set_has_ci(SROWS[k].keys, q))
             continue;
@@ -2957,7 +3210,7 @@ static bool cmd_run(int id) {
 // Enter / click on one of the value rows.
 static void srow_activate(int id) {
     if (id == SROW_THEME) {
-        theme_select((g_pal_idx + 1) % PAL_COUNT_N);
+        theme_select((theme_idx() + 1) % PAL_COUNT_N);
     } else if (id == SROW_SCALE) {           // 75 -> 100 -> 125 -> 150 -> 75
         int next = g_ui_scale >= UI_SCALE_MAX ? UI_SCALE_MIN
                                               : (g_ui_scale / 25 + 1) * 25;
@@ -3693,6 +3946,8 @@ static char** undo_rec_paths(int id, bool to_side, int* n_out) {
 static bool fs_rename(const char* old_path, const char* new_name_in,
                       char* err, size_t en) {
     char parent[1024];
+    int lock = path_lock(old_path);
+    if (lock) { snprintf(err, en, "%s", lock_text(lock)); return false; }
     if (!parent_path(old_path, parent, sizeof(parent))) {
         snprintf(err, en, "No parent folder");
         return false;
@@ -3883,6 +4138,8 @@ static void fs_delete_walk(const char* dir, bool walk, FsQueue* q, FsDirs* d) {
 
 // ---- delete (recursive for folders) ----
 static bool fs_delete_one(const char* path, char* err, size_t en) {
+    int lock = path_lock(path);
+    if (lock) { snprintf(err, en, "%s", lock_text(lock)); return false; }
     DWORD a = GetFileAttributesA(path);
     if (a == INVALID_FILE_ATTRIBUTES) {
         snprintf(err, en, "Not found: %s", file_name_of(path));
@@ -4223,6 +4480,16 @@ static bool paste_cancel_request(void) {
 // Start a paste of `paths` into dst (the list is copied).
 static bool paste_start(char** paths, int count, bool move, const char* dst) {
     if (count <= 0 || !dst || !dst[0]) return false;
+    if (is_this_pc(dst)) {
+        set_status("Open a drive or folder first to paste into it");
+        return false;
+    }
+    for (int i = 0; move && i < count; i++) {
+        int lock = path_lock(paths[i]);
+        if (!lock) continue;
+        set_status("%s", lock_text(lock));
+        return false;
+    }
     if (paste_busy()) {
         set_status("Another copy is still running");
         return false;
@@ -4301,7 +4568,11 @@ struct CtxShellLink {
 static bool fs_create_shortcut_at(const char* target, const char* dir,
                                   char* err, size_t en) {
     const char* nm = file_name_of(target);
-    char base[512];
+    char base[512], drv[16];
+    if (is_drive_root(target)) {           // "C:\" is no file name
+        snprintf(drv, sizeof drv, "Drive (%c)", target[0]);
+        nm = drv;
+    }
     int bl = name_body_len(nm);
     if (bl <= 0) snprintf(base, sizeof(base), "%s", nm);
     else snprintf(base, sizeof(base), "%.*s", bl, nm);
@@ -4358,6 +4629,7 @@ static int g_group = 0;
 
 static void set_group(int g) {
     if (g < 0 || g > 4) return;
+    if (g_exm && ex_set_group(g)) return;      // real headings
     g_group = g;
     if (g > 0) {
         // Grouping implies sorting by the group's own key.
@@ -4437,6 +4709,8 @@ static void ren_redo(void) {
 
 static void rename_begin(DirEntry* e) {
     if (!e) return;
+    int lock = path_lock(e->path);
+    if (lock) { set_status("%s", lock_text(lock)); return; }
     int vi = -1;
     for (int i = 0; i < (int)g_app.view_count; i++)
         if (g_app.view[i] == (int)(e - g_app.entries)) { vi = i; break; }
@@ -4768,6 +5042,8 @@ static void delete_confirm(void) {
 }
 
 static void delete_confirm_mode(bool permanent) {
+    int lock = sel_lock();
+    if (lock) { set_status("%s", lock_text(lock)); return; }
     g_del_permanent = permanent;
     int n = 0;
     char** paths = sel_paths(&n);
@@ -5595,6 +5871,7 @@ static void side_add(int kind, const char* label, const char* path, bool is_file
 // Rebuilds the whole left pane: Recents, Bookmarks, Storage, Places.
 static void build_sidebar(void) {
     g_side_n = 0;
+    if (g_exm) { ex_build_sidebar(); return; }
 
     side_add(SIDE_HEAD, "Recents", NULL, false);
     int shown = 0;
@@ -5877,7 +6154,7 @@ static void icon_fetch(IconEnt* e, const char* path) {
     bool ok = false;
 
     double tq0 = qpc_ms();
-    if (is_this_pc(path)) {
+    if (is_this_pc(path) || path[0] == ':') {
         // "This PC" is a display NAME, not a path: SHGetFileInfo must get a
         // PIDL (the CLSID converted), otherwise it finds nothing and the
         // sidebar / tab row shows no icon at all.
@@ -7693,7 +7970,7 @@ static void tc_icon_job(TcDone* d, const TcJob* job) {
                             (UINT)sizeof(fi),
                             SHGFI_ICON | SHGFI_LARGEICON |
                             SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) != 0;
-    } else if (is_this_pc(job->path)) {
+    } else if (is_this_pc(job->path) || job->path[0] == ':') {
         // "This PC" is a display NAME, not a path: SHGetFileInfo must
         // get a PIDL (the CLSID converted), else it finds nothing.
         wchar_t wclsid[128];
@@ -10095,6 +10372,18 @@ static RectI pane_status_rect(const Pane* p) {
 static void status_metrics(Layout* L, RectI bar) {
     L->status = bar;
     L->status_h = bar.h;
+    if (g_exm) {      // text on the left, Details | Icons buttons on the right
+        int bw = SC(56), h = SC(22);
+        if (bw > bar.w) bw = bar.w > 0 ? bar.w : 0;
+        if (h > bar.h) h = bar.h > 0 ? bar.h : 0;
+        L->view_btn = (RectI){bar.x + bar.w - bw - SC(8), bar.y + (bar.h - h) / 2, bw, h};
+        L->zoom_lbl = (RectI){L->view_btn.x + bw / 2, L->view_btn.y, 0, 0};
+        L->view_name_w = 0;
+        L->lang_btn = (RectI){L->view_btn.x, L->view_btn.y, 0, 0};
+        int cw = L->view_btn.x - bar.x - SC(24);
+        L->count_lbl = (RectI){bar.x + SC(12), bar.y, cw > 0 ? cw : 0, bar.h};
+        return;
+    }
     int pad = SC(8), gap = SC(6), bh = SC(24);
     if (bh > bar.h - SC(4)) bh = bar.h - SC(4);
     if (bh < 0) bh = 0;
@@ -10251,6 +10540,7 @@ static void col_metrics(Layout* L, int x, int w, int y, int pad) {
         if (M > SC(100)) M = SC(100);   // date only fits - rest to Name
         if (M > room - T) M = room - T;
     }
+    if (g_exm && lvl < 3) T = 0;                   // no star gutter here
     L->col_type_left = right - T;
     L->col_mod_left = L->col_type_left - M;
     int size_left = L->col_mod_left - S;
@@ -10265,6 +10555,16 @@ static void col_metrics(Layout* L, int x, int w, int y, int pad) {
     L->hdr[2] = (RectI){L->col_mod_left, y, M - SC(12), L->list_head_h};
     L->hdr[3] = (RectI){L->col_type_left, y, lvl == 3 ? T - SC(2) : 0,
                         L->list_head_h};
+    if (g_exm && L->show_extra_cols) {    // Name | Date modified | Type | Size
+        L->col_mod_left = size_left;
+        L->col_type_left = size_left + M;
+        L->col_size_right = right - SC(14);
+        L->hdr[2].x = L->col_mod_left;
+        L->hdr[3].x = L->col_type_left;
+        L->hdr[3].w = lvl == 3 ? T - SC(12) : 0;
+        L->hdr[1].x = size_left + M + T;
+    }
+    if (g_exm && mode_is_grid()) L->hdr_count = 0;
 }
 
 // Which header divider is under (x, y)?  0 = Name|Size (resizes Size),
@@ -10291,7 +10591,7 @@ static Layout g_top_layout;
 
 // Vertical center of the nav row (row 2 of the top bar) - shared by the
 // single-pane toolbar and every split pane's own nav row.
-static int nav_row_y(void) { return SC(TAB_H) + (SC(NAV_H) - SC(28)) / 2; }
+static int nav_row_y(void) { return SC(TAB_H) + (SC(NAV_H) - SC(NAV_CTL_H)) / 2; }
 
 // Lay out one nav row (back/fwd/up/refresh | address field | search box)
 // inside the horizontal span [ax, ax+aw] at vertical center y2.  The
@@ -10301,7 +10601,7 @@ static void nav_row_metrics(Layout* L, int ax, int aw, int y2) {
     int nb = SC(30), ng = SC(4);
     int bx2 = ax + SC(10);
     for (int i = 0; i < NAV_BTN_COUNT; i++) {
-        L->nav_btns[i] = (RectI){bx2, y2, nb, SC(28)};
+        L->nav_btns[i] = (RectI){bx2, y2, nb, SC(NAV_CTL_H)};
         bx2 += nb + ng;
     }
     bx2 += SC(2);
@@ -10318,10 +10618,10 @@ static void nav_row_metrics(Layout* L, int ax, int aw, int y2) {
     int max_sw = ax + aw - SC(10) - bx2 - SC(8);   // keep an 8px gap
     if (max_sw < 0) max_sw = 0;
     if (sw > max_sw) sw = max_sw;
-    L->search_field = (RectI){ax + aw - SC(10) - sw, y2, sw, SC(28)};
+    L->search_field = (RectI){ax + aw - SC(10) - sw, y2, sw, SC(NAV_CTL_H)};
     L->search_clear = (RectI){L->search_field.x + L->search_field.w - SC(22),
-                              y2 + SC(4), SC(20), SC(20)};
-    L->addr_field = (RectI){bx2, y2, L->search_field.x - SC(8) - bx2, SC(28)};
+                              y2 + SC((NAV_CTL_H - 20) / 2), SC(20), SC(20)};
+    L->addr_field = (RectI){bx2, y2, L->search_field.x - SC(8) - bx2, SC(NAV_CTL_H)};
     // The address field fills the gap and stops 8px short of the search box.
     // In a wide row that gap is comfortably >= 80px; in a NARROW pane it can
     // be a few pixels or negative, and forcing it up to a fixed 80 there would
@@ -10419,7 +10719,7 @@ static void compute_crumbs(Layout* L, const char* path) {
     L->crumb_n = g_crumb_n;
     {
         int wid[CRUMB_MAX];
-        int avail = L->addr_field.w - SC(28);
+        int avail = L->addr_field.w - SC(g_exm ? 66 : 28);
         int total_w = 0, start = g_crumb_n;
         for (int i = g_crumb_n - 1; i >= 0; i--) {
             wid[i] = (int)measure_px(g_crumb_label[i], L->text_med);
@@ -10434,7 +10734,7 @@ static void compute_crumbs(Layout* L, const char* path) {
             total_w += add;
             start = i;
         }
-        int x = L->addr_field.x + SC(8);
+        int x = L->addr_field.x + SC(g_exm ? 46 : 8);   // (PC icon + chevron)
         if (start > 0 && start < g_crumb_n) x += SC(16);  // room for ".."
         for (int i = 0; i < g_crumb_n; i++) {
             if (i < start) {
@@ -10465,7 +10765,7 @@ static void compute_layout(Layout* L, int w, int h) {
     // animated: slides closed / open (Ctrl+S, the top-left panel button)
     L->sidebar_w = (int)(SC(SIDEBAR_W) * g_side_anim + 0.5f);
     L->list_head_h = SC(LIST_HEAD_H);
-    L->row_h = (int)(SC(ROW_H) * g_zoom + 0.5f);
+    L->row_h = (int)(SC(ROW_H) * ROW_Z(g_zoom) + 0.5f);
     if (L->row_h < SC(22)) L->row_h = SC(22);        // text must still fit
     L->cell_w = (int)(SC(CELL_W) * g_zoom + 0.5f);
     if (L->cell_w < SC(48)) L->cell_w = SC(48);
@@ -10482,6 +10782,11 @@ static void compute_layout(Layout* L, int w, int h) {
     L->side_row_h = SC(26);
     L->radius = SC(6);
     L->icon_s = SC(16);
+    if (g_exm) {                                      // Explorer's 9 pt text
+        L->text_h = L->text_med = L->text_small = SC(12);
+        L->side_row_h = SC(32);
+        L->radius = SC(4);
+    }
 
     L->toolbar = (RectI){0, 0, w, L->toolbar_h};
     // The sidebar runs the FULL height down to the window's bottom edge.
@@ -10496,8 +10801,8 @@ static void compute_layout(Layout* L, int w, int h) {
     // Windows 11 Explorer style: the window controls live IN the tab row,
     // flush right; the space around them (and every gap between controls)
     // is the title-bar drag strip (see topbar_hit / WM_NCHITTEST).
-    int bh = SC(26);
-    int y1 = SC(4);
+    int bh = SC(g_exm ? 34 : 26);
+    int y1 = SC(g_exm ? 8 : 4);
     L->menu_btn = (RectI){SC(8), y1, bh, bh};
     // Menu and Settings are one button now (Settings = its first item);
     // set_btn stays in the layout as an EMPTY rect so nothing can hit it.
@@ -10513,7 +10818,13 @@ static void compute_layout(Layout* L, int w, int h) {
 
     L->side_btn = (RectI){L->menu_btn.x + bh + SC(6), y1, bh, bh};
     int tabs_x = L->side_btn.x + bh + SC(6);  // menu | gear | sidebar | tabs
-    int tabs_end = L->cap_min.x - SC(8);
+    if (g_exm) {                  // the tabs come first, "..." is in row 3
+        tabs_x = SC(8);
+        L->side_btn = L->set_btn = (RectI){0, 0, 0, 0};
+        ex_cmdbar_layout(L, w);
+    }
+    ex_pill_layout(L, w, y1, bh);
+    int tabs_end = (L->mode_sw[0].w > 0 ? L->mode_sw[0].x : L->cap_min.x) - SC(8);
     int area = tabs_end - tabs_x - (bh + SC(6));      // room for the '+'
     if (area < bh) area = bh;
     int gap = SC(4);
@@ -10580,6 +10891,12 @@ static void compute_layout(Layout* L, int w, int h) {
     // ---- hamburger menu (drops down from row 1) ----
     L->menu_panel = (RectI){SC(8), SC(TAB_H) + SC(2), SC(214),
                             MENU_MAX * SC(28) + SC(10)};
+    if (g_exm) {
+        L->menu_panel.x = L->menu_btn.x;
+        L->menu_panel.y = L->menu_btn.y + L->menu_btn.h + SC(3);
+        if (L->menu_panel.x + L->menu_panel.w > w - SC(4))
+            L->menu_panel.x = w - SC(4) - L->menu_panel.w;
+    }
     for (int i = 0; i < MENU_MAX; i++)
         L->menu_items[i] = (RectI){L->menu_panel.x + SC(5),
                                    L->menu_panel.y + SC(5) + i * SC(28),
@@ -10665,6 +10982,7 @@ static void compute_layout(Layout* L, int w, int h) {
         int rh = (g_side[i].kind == SIDE_HEAD) ? L->side_head_h : L->side_row_h;
         if (g_side[i].kind == SIDE_ITEM && g_side[i].disk_total)
             rh += SC(8);                         // room for the usage bar
+        if (g_exm && g_side[i].kind == SIDE_SPACER) rh = SC(32);   // a line
         g_side[i].rect = (RectI){L->side_panel.x + SC(4),
                                  L->side_panel.y + content_h - g_side_scroll,
                                  L->side_panel.w - SC(8), rh};
@@ -10679,7 +10997,10 @@ static void compute_layout(Layout* L, int w, int h) {
 
     // ---- list geometry ----
     int body_h = L->list.h - L->list_head_h;
-    if (mode_is_grid()) {
+    ex_cells(L, L->list.w, body_h);
+    if (L->hlist) {
+        // filled by ex_cells
+    } else if (mode_is_grid()) {
         int avail = L->list.w - L->scroll_w - L->pad_x * 2;
         L->cols = avail / L->cell_w;
         if (L->cols < 1) L->cols = 1;
@@ -10697,6 +11018,7 @@ static void compute_layout(Layout* L, int w, int h) {
                         ? (int)(rows_needed - (size_t)L->rows_visible)
                         : 0;
     L->has_scroll = (L->max_scroll > 0);
+    rows_needed = ex_group_layout(L, body_h, rows_needed);
 
     int track_h = body_h;
     L->scroll_track = (RectI){L->list.x + L->list.w - L->scroll_w,
@@ -10712,6 +11034,7 @@ static void compute_layout(Layout* L, int w, int h) {
     if (L->max_scroll > 0 && travel > 0)
         thumb_y += travel * g_app.scroll / L->max_scroll;
     L->scroll_thumb = (RectI){L->scroll_track.x, thumb_y, L->scroll_w, thumb_h};
+    if (L->hlist) ex_hbar(L, rows_needed);
 
     // ---- columns ----
     col_metrics(L, L->list.x, L->list.w, L->list.y,
@@ -10994,7 +11317,7 @@ static void field_selection(const char* buf, int caret, int anchor,
     int sw = (int)measure_px(b, px);
     if (sx < x0) sx = x0;
     if (sx + sw > max_x) sw = max_x - sx;    // clip at the visible limit
-    if (sw > 0) fill(sx, y - 1, sw, line_h + 2, P->selected);
+    if (sw > 0) fill(sx, y - 1, sw, line_h + 2, g_exm ? P->hl_bg : P->selected);
 }
 
 // The blinking insertion caret at the true caret position (start of the
@@ -12489,7 +12812,7 @@ static void draw_search_field(const Layout* L, const InputState* in) {
     // The search box is the one control people hunt for, so it gets the
     // friendlier pill shape, a thicker accent ring while active and a
     // tinted magnifier that lights up as soon as there is a query.
-    rrect(r->x, r->y, r->w, r->h, r->h / 2, P->field,
+    rrect(r->x, r->y, r->w, r->h, g_exm ? SC(4) : r->h / 2, P->field,
           focused ? focus_border() : (hov ? P->dim : P->border),
           focused ? 2.0f : 1.0f);
 
@@ -12497,11 +12820,17 @@ static void draw_search_field(const Layout* L, const InputState* in) {
     int d = SC(11);
     int ix = r->x + SC(8), iy = r->y + (r->h - d) / 2;
     Color ic = (focused || has_query) ? P->accent : P->dim;
-    rrect(ix, iy, d, d, d / 2, (Color){0, 0, 0, 0}, ic, 1.6f);
-    line(ix + d - SC(1), iy + d - SC(1), ix + d + SC(3), iy + d + SC(3),
-         ic, 1.6f);
+    if (g_exm) {                              // magnifier on the right
+        if (!has_query && r->w > SC(60))
+            ex_glyph(0xE721, (RectI){r->x + r->w - SC(28), r->y, SC(20), r->h},
+                     SC(13), P->dim);
+    } else {
+        rrect(ix, iy, d, d, d / 2, (Color){0, 0, 0, 0}, ic, 1.6f);
+        line(ix + d - SC(1), iy + d - SC(1), ix + d + SC(3), iy + d + SC(3),
+             ic, 1.6f);
+    }
 
-    int tx = r->x + SC(26);
+    int tx = r->x + SC(SEARCH_TX);
     int px = L->text_med;
     // Vertical centering runs on the font's REAL line height (ascent +
     // descent), not the nominal TEXT_H: the rounded cell grows further past
@@ -12514,7 +12843,7 @@ static void draw_search_field(const Layout* L, const InputState* in) {
     int line_h = renderer_text_height(g_app.renderer, (float)px);
     if (line_h < 1) line_h = L->text_h;   // metricless safety net
     int ty = r->y + (r->h - line_h) / 2;
-    int maxw = r->w - (tx - r->x) - SC(6) - (has_query ? SC(20) : 0);
+    int maxw = r->w - (tx - r->x) - SC(6) - (has_query || g_exm ? SC(20) : 0);
     bool show_ph = !has_query && !focused;   // placeholder only when idle+empty
 
     // selection + caret through the shared input style
@@ -12523,8 +12852,15 @@ static void draw_search_field(const Layout* L, const InputState* in) {
                         g_app.search_anchor, tx, ty, px, line_h,
                         r->x + r->w - SC(4) - (has_query ? SC(20) : 0));
 
-    char shown[512];
-    fit_text(show_ph ? "Search files and folders..." : g_app.search_buf,
+    char shown[512], ph_ex[160];
+    const char* ph = "Search files and folders...";
+    if (g_exm) {                              // "Search Projects"
+        const char* nm = path_name(g_app.current_path);
+        snprintf(ph_ex, sizeof ph_ex, "Search %.140s",
+                 nm && nm[0] ? nm : g_app.current_path);
+        ph = ph_ex;
+    }
+    fit_text(show_ph ? ph : g_app.search_buf,
              shown, sizeof(shown), maxw, px);
     text_px(shown, tx, ty, px, has_query ? P->text : P->dim);
 
@@ -12927,6 +13263,27 @@ static void draw_breadcrumb(const Layout* L, const InputState* in) {
     rrect(f->x, f->y, f->w, f->h, L->radius, P->field,
           hov ? P->dim : P->border, 1.0f);
 
+    if (g_exm) {                          // [PC] > This PC > Folder
+        renderer_set_scissor(g_app.renderer, (Rect){(float)f->x, (float)f->y,
+                                                    (float)f->w, (float)f->h});
+        draw_item_image(THIS_PC, true, f->x + SC(9), f->y + (f->h - SC(16)) / 2,
+                        SC(16), SC(16));
+        ex_glyph(0xE76C, (RectI){f->x + SC(30), f->y, SC(12), f->h}, SC(8), P->dim);
+        if (L->crumb_n > 0 && L->crumb_seg[0].w <= 0)      // hidden leading part
+            ex_glyph(0xE712, (RectI){f->x + SC(44), f->y, SC(14), f->h}, SC(10), P->dim);
+        for (int i = 0; i < L->crumb_n; i++) {
+            RectI s = L->crumb_seg[i];
+            if (s.w <= 0) continue;
+            if (inside(&s, in->x, in->y))
+                rrect(s.x - SC(1), s.y + SC(3), s.w + SC(2), s.h - SC(6), SC(4),
+                      P->btn_hover, COLOR_BLACK, 0.0f);
+            ex_text(g_crumb_label[i], s.x + SC(3), s, L->text_med, P->text);
+            if (i < L->crumb_n - 1)
+                ex_glyph(0xE76C, (RectI){s.x + s.w, s.y, SC(12), s.h}, SC(8), P->dim);
+        }
+        renderer_reset_scissor(g_app.renderer);
+        return;
+    }
     int y = f->y + (f->h - L->text_med) / 2;
     if (L->crumb_n > 0 && L->crumb_seg[0].w <= 0)
         text_px("..", f->x + SC(8), y, L->text_med, P->dim);   // hidden leading
@@ -12964,6 +13321,12 @@ static void draw_nav_row(const Layout* L, const InputState* in) {
             rrect(r->x, r->y, r->w, r->h, L->radius, P->btn_hover,
                   P->border, 1.0f);
         Color c = enabled ? P->text : P->dim;
+        if (g_exm) {
+            static const unsigned ng[4] = {0xE72B, 0xE72A, 0xE74A, 0xE72C};
+            ex_glyph(ng[i], *r, SC(14),
+                     enabled ? P->text : mixc(P->bg, P->text, 0.40f));
+            continue;
+        }
         int ix = r->x + (r->w - SC(15)) / 2;
         int iy = r->y + (r->h - SC(15)) / 2;
         if (i == 0) icon_arrow(ix, iy, SC(15), 0, c);
@@ -13041,6 +13404,7 @@ static void draw_toolbar(const Layout* L, const InputState* in) {
     // teeth around a solid body and a round hole in the middle (the
     // familiar Settings symbol), drawn with the app's own primitives.
     bool hov = inside(&L->menu_btn, in->x, in->y);
+    if (g_exm) { ex_draw_tabs(L, in); goto tabs_done; }
     bool on = g_app.menu_open || g_set_open;
     Color bgc = (hov || on) ? P->btn_hover : P->btn;
     rrect(L->menu_btn.x, L->menu_btn.y, L->menu_btn.w, L->menu_btn.h,
@@ -13111,6 +13475,7 @@ static void draw_toolbar(const Layout* L, const InputState* in) {
         line(cx + SC(9), cy, cx, cy + SC(9), ch ? P->text : P->dim, 1.5f);
     }
 
+tabs_done:
     // ---- tab reordering: accent insertion bar + ghost under the cursor
     //      (only while the cursor is still ON the strip - over Explorer
     //       content the split preview is drawn instead)
@@ -13138,6 +13503,7 @@ static void draw_toolbar(const Layout* L, const InputState* in) {
                 L->text_small, P->text);
     }
 
+    if (g_exm) { ex_draw_cmdbar(L, in); goto row1_done; }
     hov = inside(&L->new_tab_btn, in->x, in->y);
     rrect(L->new_tab_btn.x, L->new_tab_btn.y, L->new_tab_btn.w,
           L->new_tab_btn.h, L->radius, hov ? P->btn_hover : P->btn, P->border,
@@ -13174,6 +13540,8 @@ static void draw_toolbar(const Layout* L, const InputState* in) {
         }
     }
 
+row1_done:
+    ex_draw_pill(L, in);
     // ------------- row 2: nav | address | search -------------
     // Single pane: one full-width nav row (identical to before).  While
     // split, EACH leaf pane draws its own complete nav row in its own
@@ -13193,6 +13561,7 @@ static void draw_toolbar(const Layout* L, const InputState* in) {
 static void draw_drive_bar(int x, int y, int w, int h, uint64_t total,
                            uint64_t freeb);   // defined with draw_details
 static void draw_sidebar(const Layout* L, const InputState* in) {
+    if (g_exm) { ex_draw_sidebar(L, in); return; }
     if (L->side_panel.w <= 0) return;           // hidden (or sliding shut)
     // (the filter box moved to the STATUS BAR, bottom left)
 
@@ -13270,6 +13639,7 @@ static const char* sort_arrow(int key) {
 }
 
 static void draw_header(const Layout* L, const InputState* in, Color bg) {
+    if (g_exm) { ex_draw_header(L, in); return; }
     fill(L->list.x, L->list.y, L->list.w, L->list_head_h, bg);
     int hy = L->list.y + (L->list_head_h - L->text_small) / 2;
 
@@ -13318,6 +13688,7 @@ static void draw_header(const Layout* L, const InputState* in, Color bg) {
 static RectI item_star_box(const Layout* L, int vi) {
     RectI none = {0, 0, 0, 0};
     if (!L || vi < 0 || (size_t)vi >= g_app.view_count) return none;
+    if (g_exm) return none;              // Explorer style: right-click > Star
     int s = SC(13);
 
     if (mode_is_grid()) {
@@ -13409,20 +13780,36 @@ static void draw_details(const Layout* L, const InputState* in) {
     // sizes - draw it too, the body scissor cuts it at the edge.
     for (int i = 0; i <= L->rows_visible; i++) {
         size_t vi = (size_t)g_app.scroll + (size_t)i;
+        int ry = L->list.y + L->list_head_h + i * L->row_h;
+        if (L->grp_n) {                       // grouped: lines, not rows
+            int v = ex_line(L, g_app.scroll + i, &ry, NULL);
+            if (v == -2) break;
+            if (v < 0) continue;              // a heading (ex_draw_groups)
+            vi = (size_t)v;
+        }
         if (vi >= g_app.view_count) break;
 
         DirEntry* e = &g_app.entries[g_app.view[vi]];
-        int ry = L->list.y + L->list_head_h + i * L->row_h;
         bool is_sel = ((int)vi == g_app.selected) || sel_contains((int)vi);
         bool hov = !is_sel && in->x >= L->list.x && in->x < L->list.x + L->list.w &&
                    in->y >= ry && in->y < ry + L->row_h;
 
-        if (is_sel) fill(L->list.x, ry, L->list.w, L->row_h, P->selected);
+        if (g_exm) {
+            if (is_sel || hov)
+                rrect(L->list.x + SC(3), ry + 1,
+                      L->list.w - SC(6) - (L->has_scroll ? L->scroll_w : 0),
+                      L->row_h - 2, SC(4), is_sel ? P->selected : P->row_hover,
+                      COLOR_BLACK, 0.0f);
+        }
+        else if (is_sel) fill(L->list.x, ry, L->list.w, L->row_h, P->selected);
         else if (hov) fill(L->list.x, ry, L->list.w, L->row_h, P->row_hover);
         else if (i % 2 == 1) fill(L->list.x, ry, L->list.w, L->row_h, P->row_alt);
 
         int ty = ry + (L->row_h - L->text_h) / 2;
-        int isz = (int)(SC(16) * g_app.zoom + 0.5f);  // icon scales with THIS pane's zoom
+        if (g_exm)
+            ty = ry + (L->row_h - renderer_text_height(g_app.renderer,
+                                                       (float)L->text_h)) / 2;
+        int isz = (int)(SC(16) * ROW_Z(g_app.zoom) + 0.5f);  // icon scales with THIS pane's zoom
         if (isz < SC(10)) isz = SC(10);
         if (isz > L->row_h - SC(4)) isz = L->row_h - SC(4);
         int nx = L->list.x + SC(8) + isz + SC(4);
@@ -13470,7 +13857,7 @@ static void draw_details(const Layout* L, const InputState* in) {
             size_buf[0] = '\0';
             bool pc = is_this_pc(g_app.current_path);
             if (col_shown(L, 1) && (!e->is_directory || (pc && e->size)))
-                format_size(e->size, size_buf, sizeof(size_buf));
+                (g_exm && !pc ? ex_size : format_size)(e->size, size_buf, sizeof(size_buf));
             text_right_px(size_buf, L->col_size_right, ty, L->text_h, P->dim);
 
             int mw = L->col_type_left - L->col_mod_left - SC(6);
@@ -13486,17 +13873,21 @@ static void draw_details(const Layout* L, const InputState* in) {
                         ry + (L->row_h - L->text_small) / 2, L->text_small,
                         P->dim);
             } else {
-                char mod[32], modf[40];
-                format_modified(e->modified, mod, sizeof(mod));
+                char mod[80], modf[80];
+                (g_exm ? ex_date : format_modified)(e->modified, mod, sizeof(mod));
                 // narrow column (split panes): the date alone, not "2026-1..."
-                if ((int)measure_px(mod, L->text_h) > mw && strlen(mod) > 10)
+                if (g_exm) {
+                    char* sp = strchr(mod, ' ');
+                    if (sp && (int)measure_px(mod, L->text_h) > mw) *sp = '\0';
+                } else if ((int)measure_px(mod, L->text_h) > mw && strlen(mod) > 10)
                     mod[10] = '\0';
                 fit_text(mod, modf, sizeof modf, mw, L->text_h);
                 text_px(modf, L->col_mod_left, ty, L->text_h, P->dim);
             }
 
             if (!col_shown(L, 3)) goto row_done;   // narrow pane: no Type
-            const char* ext = e->is_directory ? "Folder" : get_file_extension(e->name);
+            const char* ext = g_exm ? ex_type(e)
+                            : e->is_directory ? "Folder" : get_file_extension(e->name);
             if (pc && e->is_directory) {
                 // This PC rows are drives, not folders (Explorer wording)
                 UINT dt = GetDriveTypeA(e->path);
@@ -13505,11 +13896,12 @@ static void draw_details(const Layout* L, const InputState* in) {
                     : dt == DRIVE_CDROM     ? "CD Drive"
                                             : "Local Disk";
             }
-            char type_buf[48];
+            char type_buf[96];
             // SC(38), not SC(20): the right end of the row now belongs to
             // the favorite star, so the Type text stops clear of it.
             fit_text((ext && ext[0]) ? ext : "file", type_buf, sizeof(type_buf),
-                     L->list.x + L->list.w - L->col_type_left - SC(38),
+                     g_exm ? L->hdr[3].w
+                           : L->list.x + L->list.w - L->col_type_left - SC(38),
                      L->text_h);
             text_px(type_buf, L->col_type_left, ty, L->text_h, P->dim);
         }
@@ -13553,11 +13945,21 @@ static void draw_tree(const Layout* L, const InputState* in) {
         bool hov = !is_sel && in->x >= L->list.x && in->x < L->list.x + L->list.w &&
                    in->y >= ry && in->y < ry + L->row_h;
 
-        if (is_sel) fill(L->list.x, ry, L->list.w, L->row_h, P->selected);
+        if (g_exm) {
+            if (is_sel || hov)
+                rrect(L->list.x + SC(3), ry + 1,
+                      L->list.w - SC(6) - (L->has_scroll ? L->scroll_w : 0),
+                      L->row_h - 2, SC(4), is_sel ? P->selected : P->row_hover,
+                      COLOR_BLACK, 0.0f);
+        }
+        else if (is_sel) fill(L->list.x, ry, L->list.w, L->row_h, P->selected);
         else if (hov) fill(L->list.x, ry, L->list.w, L->row_h, P->row_hover);
         else if (i % 2 == 1) fill(L->list.x, ry, L->list.w, L->row_h, P->row_alt);
 
         int ty = ry + (L->row_h - L->text_h) / 2;
+        if (g_exm)
+            ty = ry + (L->row_h - renderer_text_height(g_app.renderer,
+                                                       (float)L->text_h)) / 2;
         int ind = SC(6) + tree_depth((int)vi) * SC(16);
 
         if (e->is_directory) {                    // expand / collapse marker
@@ -13566,7 +13968,7 @@ static void draw_tree(const Layout* L, const InputState* in) {
                          is_sel ? P->paper : P->dim);
         }
 
-        int isz = (int)(SC(16) * g_app.zoom + 0.5f);  // per-pane icon zoom
+        int isz = (int)(SC(16) * ROW_Z(g_app.zoom) + 0.5f);  // per-pane icon zoom
         if (isz < SC(10)) isz = SC(10);
         if (isz > L->row_h - SC(4)) isz = L->row_h - SC(4);
         int ix = L->list.x + ind + SC(16);
@@ -13594,15 +13996,24 @@ static void draw_tree(const Layout* L, const InputState* in) {
 }
 
 static void draw_grid(const Layout* L, const InputState* in) {
+    if (ex_compact()) { ex_draw_compact(L, in); return; }
+    if (ex_tiles()) { ex_draw_tiles(L, in); return; }
     for (int r = 0; r <= L->rows_visible; r++) {   // +1 = the partial row
         int item_row = g_app.scroll + r;
-        for (int c = 0; c < L->cols; c++) {
-            size_t vi = (size_t)item_row * (size_t)L->cols + (size_t)c;
+        int cy = L->list.y + L->list_head_h + L->pad_y + r * L->cell_h;
+        int in_row = L->cols, gv = 0;
+        if (L->grp_n) {                        // grouped: lines, not rows
+            gv = ex_line(L, item_row, &cy, &in_row);
+            if (gv == -2) break;
+            if (gv < 0) continue;              // a heading (ex_draw_groups)
+        }
+        for (int c = 0; c < in_row; c++) {
+            size_t vi = L->grp_n ? (size_t)(gv + c)
+                                 : (size_t)item_row * (size_t)L->cols + (size_t)c;
             if (vi >= g_app.view_count) break;
 
             DirEntry* e = &g_app.entries[g_app.view[vi]];
             int cx = L->list.x + L->pad_x + c * L->cell_w;
-            int cy = L->list.y + L->list_head_h + L->pad_y + r * L->cell_h;
 
             bool is_sel = ((int)vi == g_app.selected) || sel_contains((int)vi);
             bool hov = !is_sel && in->x >= cx && in->x < cx + L->cell_w - SC(4) &&
@@ -13627,7 +14038,7 @@ static void draw_grid(const Layout* L, const InputState* in) {
             fit_text(entry_label(e, lbl, sizeof lbl), nm, sizeof(nm),
                      L->cell_w - SC(10), L->text_med);
             snprintf(nms, sizeof(nms), "%s", nm);
-            if (e->is_directory) snprintf(sz, sizeof(sz), "");
+            if (e->is_directory || g_exm) sz[0] = '\0';
             else format_size(e->size, sz, sizeof(sz));
 
             int ny = cy + L->thumb + SC(6);
@@ -13638,6 +14049,9 @@ static void draw_grid(const Layout* L, const InputState* in) {
             if (hlq && *hlq)
                 text_centered_hl(nms, &ln1, L->text_med,
                                  cut ? P->dim : P->text, hlq, hlcs);
+            else if (g_exm && !is_this_pc(g_app.current_path))
+                ex_wrap_name(entry_label(e, lbl, sizeof lbl), cx, ny, L->cell_w - SC(8),
+                             L->text_med, cut ? P->dim : P->text);
             else
                 text_centered_px(nms, &ln1, L->text_med, cut ? P->dim : P->text);
             if (is_this_pc(g_app.current_path) && e->size) {
@@ -13661,6 +14075,16 @@ static void draw_grid(const Layout* L, const InputState* in) {
 
 static void draw_scrollbar(const Layout* L) {
     if (!L->has_scroll) return;
+    if (L->hlist) {
+        rrect(L->scroll_thumb.x + SC(2), L->scroll_thumb.y + L->scroll_w - SC(9),
+              L->scroll_thumb.w - SC(4), SC(5), SC(2), P->scroll, COLOR_BLACK, 0.0f);
+        return;
+    }
+    if (g_exm) {                              // thin grey bar, no track
+        rrect(L->scroll_thumb.x + L->scroll_w - SC(9), L->scroll_thumb.y + SC(2),
+              SC(5), L->scroll_thumb.h - SC(4), SC(2), P->scroll, COLOR_BLACK, 0.0f);
+        return;
+    }
     int pill_r = (L->scroll_w - SC(4)) / 2;
     rrect(L->scroll_track.x + SC(2), L->scroll_track.y, L->scroll_w - SC(4),
           L->scroll_track.h, pill_r, P->field, COLOR_BLACK, 0.0f);
@@ -13698,6 +14122,7 @@ static void draw_menu(const Layout* L, const InputState* in) {
 // primitives as the rest of the chrome (no font glyphs, no image assets).
 // Outline shapes use a transparent fill so they read on any row colour.
 static void ctx_icon(int cmd, int x, int y, int s, Color c) {
+    if (g_exm && ex_icon(cmd, x, y, s, c)) return;
     Color none = (Color){0, 0, 0, 0};
     int h = s / 2;
     switch (cmd) {
@@ -13885,9 +14310,12 @@ static void draw_ctx_menu(const Layout* L, const InputState* in) {
     (void)in;                          // hover writes g_ctx_focus (handle_mouse)
     const RectI* p = &L->ctx_panel;
     // soft drop shadow behind the panel (two offset translucent layers)
-    fill(p->x + SC(3), p->y + SC(4), p->w, p->h, (Color){0, 0, 0, 0.22f});
-    fill(p->x + SC(1), p->y + SC(2), p->w + SC(2), p->h + SC(2),
-         (Color){0, 0, 0, 0.18f});
+    if (g_exm) ex_shadow(p);
+    else {
+        fill(p->x + SC(3), p->y + SC(4), p->w, p->h, (Color){0, 0, 0, 0.22f});
+        fill(p->x + SC(1), p->y + SC(2), p->w + SC(2), p->h + SC(2),
+             (Color){0, 0, 0, 0.18f});
+    }
     rrect(p->x, p->y, p->w, p->h, SC(8), P->panel, P->border, 1.0f);
     // root panel: only top-level rows (submenu children belong to the
     // submenu panel below, so they are never drawn here twice).
@@ -13903,7 +14331,7 @@ static void draw_ctx_menu(const Layout* L, const InputState* in) {
         if (hl) {
             rrect(r->x, r->y, r->w, r->h, L->radius, P->btn_hover,
                   COLOR_BLACK, 0.0f);
-            fill(r->x, r->y + SC(4), SC(2), r->h - SC(8), P->accent);
+            if (!g_exm) fill(r->x, r->y + SC(4), SC(2), r->h - SC(8), P->accent);
         }
         int isz = SC(14);
         ctx_icon(row->cmd, r->x + SC(7), r->y + (r->h - isz) / 2, isz,
@@ -13951,7 +14379,7 @@ static void draw_ctx_menu(const Layout* L, const InputState* in) {
             if (hl) {
                 rrect(r->x, r->y, r->w, r->h, L->radius, P->btn_hover,
                       COLOR_BLACK, 0.0f);
-                fill(r->x, r->y + SC(4), SC(2), r->h - SC(8), P->accent);
+                if (!g_exm) fill(r->x, r->y + SC(4), SC(2), r->h - SC(8), P->accent);
             }
             char lbl[128];
             fit_text(row->label, lbl, sizeof(lbl), r->w - SC(16), L->text_med);
@@ -14213,7 +14641,13 @@ static void draw_rename_overlay(const Layout* L, const InputState* in) {
     if (ei < 0 || (size_t)ei >= g_app.count) { g_rename_vi = -1; return; }
     // the row's own rect, in the current view
     RectI rr = {0, 0, 0, 0};
-    if (mode_is_grid()) {
+    if (L->grp_n) {
+        ex_cell(L, g_rename_vi, &rr);
+        rr.x += L->list.x;
+        rr.y += ex_off(L);
+    } else if (ex_compact()) {
+        ex_pos(L, g_rename_vi, &rr);
+    } else if (mode_is_grid()) {
         int c = g_rename_vi % L->cols;
         int r = g_rename_vi / L->cols;
         rr = (RectI){L->list.x + L->pad_x + c * L->cell_w,
@@ -14281,6 +14715,7 @@ static int y_for_zoom(const Layout* L, float z) {
 // Bottom bar: [filter ...]    (middle stays empty)    [counts][EN]
 //              [Details v | 150%]   <- ONE control, at the right corner
 static void draw_status(const Layout* L, const InputState* in, bool active) {
+    if (g_exm) { ex_draw_status(L, in, active); return; }
     fill(L->status.x, L->status.y, L->status.w, L->status_h, P->toolbar);
     hline(L->status.x, L->status.x + L->status.w, L->status.y, P->border);
     // Only the active pane's bar reacts to hover (and shows the transient
@@ -15093,7 +15528,7 @@ static void draw_settings(const Layout* L, const InputState* in) {
         if (id == SROW_THEME) {
             RectI dd = {cxr - SC(150), cy, SC(150), ch};
             s_set_chip[v] = dd;
-            set_draw_dropdown(L, &dd, pal_name(g_pal_idx), false, in);
+            set_draw_dropdown(L, &dd, theme_name(theme_idx()), false, in);
             cxr = dd.x - SC(8);
         } else if (id == SROW_LANG) {
             RectI dd = {cxr - SC(150), cy, SC(150), ch};
@@ -15433,7 +15868,7 @@ static void draw_settings(const Layout* L, const InputState* in) {
                 srow_activate(id);
                 if (id == SROW_THEME)
                     snprintf(g_set_msg, sizeof(g_set_msg), "Color scheme: %s",
-                             pal_name(g_pal_idx));
+                             theme_name(theme_idx()));
                 return;
             }
             const SetEnt* e = &g_ents[id];
@@ -15832,6 +16267,7 @@ static void paint(void) {
     platform_window_size(&w, &h);
     if (w <= 0 || h <= 0 || !g_app.renderer) return;
 
+    if (g_exm) ex_theme_tick();
     Layout L;
     compute_layout(&L, w, h);
     InputState* in = platform_get_input();
@@ -15957,7 +16393,9 @@ static int cmp_entry(const void* a, const void* b) {
     const DirEntry* x = (const DirEntry*)a;
     const DirEntry* y = (const DirEntry*)b;
 
+    if (g_cmp_ex) return ex_cmp(x, y);
     if (x->is_directory != y->is_directory) return x->is_directory ? -1 : 1;
+    if (g_exm && is_drive_root(x->path) && is_drive_root(y->path)) return ex_cmp_drive(x, y);
 
     int r = 0;
     switch (g_sort_key) {
@@ -15989,16 +16427,19 @@ static int cmp_entry_ptr(const void* a, const void* b) {
 }
 static void sort_entries(DirEntry* arr, size_t n) {
     if (!arr || n < 2) return;
+    g_cmp_ex = ex_sort_grouped(arr, n);
     DirEntry** ps = (DirEntry**)malloc(n * sizeof *ps);
     DirEntry* tmp = (DirEntry*)malloc(sizeof *tmp);
     if (!ps || !tmp) {                       // no memory: the plain way
         free(ps);
         free(tmp);
         qsort(arr, n, sizeof(DirEntry), cmp_entry);
+        g_cmp_ex = false;
         return;
     }
     for (size_t i = 0; i < n; i++) ps[i] = &arr[i];
     qsort(ps, n, sizeof *ps, cmp_entry_ptr);
+    g_cmp_ex = false;
     // slot i must receive *ps[i]; follow each cycle once
     for (size_t i = 0; i < n; i++) {
         if (ps[i] == &arr[i]) continue;
@@ -16107,12 +16548,21 @@ static void rebuild_view(void) {
     // Row 0 is what gets painted as the primary, so it must also be the
     // row the operations act on - paint and clipboard never diverge.
     sel_add(0);
+    if (ex_tiles()) {                        // This PC opens with nothing selected
+        sel_clear();
+        g_app.selected = -1;
+    }
     g_app.scroll = 0;
     pane_sync_active();
 }
 
 static void set_sort(int key) {
-    if (g_app.sort_key == key) g_app.sort_dir = -g_app.sort_dir;
+    bool exg = ex_groupable(g_app.current_path);
+    if (exg) {                        // grouped: its own key, per Explorer
+        if (g_exg_key == key) g_exg_dir = -g_exg_dir;
+        else { g_exg_key = key; g_exg_dir = key == SORT_DATE ? -1 : 1; }
+    }
+    else if (g_app.sort_key == key) g_app.sort_dir = -g_app.sort_dir;
     else {
         g_app.sort_key = key;
         g_app.sort_dir = 1;
@@ -16133,7 +16583,7 @@ static void set_sort(int key) {
     rebuild_view();
     static const char* names[4] = {"name", "size", "date", "type"};
     set_status("Sorted by %s (%s)", names[key & 3],
-               g_sort_dir > 0 ? "asc" : "desc");
+               (exg ? g_exg_dir : g_sort_dir) > 0 ? "asc" : "desc");
 }
 
 // ------------------------------------------------------------
@@ -16156,6 +16606,8 @@ static DirEntry* make_pc_entries(size_t* count) {
                 continue;
             snprintf(arr[k].path, sizeof(arr[k].path), "%s", d);
             drive_label(d, arr[k].name, sizeof(arr[k].name));
+            if (g_exm && strncmp(arr[k].name, "Drive (", 7) == 0)   // no name set
+                snprintf(arr[k].name, sizeof(arr[k].name), "Local Disk (%c:)", d[0]);
             arr[k].is_directory = true;
             arr[k].size = 0;
             arr[k].modified = 0;
@@ -18514,8 +18966,10 @@ static bool launch_new_window(const char* path) {
     DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)sizeof(exe));
     if (n == 0 || n >= (DWORD)sizeof(exe)) return false;
     char cmd[MAX_PATH * 2 + 32];
+    size_t pl = path ? strlen(path) : 0;      // "E:\" would escape the quote
     if (path && path[0])
-        snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\"", exe, path);
+        snprintf(cmd, sizeof(cmd), "\"%s\" \"%s%s\"", exe, path,
+                 path[pl - 1] == '\\' ? "\\" : "");
     else
         snprintf(cmd, sizeof(cmd), "\"%s\"", exe);
     STARTUPINFOA si;
@@ -18664,8 +19118,9 @@ static void focus_address(void) {
     // tab/pane's toolbar.  Set here so EVERY way of focusing the address bar
     // (click, Ctrl+L shortcut, Tab from search) shows the same centered panel,
     // scoped to the pane that was actually focused.
-    g_addr_popup_open = true;
-    g_addr_popup_pane = g_active_pane;
+    g_addr_popup_open = !g_exm;          // (Explorer: edited in the bar)
+    g_addr_popup_pane = g_exm ? NULL : g_active_pane;
+    if (g_exm) text_select_all(g_app.addr_buf, &g_app.addr_caret, &g_app.addr_anchor);
 }
 
 // The visible-run start of each address field, kept in step with what the
@@ -18912,6 +19367,7 @@ static void zoom_settle(void) {
 static void set_view_mode(int m, bool apply_preset) {
     if (m < 0 || m >= VIEW_MENU_MAX) return;
     g_app.view_menu_open = false;
+    if (ex_tiles()) g_ex_pc_plain = true;    // This PC leaves its Tiles
     if (g_app.view_mode == m) return;
     g_app.view_mode = m;
 
@@ -18941,9 +19397,10 @@ static void set_view_mode(int m, bool apply_preset) {
 // theme changes because the user clicked one of the three previews.
 static void theme_select(int idx) {
     if (idx < 0 || idx >= PAL_COUNT_N) return;
-    g_pal_idx = idx;
+    if (g_exm) g_ex_theme = idx;
+    else g_pal_idx = idx;
     pal_apply();
-    set_status("Theme: %s", pal_name(g_pal_idx));
+    set_status("Theme: %s", theme_name(idx));
     settings_save();
 }
 
@@ -18972,6 +19429,7 @@ static void run_menu(int i) {
 // so the menu still points at the right row even if the list moved.
 // ------------------------------------------------------------
 static DirEntry* ctx_target(void) {
+    if (g_ctx_onside) return &g_side_ent;
     if (g_ctx_view < 0 || (size_t)g_ctx_view >= g_app.view_count) return NULL;
     if (!g_app.entries || !g_app.view) return NULL;
     int vi = g_app.view[g_ctx_view];
@@ -19125,7 +19583,8 @@ static void ctx_build_file(bool is_dir, bool multi, bool mixed) {
     }
 
     // Clipboard - every one of these acts on the WHOLE selection
-    ctx_add("Cut", CTX_CMD_CUT, n > 0);
+    bool lock = sel_lock() != 0;       // a drive or a system folder
+    ctx_add("Cut", CTX_CMD_CUT, n > 0 && !lock);
     ctx_add("Copy", CTX_CMD_COPY, n > 0);
     ctx_add("Copy path", CTX_CMD_COPY_PATH, n > 0);
     ctx_add("Create shortcut", CTX_CMD_CREATE_SHORTCUT, n > 0);
@@ -19139,8 +19598,8 @@ static void ctx_build_file(bool is_dir, bool multi, bool mixed) {
     ctx_add_sep();
 
     // Organize
-    ctx_add("Rename", CTX_CMD_RENAME, n == 1);
-    ctx_add("Delete", CTX_CMD_DELETE, n > 0);
+    ctx_add("Rename", CTX_CMD_RENAME, n == 1 && !lock);
+    ctx_add("Delete", CTX_CMD_DELETE, n > 0 && !lock);
     ctx_add_sep();
 
     // Custom folder thumbnail - folders only
@@ -19173,7 +19632,8 @@ static void ctx_build_file(bool is_dir, bool multi, bool mixed) {
 static void ctx_build_bg(void) {
     g_m_n = 0;
     g_sub_open = -1;
-    bool clip = clip_can_paste();      // also files copied in Explorer
+    bool pc = is_this_pc(g_app.current_path);      // nothing is created there
+    bool clip = !pc && clip_can_paste();      // also files copied in Explorer
     if (clip) {
         ctx_add("Paste", CTX_CMD_PASTE, true);
         ctx_add("Paste shortcut", CTX_CMD_PASTE_SHORTCUT, true);
@@ -19181,7 +19641,7 @@ static void ctx_build_bg(void) {
     }
     // New >
     {
-        int s = ctx_add_sub("New", true);
+        int s = ctx_add_sub("New", !pc);
         ctx_sub_add("Folder", CTX_CMD_NEW_FOLDER, true);
         ctx_sub_add("Text document", CTX_CMD_NEW_TEXT, true);
         ctx_sub_end();
@@ -19218,6 +19678,7 @@ static void ctx_build_bg(void) {
         ctx_sub_add("Small icons", CTX_CMD_VIEW_SMALL, true);
         ctx_sub_add("List", CTX_CMD_VIEW_LIST, true);
         ctx_sub_add("Details", CTX_CMD_VIEW_DETAILS, true);
+        if (g_exm && pc) ctx_sub_add("Tiles", CTX_CMD_EX_TILES, true);
         ctx_sub_end();
         (void)s;
     }
@@ -19244,6 +19705,20 @@ static void ctx_build_tab(int idx) {
     if (idx < 0) idx = 0;
     int last = (g_ws_n > 0) ? g_ws_n - 1 : 0;
     char h[48];
+    if (g_exm) {                           // Explorer's rows, then ours
+        ctx_add("Close tab", CTX_CMD_TAB_CLOSE, true);
+        ctx_add("Close other tabs", CTX_CMD_TAB_CLOSE_OTHERS, g_ws_n > 1);
+        ctx_add("Close tabs to the right", CTX_CMD_TAB_CLOSE_RIGHT, idx < last);
+        ctx_add_sep();
+        ctx_add("Duplicate tab", CTX_CMD_TAB_DUP, g_ws_n < TAB_MAX);
+        ctx_add("Open in new window", CTX_CMD_TAB_DUP_WIN, true);
+        ctx_add_sep();
+        ctx_add("Rename tab", CTX_CMD_TAB_RENAME, true);
+        ctx_add("Move left", CTX_CMD_TAB_SHIFT_L, idx > 0);
+        ctx_add("Move right", CTX_CMD_TAB_SHIFT_R, idx < last);
+        ctx_map_roots();
+        return;
+    }
     set_binding_of(&g_ents[CMD_SHIFT_TAB_L], h, sizeof h);
     ctx_add_h("Shift Tab Left", CTX_CMD_TAB_SHIFT_L, idx > 0,
               h[0] ? h : NULL);
@@ -19279,10 +19754,10 @@ static void ctx_build_side(void) {
     }
     if (p[0] && !is_this_pc(p)) {
         ctx_add_sep();
-        if (fav_has(p)) ctx_add("Remove from Quick Access", CTX_CMD_SIDE_STAR,
-                                true);
+        if (fav_has(p)) ctx_add(g_exm ? "Remove from Star" : "Remove from Quick Access",
+                                CTX_CMD_SIDE_STAR, true);
         else
-            ctx_add("Add to Quick Access", CTX_CMD_SIDE_STAR, true);
+            ctx_add(g_exm ? "Add to Star" : "Add to Quick Access", CTX_CMD_SIDE_STAR, true);
     }
     ctx_map_roots();
 }
@@ -19624,6 +20099,13 @@ static void ctx_run(int cmd) {
             }
         }
         break;
+    case CTX_CMD_EX_STAR: case CTX_CMD_EX_SPLIT: case CTX_CMD_EX_CLOSEPANE:
+    case CTX_CMD_EX_MAXPANE: case CTX_CMD_EX_SIDEBAR: case CTX_CMD_EX_TREE:
+    case CTX_CMD_EX_NEWWIN: case CTX_CMD_EX_PIN: case CTX_CMD_EX_PASTEIN:
+    case CTX_CMD_EX_ZIP: case CTX_CMD_EX_7Z: case CTX_CMD_EX_TAR:
+    case CTX_CMD_EX_ADDRCOPY: case CTX_CMD_EX_ADDREDIT: case CTX_CMD_EX_TILES:
+        ex_run(cmd, e);
+        break;
     case CTX_CMD_OPEN_TAB:
         if (e && e->is_directory) ws_new(e->path);
         break;
@@ -19640,7 +20122,8 @@ static void ctx_run(int cmd) {
         break;
     case CTX_CMD_CUT:
     case CTX_CMD_COPY: {
-        int n = 0;
+        int n = 0, lock = cmd == CTX_CMD_CUT ? sel_lock() : 0;
+        if (lock) { set_status("%s", lock_text(lock)); break; }
         char** paths = sel_paths(&n);
         if (n > 0) {
             clip_set(paths, n, cmd == CTX_CMD_CUT ? CLIP_CUT : CLIP_COPY);
@@ -19671,6 +20154,10 @@ static void ctx_run(int cmd) {
         break;
     case CTX_CMD_PASTE_SHORTCUT:
         // A real .lnk per clipboard entry, written into this folder.
+        if (is_this_pc(g_app.current_path)) {
+            set_status("Open a drive or folder first to paste into it");
+            break;
+        }
         clip_sync_system();
         if (!clip_has()) {
             set_status("Clipboard is empty");
@@ -19704,7 +20191,9 @@ static void ctx_run(int cmd) {
     case CTX_CMD_SEND_TO: {
         // Both write ONE .lnk per selected item - next to it, or onto the
         // desktop for "Send to". Same writer, same error path.
-        bool to_desk = (cmd == CTX_CMD_SEND_TO);
+        // (a drive's shortcut cannot live in This PC: desktop, as Explorer)
+        bool to_desk = (cmd == CTX_CMD_SEND_TO) ||
+                       (is_this_pc(g_app.current_path) && sel_lock() == 1);
         char desk[MAX_PATH];
         if (to_desk && !send_to_desktop(desk)) {
             set_status("No Send to destination");
@@ -19744,6 +20233,10 @@ static void ctx_run(int cmd) {
         else props_real();               // background: the folder itself
         break;
     case CTX_CMD_NEW_FOLDER:
+        if (is_this_pc(g_app.current_path)) {
+            set_status("Open a drive or folder first to create something in it");
+            break;
+        }
         if (fs_new_folder(g_app.current_path, err, sizeof(err))) {
             load_dir(g_app.current_path);
             set_status("Folder created");
@@ -19751,6 +20244,10 @@ static void ctx_run(int cmd) {
         } else set_status("%s", err);
         break;
     case CTX_CMD_NEW_TEXT:
+        if (is_this_pc(g_app.current_path)) {
+            set_status("Open a drive or folder first to create something in it");
+            break;
+        }
         if (fs_new_text(g_app.current_path, err, sizeof(err))) {
             load_dir(g_app.current_path);
             set_status("Text document created");
@@ -19766,12 +20263,30 @@ static void ctx_run(int cmd) {
     case CTX_CMD_GROUP_DATE: set_group(2); break;
     case CTX_CMD_GROUP_TYPE: set_group(3); break;
     case CTX_CMD_GROUP_SIZE: set_group(4); break;
-    case CTX_CMD_VIEW_XL: set_view_mode(MODE_XL, true); break;
-    case CTX_CMD_VIEW_ICONS: set_view_mode(MODE_ICONS, true); break;
-    case CTX_CMD_VIEW_MEDIUM: set_view_mode(MODE_ICONS, true); break;
-    case CTX_CMD_VIEW_SMALL: set_view_mode(MODE_ICONS, true); break;
-    case CTX_CMD_VIEW_LIST: set_view_mode(MODE_LIST, true); break;
-    case CTX_CMD_VIEW_DETAILS: set_view_mode(MODE_DETAILS, true); break;
+    case CTX_CMD_VIEW_XL:
+        if (g_exm) ex_view_level(7);
+        else set_view_mode(MODE_XL, true);
+        break;
+    case CTX_CMD_VIEW_ICONS:
+        if (g_exm) ex_view_level(4);
+        else set_view_mode(MODE_ICONS, true);
+        break;
+    case CTX_CMD_VIEW_MEDIUM:
+        if (g_exm) ex_view_level(3);
+        else set_view_mode(MODE_ICONS, true);
+        break;
+    case CTX_CMD_VIEW_SMALL:
+        if (g_exm) ex_view_level(2);
+        else set_view_mode(MODE_ICONS, true);
+        break;
+    case CTX_CMD_VIEW_LIST:
+        if (g_exm) ex_view_level(1);
+        else set_view_mode(MODE_LIST, true);
+        break;
+    case CTX_CMD_VIEW_DETAILS:
+        if (g_exm) ex_view_level(0);
+        else set_view_mode(MODE_DETAILS, true);
+        break;
     case CTX_CMD_REFRESH:
         folder_refresh_keep();           // stays where the user was
         set_status("Refreshed");
@@ -20415,12 +20930,14 @@ static void move_selection(int delta, const Layout* L) {
     int next = g_app.selected + delta;
     if (next < 0) next = 0;
     if ((size_t)next >= g_app.view_count) next = (int)g_app.view_count - 1;
+    if (L->grp_n) next = ex_skip(L, next, delta < 0 ? -1 : 1);
     g_app.selected = next;
     // Arrows walk a single cursor: the stored row set follows, so a
     // previous multi-selection cannot linger as ghost highlights.
     sel_clear();
     sel_add(next);
 
+    if (L->grp_n) { ex_show(L, next); clamp_scroll(L); return; }
     int row = mode_is_grid() ? next / L->cols : next;
     if (row < g_app.scroll) g_app.scroll = row;
     if (row >= g_app.scroll + L->rows_visible)
@@ -20429,7 +20946,7 @@ static void move_selection(int delta, const Layout* L) {
 }
 
 static void page_selection(int dir, const Layout* L) {
-    move_selection(dir * L->rows_visible, L);
+    move_selection(dir * L->rows_visible * (ex_compact() ? L->cols : 1), L);
 }
 
 // ------------------------------------------------------------
@@ -20489,6 +21006,7 @@ static void tts_highlight(int vi, const Layout* L) {
     g_app.selected = vi;
     sel_clear();
     sel_add(vi);
+    if (L->grp_n) { ex_show(L, vi); clamp_scroll(L); return; }
     int row = mode_is_grid() ? vi / L->cols : vi;
     if (row < g_app.scroll) g_app.scroll = row;
     if (row >= g_app.scroll + L->rows_visible)
@@ -20579,9 +21097,12 @@ static void ctx_menu_key(const Layout* L) {
         int y = L->list.y + L->list_head_h +
                 (row - g_app.scroll) * (mode_is_grid() ? L->cell_h : L->row_h) +
                 SC(12);
+        RectI gc;
+        int x = L->list.x + SC(60);
+        if (L->grp_n && ex_cell(L, vi, &gc)) y = gc.y + ex_off(L) + SC(12);
+        if (ex_compact() && ex_pos(L, vi, &gc)) { x = gc.x + SC(40); y = gc.y + SC(12); }
         if (!sel_contains(vi)) { sel_clear(); sel_add(vi); }
-        xm_open_items(vi, g_app.entries[ei].is_directory,
-                      L->list.x + SC(60), y);
+        xm_open_items(vi, g_app.entries[ei].is_directory, x, y);
     } else {
         xm_open_bg(L->list.x + L->list.w / 3, L->list.y + L->list.h / 3);
     }
@@ -20632,7 +21153,7 @@ static void handle_keys(InputState* in, const Layout* L) {
         if (cmd_hit_global(in, CMD_PANE_MAX)) { pane_max_toggle(); return; }
         for (int m = 0; m < VIEW_MENU_MAX; m++) {
             if (!cmd_hit_global(in, CMD_VIEW_1 + m)) continue;
-            if (g_app.view_mode == m) set_status("%s view", MODE_NAMES[m]);
+            if (g_app.view_mode == m && !ex_tiles()) set_status("%s view", MODE_NAMES[m]);
             else set_view_mode(m, true);
             return;
         }
@@ -20951,8 +21472,14 @@ static void handle_keys(InputState* in, const Layout* L) {
         platform_window_maximize_toggle();
         return;
     }
-    if (cmd_hit(in, CMD_ZOOM_IN))    { adjust_zoom(+0.30f); return; }
-    if (cmd_hit(in, CMD_ZOOM_OUT))   { adjust_zoom(-0.30f); return; }
+    if (cmd_hit(in, CMD_ZOOM_IN))    {
+        if (g_exm) ex_view_step(1); else adjust_zoom(+0.30f);
+        return;
+    }
+    if (cmd_hit(in, CMD_ZOOM_OUT))   {
+        if (g_exm) ex_view_step(-1); else adjust_zoom(-0.30f);
+        return;
+    }
     if (cmd_hit(in, CMD_SCALE_UP))   { ui_scale_step(+10); return; }
     if (cmd_hit(in, CMD_SCALE_DOWN)) { ui_scale_step(-10); return; }
     // An ON/OFF option the user gave a key in Settings (thumbnails, Alt
@@ -21004,8 +21531,8 @@ static void handle_keys(InputState* in, const Layout* L) {
         g_app.running = false;
     } else if (cmd_hit(in, CMD_FOCUS_SEARCH) || cmd_hit(in, CMD_SEARCH2)) {
         focus_search();                  // Explorer's search-box shortcut
-        g_search_popup_open = true;      // ... which pops the big overlay,
-        g_search_popup_pane = g_active_pane;   // exactly like clicking it
+        g_search_popup_open = !g_exm;    // ... which pops the big overlay,
+        g_search_popup_pane = g_exm ? NULL : g_active_pane;   // exactly like clicking it
     } else if (cmd_hit(in, CMD_BOOKMARK)) {
         bookmark_current();
     } else if (cmd_hit(in, CMD_SPLIT)) {
@@ -21025,6 +21552,9 @@ static void handle_keys(InputState* in, const Layout* L) {
         return;
     } else if (cmd_hit(in, CMD_DELETE)) {
         delete_confirm_mode(false);
+        return;
+    } else if (g_exm && in->key_code == 'C' && in->ctrl_pressed && in->shift_pressed) {
+        ctx_run(CTX_CMD_COPY_PATH);          // Explorer's Ctrl+Shift+C
         return;
     } else if (cmd_hit(in, CMD_COPY)) {
         ctx_run(CTX_CMD_COPY);
@@ -21046,6 +21576,9 @@ static void handle_keys(InputState* in, const Layout* L) {
         settings_open();
     } else if (cmd_hit(in, CMD_FOCUS_ADDR)) {
         focus_address();
+    } else if (ex_tiles() && (in->key_code == VK_LEFT || in->key_code == VK_RIGHT) &&
+               !in->ctrl_pressed && !in->shift_pressed && !in->alt_pressed) {
+        move_selection(in->key_code == VK_LEFT ? -1 : 1, L);   // tile to tile
     } else if (cmd_hit(in, CMD_OPEN) || cmd_hit(in, CMD_OPEN2)) {
         open_selected();
     } else if (cmd_hit(in, CMD_UP) || cmd_hit(in, CMD_UP2)) {
@@ -21068,10 +21601,12 @@ static void handle_keys(InputState* in, const Layout* L) {
         g_app.selected = 0;
         g_app.scroll = 0;
         clamp_scroll(L);
+        if (g_exm) { sel_clear(); if (g_app.selected >= 0) sel_add(g_app.selected); }
     } else if (cmd_hit(in, CMD_SEL_LAST)) {
         g_app.selected = (int)g_app.view_count - 1;
         g_app.scroll = L->max_scroll;
         clamp_scroll(L);
+        if (g_exm) { sel_clear(); if (g_app.selected >= 0) sel_add(g_app.selected); }
     }
     // (Type-to-select has no branch here: its characters were all
     // delivered at the ONE point at the top of handle_keys, before this
@@ -21082,6 +21617,8 @@ static void handle_keys(InputState* in, const Layout* L) {
 static int item_at(const Layout* L, int x, int y) {
     if (x < L->list.x || x >= L->list.x + L->list.w) return -1;
     if (y < L->list.y + L->list_head_h || y >= L->list.y + L->list.h) return -1;
+    if (L->grp_n) return ex_item_at(L, x, y);
+    if (L->hlist) return ex_compact_at(L, x, y);
 
     if (mode_is_grid()) {
         int c = (x - L->list.x - L->pad_x) / L->cell_w;
@@ -21197,6 +21734,7 @@ typedef struct {
     bool enabled;
     bool pending;        // XK_SUB whose shell children are still loading
     HBITMAP icon;        // shell icon (owned by the service) or NULL
+    unsigned glyph;      // Explorer style: icon-font glyph drawn instead
     int parent, first, count;
 } XNode;
 
@@ -21225,7 +21763,8 @@ static unsigned long g_xm_opened = 0; // tick it opened
 // its final shape - never a short menu that is swapped for the full one.
 static bool xm_ready(void) {
     if (!g_xm_gen || g_xm_ver != 0) return true;
-    return GetTickCount() - g_xm_opened > XM_WAIT_MS;
+    // Explorer's short menu shows at once; late system rows join it
+    return GetTickCount() - g_xm_opened > (g_exm && !g_ex_more ? 250 : XM_WAIT_MS);
 }
 
 typedef struct {
@@ -21246,7 +21785,9 @@ static int     g_xp_n = 0;
 
 static int xm_row_h(void) { return SC(26); }
 static int xm_sep_h(void) { return SC(9); }
-static int xm_search_h(void) { return SC(36); }
+static int xm_search_h(void) {
+    return g_exm && !g_xm_q[0] && ex_strip_n() == 0 ? 0 : SC(36);
+}
 
 static int xm_add(const char* label, int kind, int act, int cmd, unsigned sid,
                   bool enabled, int parent) {
@@ -21257,6 +21798,10 @@ static int xm_add(const char* label, int kind, int act, int cmd, unsigned sid,
     n->kind = kind;
     n->act = act;
     n->cmd = cmd;
+    if (act == XA_APP && kind == XK_ITEM && !g_xm_bg && enabled &&
+        (cmd == CTX_CMD_CUT || cmd == CTX_CMD_RENAME || cmd == CTX_CMD_DELETE) &&
+        sel_lock())
+        enabled = false;                  // greyed, also in the shell's order
     n->sid = sid;
     n->enabled = enabled;
     n->parent = parent;
@@ -21295,6 +21840,7 @@ static void xm_copy_app_rows(void) {
             else if (!_stricmp(r->label, "Sort by")) gl = CTX_CMD_SORT_BY;
             else if (!_stricmp(r->label, "Group by")) gl = CTX_CMD_GROUP_BY;
             else if (!_stricmp(r->label, "New")) gl = CTX_CMD_NEW;
+            else if (!_stricmp(r->label, "Compress to...")) gl = CTX_CMD_EX_COMPRESS;
             int s = xm_add(r->label, XK_SUB, XA_APP, gl, 0, r->enabled, -1);
             if (s < 0) break;
             int first = g_xn_n;
@@ -21409,6 +21955,9 @@ static int xm_copy_shell(bool single, bool is_dir) {
             if (m >= 0) {
                 n->act = XA_APP;
                 n->cmd = m;
+                if (!g_xm_bg && sel_lock() && (m == CTX_CMD_CUT || m == CTX_CMD_RENAME ||
+                                               m == CTX_CMD_DELETE))
+                    n->enabled = false;
                 if (!n->hint[0]) xm_hint_for(m, n->hint, sizeof n->hint);
             }
             if (!_stricmp(s->verb, "properties"))
@@ -21439,7 +21988,7 @@ static void xm_rebuild(void) {
     g_ctx_bg = g_xm_bg;
     if (g_xm_bg) ctx_build_bg();
     else {
-        bool multi = g_sel_n > 1, mixed = false, is_dir = g_xm_dir;
+        bool multi = g_sel_n > 1 && !g_ctx_onside, mixed = false, is_dir = g_xm_dir;
         if (multi) {
             bool d = false, f = false;
             for (int i = 0; i < g_sel_n; i++) {
@@ -21452,17 +22001,23 @@ static void xm_rebuild(void) {
             mixed = d && f;
             is_dir = d && !f;
         }
-        ctx_build_file(is_dir, multi, mixed);
+        if (g_exm && !g_ex_more) ex_build_short(is_dir, multi);
+        else ctx_build_file(is_dir, multi, mixed);
     }
     xm_copy_app_rows();
     g_xroot_n = 0;
     bool have_shell = g_xm_shell && g_xm_shell_n > 0;
+    if (g_exm && !g_ex_more) {
+        g_ex_base = have_shell ? xm_copy_shell(g_sel_n <= 1 || g_ctx_onside, false) : -1;
+        ex_compose();
+        return;
+    }
     if (!have_shell) {
         // NovaFile rows now; the system's join when the thread has them
         for (int i = 0; i < g_xn_app; i++) {
             if (g_xn[i].parent != -1) continue;
             if (g_xn[i].kind == XK_ITEM && g_xn[i].cmd == CTX_CMD_SHELL_MENU &&
-                g_xm_ver != -1)
+                g_xm_ver != -1 && !(g_exm && !g_ex_more))
                 continue;                    // the system rows will follow
             xm_root_push(i);
         }
@@ -21476,8 +22031,9 @@ static void xm_rebuild(void) {
         xm_root_trim();
         return;
     }
-    bool single = g_xm_bg ? true : g_sel_n <= 1;
+    bool single = g_xm_bg || g_ctx_onside ? true : g_sel_n <= 1;
     int base = xm_copy_shell(single, g_xm_dir && single);
+    g_ex_base = base;
     if (g_xm_bg) {
         // [View > Sort by > Group by > Refresh] | Paste | system verbs |
         // Open in Terminal | New > | Properties
@@ -21739,6 +22295,7 @@ static void xm_free_shell(void) {
 }
 
 static void xm_close(void) {
+    g_ctx_onside = false;
     if (!g_xm_open && !g_xm_gen) return;
     g_xm_open = false;
     g_xp_n = 0;
@@ -21768,6 +22325,8 @@ static void xm_open_common(int x, int y) {
 
 static void xm_open_items(int view_idx, bool is_dir, int x, int y) {
     xm_close();
+    g_ex_more = g_ex_more_next;
+    g_ex_more_next = false;
     g_xm_bg = false;
     g_xm_view = view_idx;
     g_xm_dir = is_dir && g_sel_n <= 1;
@@ -21784,6 +22343,8 @@ static void xm_open_items(int view_idx, bool is_dir, int x, int y) {
 
 static void xm_open_bg(int x, int y) {
     xm_close();
+    g_ex_more = g_ex_more_next;
+    g_ex_more_next = false;
     g_xm_bg = true;
     g_xm_view = -1;
     g_xm_dir = false;
@@ -21821,10 +22382,23 @@ static void xm_pump(void) {
         if (g_xp[k].node >= g_xn_n) { g_xp_n = k; break; }
 }
 
+static void xm_run_node(int node);
 static void xm_run(int node) {
+    xm_run_node(node);
+    if (!g_xm_open) g_ctx_onside = false;   // the side row's turn is over
+}
+static void xm_run_node(int node) {
     if (node < 0 || node >= g_xn_n) return;
     XNode nd = g_xn[node];                  // the menu is about to close
     if (nd.kind != XK_ITEM || !nd.enabled) return;
+    if (g_exm && !g_ex_more && nd.act == XA_APP &&
+        (nd.cmd == CTX_CMD_SHELL_MENU || nd.cmd == CTX_CMD_EX_ZIPMORE)) {
+        g_ex_more_next = true;              // the full menu, same spot
+        if (g_ctx_onside) ex_open_side(-1, g_xm_x, g_xm_y);
+        else if (g_xm_bg) xm_open_bg(g_xm_x, g_xm_y);
+        else xm_open_items(g_xm_view, g_xm_dir, g_xm_x, g_xm_y);
+        return;
+    }
     int gen = g_xm_gen;
     POINT sp = {g_xm_x, g_xm_y};
     ClientToScreen((HWND)g_app.hwnd, &sp);
@@ -21863,7 +22437,7 @@ static void xm_run(int node) {
                 props_show();
         } else if (ctx_target()) {
             char* one[1] = {ctx_target()->path};
-            if (g_sel_n > 1) props_real();
+            if (g_sel_n > 1 && !g_ctx_onside) props_real();
             else props_real_paths(one, 1);
         }
         return;
@@ -21959,7 +22533,9 @@ static bool xm_mouse(const Layout* L, InputState* in) {
                 return true;
             }
         }
-        if (top == 0) {                                  // search box row
+        if (top == 0 && ex_strip_on()) {
+            if (ex_strip_click(in->x, in->y)) return true;
+        } else if (top == 0) {                           // search box row
             RectI x_box = {p->r.x + p->r.w - SC(30), p->r.y + SC(6), SC(24), SC(24)};
             if (inside(&x_box, in->x, in->y)) {
                 if (g_xm_q[0]) g_xm_q[0] = '\0';
@@ -22086,12 +22662,16 @@ static void xm_draw_icon(HBITMAP b, int x, int y, int s) {
 static void xm_draw_panel(int k, const Layout* L) {
     XPanel* p = &g_xp[k];
     const RectI* r = &p->r;
-    fill(r->x + SC(3), r->y + SC(4), r->w, r->h, (Color){0, 0, 0, 0.22f});
-    fill(r->x + SC(1), r->y + SC(2), r->w + SC(2), r->h + SC(2), (Color){0, 0, 0, 0.18f});
+    if (g_exm) ex_shadow(r);
+    else {
+        fill(r->x + SC(3), r->y + SC(4), r->w, r->h, (Color){0, 0, 0, 0.22f});
+        fill(r->x + SC(1), r->y + SC(2), r->w + SC(2), r->h + SC(2), (Color){0, 0, 0, 0.18f});
+    }
     rrect(r->x, r->y, r->w, r->h, SC(8), P->panel, P->border, 1.0f);
     int pad = SC(5);
     bool search = (k == 0 && g_xm_q[0]);
-    if (k == 0) {
+    if (k == 0 && ex_strip_on()) ex_draw_strip();
+    else if (k == 0) {
         // the search box: "Select a system command..." + the close X
         RectI sb = {r->x + SC(6), r->y + SC(6), r->w - SC(12), xm_search_h() - SC(8)};
         rrect(sb.x, sb.y, sb.w, sb.h, SC(6), P->field,
@@ -22137,11 +22717,19 @@ static void xm_draw_panel(int k, const Layout* L) {
         bool open_sub = (k + 1 < g_xp_n && g_xp[k + 1].node == id);
         if (hl || open_sub) {
             rrect(rr.x, rr.y, rr.w, rr.h, L->radius, P->btn_hover, COLOR_BLACK, 0.0f);
-            fill(rr.x, rr.y + SC(4), SC(2), rr.h - SC(8), P->accent);
+            if (!g_exm) fill(rr.x, rr.y + SC(4), SC(2), rr.h - SC(8), P->accent);
         }
         int isz = SC(16);
         int ix = rr.x + SC(8), iy = rr.y + (rr.h - isz) / 2;
-        if (n->icon) xm_draw_icon(n->icon, ix, iy, isz);
+        if (n->glyph) {
+            ex_glyph(n->glyph, (RectI){ix, rr.y + SC(1), isz, rr.h}, SC(14),
+                     n->enabled && (hl || n->glyph == 0xE77A) ? P->text : P->dim);
+            if (n->glyph == 0xE77A) {              // Windows' blue slash
+                int c = ix + isz / 2, m = rr.y + SC(1) + rr.h / 2, d = SC(6);
+                line(c - d, m - d, c + d, m + d, P->accent, 1.4f);
+            }
+        }
+        else if (n->icon) xm_draw_icon(n->icon, ix, iy, isz);
         else if (n->act == XA_APP && n->cmd >= 0 && n->kind != XK_NOTE &&
                  n->kind != XK_SEP)
             ctx_icon(n->cmd, ix + SC(1), iy + SC(1), SC(14),
@@ -22478,7 +23066,9 @@ static void help_mouse(InputState* in) {
 static bool g_welcome_open = false;
 static int  g_welcome_step = 0;
 static RectI g_wel_next, g_wel_back, g_wel_skip, g_wel_extra, g_wel_panel;
-#define WELCOME_STEPS 5
+#define WELCOME_STEPS 5                // (step -1: the style chooser)
+
+#include "explorer_mode.c"
 
 static void welcome_done(bool open_help) {
     g_welcome_open = false;
@@ -22520,10 +23110,11 @@ static void wel_button(const RectI* r, const char* label, bool primary,
     Color bg = primary ? (h ? mixc(P->accent, P->text, 0.15f) : P->accent)
                        : (h ? P->btn_hover : P->btn);
     rrect(r->x, r->y, r->w, r->h, SC(6), bg, primary ? bg : P->border, 1.0f);
-    text_centered_px(label, r, L->text_med, primary ? P->paper : P->text);
+    text_centered_px(label, r, L->text_med, primary ? (P == &PAL_EX_DARK ? COLOR_BLACK : P->paper) : P->text);
 }
 
 static void draw_welcome(const Layout* L, const InputState* in) {
+    if (g_welcome_step < 0) { ex_draw_chooser(L, in); return; }
     int ww = 0, hh = 0;
     platform_window_size(&ww, &hh);
     fill(0, 0, ww, hh, (Color){0, 0, 0, 0.55f});
@@ -22614,6 +23205,7 @@ static void draw_welcome(const Layout* L, const InputState* in) {
 
 static void welcome_key(InputState* in) {
     int k = in->key_code;
+    if (g_welcome_step < 0) { ex_chooser_key(k); return; }
     if (k == VK_ESCAPE) { welcome_done(false); return; }
     if (k == VK_RETURN || k == VK_RIGHT || k == VK_SPACE) {
         if (g_welcome_step >= WELCOME_STEPS - 1) welcome_done(false);
@@ -22627,6 +23219,7 @@ static void welcome_key(InputState* in) {
 static void welcome_mouse(InputState* in) {
     in->wheel = 0;
     if (!in->left_click) return;
+    if (g_welcome_step < 0) { ex_chooser_mouse(in); return; }
     if (inside(&g_wel_next, in->x, in->y)) {
         if (g_welcome_step >= WELCOME_STEPS - 1) welcome_done(false);
         else g_welcome_step++;
@@ -22651,7 +23244,7 @@ static void draw_tooltips(const Layout* L, const InputState* in) {
         g_tip_id = -1;
         return;
     }
-    struct { const RectI* r; char text[96]; } t[12];
+    struct { const RectI* r; char text[96]; } t[24];
     int n = 0;
 #define TIP(rect, ...) do { t[n].r = (rect); snprintf(t[n].text, sizeof t[n].text, __VA_ARGS__); n++; } while (0)
     TIP(&L->menu_btn, "Menu and Settings  (%s)", kb(CMD_SET_OPEN));
@@ -22660,6 +23253,16 @@ static void draw_tooltips(const Layout* L, const InputState* in) {
     TIP(&L->nav_btns[0], "Back  (Alt+Left)");
     TIP(&L->nav_btns[1], "Forward  (Alt+Right)");
     TIP(&L->nav_btns[2], "Up one level  (Alt+Up)");
+    TIP(&L->mode_sw[0], "Switch to the File Explorer style");
+    TIP(&L->mode_sw[1], "Switch to the NovaFile style");
+    if (g_exm) {
+        TIP(&L->nav_btns[3], "Refresh  (%s)", kb(CMD_REFRESH));
+        TIP(&L->exb[EXB_CUT], "Cut  (%s)", kb(CMD_CUT));
+        TIP(&L->exb[EXB_COPY], "Copy  (%s)", kb(CMD_COPY));
+        TIP(&L->exb[EXB_PASTE], "Paste  (%s)", kb(CMD_PASTE));
+        TIP(&L->exb[EXB_RENAME], "Rename  (%s)", kb(CMD_RENAME));
+        TIP(&L->exb[EXB_DELETE], "Delete  (%s)", kb(CMD_DELETE));
+    }
     TIP(&L->cap_min, "Minimize");
     TIP(&L->cap_max, "%s", platform_window_maximized() ? "Restore down" : "Maximize  (F11)");
     TIP(&L->cap_close, "Close");
@@ -22779,13 +23382,13 @@ static int  g_fdrag_x = 0, g_fdrag_y = 0;
 static int  g_fdrag_collapse = -1;     // row to make the only one on release
 
 // List scrollbar drag (armed by a press on the bar, see handle_mouse).
-static bool g_sb_drag = false;
+static bool g_sb_drag = false, g_sb_h = false;   // _h: the sideways bar
 static int  g_sb_grab = 0, g_sb_track_y = 0, g_sb_travel = 0, g_sb_max = 0;
 static bool sb_drag_tick(InputState* in) {
     if (!g_sb_drag) return false;
     if (!in->left_down) { g_sb_drag = false; return true; }
     if (g_sb_travel > 0) {
-        int rel = in->y - g_sb_track_y - g_sb_grab;
+        int rel = (g_sb_h ? in->x : in->y) - g_sb_track_y - g_sb_grab;
         if (rel < 0) rel = 0;
         if (rel > g_sb_travel) rel = g_sb_travel;
         g_app.scroll = (int)((long long)rel * g_sb_max / g_sb_travel);
@@ -22861,6 +23464,15 @@ static int mq_unit(const Layout* L) {
 static int mq_top(const Layout* L) {
     return L->list.y + L->list_head_h + (mode_is_grid() ? L->pad_y : 0);
 }
+// content pixels scrolled off the top
+static int mq_off(const Layout* L) {
+    if (L->hlist) return 0;
+    return L->grp_n ? mq_top(L) - ex_off(L) : g_app.scroll * mq_unit(L);
+}
+// ... and off the left edge (Explorer's List scrolls sideways)
+static int mq_offx(const Layout* L) {
+    return L->hlist ? g_app.scroll * L->cell_w : 0;
+}
 
 // Where a Details / List row's name text ends on screen (the press test
 // for "blank part of a row"); the SAME geometry draw_details() uses.
@@ -22869,11 +23481,16 @@ static int row_name_right(const Layout* L, int vi) {
     int ei = g_app.view[vi];
     if (ei < 0 || (size_t)ei >= g_app.count) return L->list.x;
     DirEntry* e = &g_app.entries[ei];
-    int isz = (int)(SC(16) * g_app.zoom + 0.5f);
+    int isz = (int)(SC(16) * ROW_Z(g_app.zoom) + 0.5f);
     if (isz < SC(10)) isz = SC(10);
     if (isz > L->row_h - SC(4)) isz = L->row_h - SC(4);
     int nx = L->list.x + SC(8) + isz + SC(4);
     char name[512];
+    RectI gc;
+    if (ex_compact() && ex_pos(L, vi, &gc)) {
+        fit_text(e->name, name, sizeof name, gc.w - SC(34), L->text_h);
+        return gc.x + SC(26) + (int)measure_px(name, L->text_h);
+    }
     fit_text(e->name, name, sizeof(name), L->name_w - (isz + SC(18)),
              L->text_h);
     return nx + (int)measure_px(name, L->text_h);
@@ -22886,8 +23503,8 @@ static void mq_arm(const Layout* L, const InputState* in) {
     g_mq_pane = g_active_pane;
     g_mq_px = in->x;
     g_mq_py = in->y;
-    g_mq_ax = g_mq_cx = in->x - L->list.x;
-    g_mq_ay = g_mq_cy = in->y - mq_top(L) + g_app.scroll * mq_unit(L);
+    g_mq_ax = g_mq_cx = in->x - L->list.x + mq_offx(L);
+    g_mq_ay = g_mq_cy = in->y - mq_top(L) + mq_off(L);
     g_mq_ctrl = in->ctrl_pressed;
     g_mq_base_sel = g_app.selected;
     memset(g_mq_base, 0, sizeof g_mq_base);
@@ -22917,11 +23534,17 @@ static void mq_apply(const Layout* L) {
     bool base_on = false;                  // the old primary still selected
     for (int vi = 0; vi < n; vi++) {
         bool hit;
-        if (!grid) {
+        RectI gc;
+        if (L->grp_n) {
+            hit = ex_cell(L, vi, &gc) && y1 >= gc.y + (grid ? in2 : 0) &&
+                  y0 < gc.y + gc.h - (grid ? in2 : 0) &&
+                  (grid ? x1 >= gc.x + in2 && x0 <= gc.x + gc.w - in2 : xrow);
+        } else if (!grid) {
             hit = xrow && vi >= r0 && vi <= r1;
         } else {
             int cols = L->cols > 0 ? L->cols : 1;
             int r = vi / cols, c = vi % cols;
+            if (L->hlist) { int t = r; r = c; c = t; }
             int cx0 = L->pad_x + c * L->cell_w + in2;
             int cx1 = cx0 + L->cell_w - 2 * in2;
             int cy0 = r * L->cell_h + in2;
@@ -22969,10 +23592,16 @@ static bool mq_tick(const Layout* L, InputState* in) {
     int body_y = L->list.y + L->list_head_h;
     int bot = L->list.y + L->list.h;
     DWORD now = GetTickCount();
-    if ((in->y < body_y || in->y >= bot) && now - g_mq_scroll_t >= 40) {
+    if (!L->hlist && (in->y < body_y || in->y >= bot) && now - g_mq_scroll_t >= 40) {
         g_mq_scroll_t = now;
         if (in->y < body_y && g_app.scroll > 0) g_app.scroll--;
         else if (in->y >= bot && g_app.scroll < L->max_scroll) g_app.scroll++;
+    }
+    if (L->hlist && now - g_mq_scroll_t >= 120 &&
+        (in->x < L->list.x || in->x >= L->list.x + L->list.w)) {
+        g_mq_scroll_t = now;
+        if (in->x < L->list.x && g_app.scroll > 0) g_app.scroll--;
+        else if (in->x >= L->list.x && g_app.scroll < L->max_scroll) g_app.scroll++;
     }
     int lx = in->x - L->list.x;
     if (lx < 0) lx = 0;
@@ -22980,21 +23609,20 @@ static bool mq_tick(const Layout* L, InputState* in) {
     int ly = in->y;
     if (ly < body_y) ly = body_y;
     if (ly > bot - 1) ly = bot - 1;
-    g_mq_cx = lx;
-    g_mq_cy = ly - mq_top(L) + g_app.scroll * mq_unit(L);
+    g_mq_cx = lx + mq_offx(L);
+    g_mq_cy = ly - mq_top(L) + mq_off(L);
     mq_apply(L);
     return true;
 }
 
 // The box itself, drawn over the pane's list (inside its body scissor).
 static void draw_marquee(const Layout* L) {
-    int u = mq_unit(L);
     int x0 = g_mq_ax < g_mq_cx ? g_mq_ax : g_mq_cx;
     int x1 = g_mq_ax < g_mq_cx ? g_mq_cx : g_mq_ax;
     int y0 = g_mq_ay < g_mq_cy ? g_mq_ay : g_mq_cy;
     int y1 = g_mq_ay < g_mq_cy ? g_mq_cy : g_mq_ay;
-    int off = mq_top(L) - g_app.scroll * u;
-    int sx = L->list.x + x0, sy = y0 + off;
+    int off = mq_top(L) - mq_off(L);
+    int sx = L->list.x + x0 - mq_offx(L), sy = y0 + off;
     int w = x1 - x0, h = y1 - y0;
     if (w < 1) w = 1;
     if (h < 1) h = 1;
@@ -23317,7 +23945,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
             }
             addr_drag_to(in->x, tx, px, first);
         } else if (g_text_drag == 2 && g_app.search_focused) {
-            int tx = L->search_field.x + SC(26);
+            int tx = L->search_field.x + SC(SEARCH_TX);
             if (g_search_popup_open && g_search_popup_pane) {
                 RectI pf = search_popup_field_rect();
                 tx = pf.x + SC(32);
@@ -23827,10 +24455,19 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 const SideRow* s = &g_side[i];
                 if (s->kind != SIDE_ITEM || s->rect.w <= 0) continue;
                 if (!inside(&s->rect, in->x, in->y)) continue;
+                if (g_exm && (!s->is_file || s->path[0] == ':')) {
+                    ex_open_side(i, in->x, in->y);
+                    return;
+                }
                 ctx_open_side(i, in->x, in->y);
                 return;
             }
             ctx_log_miss(in->x, in->y);
+            return;
+        }
+        if (g_exm && !gesture && !g_app.addr_focused &&
+            inside(&L->addr_field, in->x, in->y)) {
+            ex_open_addr(in->x, in->y);
             return;
         }
         int vi = item_at(L, in->x, in->y);
@@ -24095,6 +24732,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
         if (inside(&L->cap_min, in->x, in->y)) { platform_window_minimize(); return; }
         if (inside(&L->cap_max, in->x, in->y)) { platform_window_maximize_toggle(); return; }
         if (inside(&L->cap_close, in->x, in->y)) { request_exit_from_click(); return; }
+        if (ex_click(L, in)) return;          // style switch / command bar
         if (inside(&L->menu_btn, in->x, in->y)) { g_app.menu_open = true; return; }
         if (inside(&L->set_btn, in->x, in->y)) { settings_open(); return; }
         if (inside(&L->side_btn, in->x, in->y)) { sidebar_toggle(); return; }
@@ -24235,6 +24873,11 @@ static void handle_mouse(const Layout* L, InputState* in) {
 
         // fields (click anywhere in the box = editable, caret where you
         // clicked; a double-click selects the word under the pointer)
+        if (g_exm && inside(&NL->addr_field, in->x, in->y)) {
+            focus_address_inline();               // whole path selected
+            g_text_drag = 0;
+            return;
+        }
         if (inside(&NL->addr_field, in->x, in->y)) {
             focus_address();
             field_click_caret(&NL->addr_field, in, g_app.addr_buf,
@@ -24258,11 +24901,11 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 focus_search();
                 field_click_caret(&NL->search_field, in, g_app.search_buf,
                                   &g_app.search_caret, &g_app.search_anchor,
-                                  NL->search_field.x + SC(26), NL->text_med);
+                                  NL->search_field.x + SC(SEARCH_TX), NL->text_med);
                 g_text_drag = 2;
             }
-            g_search_popup_open = true;
-            g_search_popup_pane = g_active_pane;
+            g_search_popup_open = !g_exm;         // (Explorer: typed in the box)
+            g_search_popup_pane = g_exm ? NULL : g_active_pane;
             return;
         }
 
@@ -24277,6 +24920,10 @@ static void handle_mouse(const Layout* L, InputState* in) {
         }
         if (inside(&L->zoom_lbl, in->x, in->y)) {
             g_zoom_pop_until = tick_in(1700);   // % half pops the slider
+            return;
+        }
+        if (g_exm && inside(&L->view_btn, in->x, in->y)) {   // Details | Icons
+            ex_view_level(in->x < L->view_btn.x + L->view_btn.w / 2 ? 0 : 4);
             return;
         }
         if (inside(&L->view_btn, in->x, in->y)) {
@@ -24422,6 +25069,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 const SideRow* s = &g_side[i];
                 if (s->kind != SIDE_ITEM || s->rect.w <= 0) continue;
                 if (!inside(&s->rect, in->x, in->y)) continue;
+                if (g_exm && ex_side_click(i, in)) return;    // chevron / page
 
                 if (s->is_file) {
                     if (open_with_shell(s->path, s->label)) {
@@ -24440,6 +25088,21 @@ static void handle_mouse(const Layout* L, InputState* in) {
         // pressing the track jumps the thumb under the pointer - either
         // way the bar then FOLLOWS the mouse while the button is held
         // (it used to jump once and ignore the drag).
+        g_sb_h = L->hlist;
+        if (L->hlist && L->has_scroll && inside(&L->scroll_track, in->x, in->y)) {
+            g_sb_grab = inside(&L->scroll_thumb, in->x, in->y)
+                            ? in->x - L->scroll_thumb.x
+                            : L->scroll_thumb.w / 2;
+            g_sb_track_y = L->scroll_track.x;
+            g_sb_travel = L->scroll_track.w - L->scroll_thumb.w;
+            g_sb_max = L->max_scroll;
+            g_sb_drag = g_sb_travel > 0;
+            if (g_sb_drag)
+                g_app.scroll = (int)((long long)(in->x - g_sb_track_y - g_sb_grab) *
+                                     g_sb_max / g_sb_travel);
+            clamp_scroll(L);
+            return;
+        }
         if (L->has_scroll && inside(&L->scroll_track, in->x, in->y)) {
             int travel = L->scroll_track.h - L->scroll_thumb.h;
             g_sb_grab = inside(&L->scroll_thumb, in->x, in->y)
@@ -24457,6 +25120,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
             return;
         }
 
+        if (L->grp_n && ex_group_click(L, in)) return;     // a heading
         int idx = item_at(L, in->x, in->y);
         if (idx >= 0 && (size_t)idx < g_app.view_count) {
             // FAVORITE star: the badge owns its little box at the top-right
@@ -24481,7 +25145,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
             // drag from there draws a selection box instead of dragging
             // the file - Explorer's rule.
             bool blank = (g_app.view_mode == MODE_DETAILS ||
-                          g_app.view_mode == MODE_LIST) &&
+                          g_app.view_mode == MODE_LIST || ex_compact()) && !ex_tiles() &&
                          !in->ctrl_pressed && !in->shift_pressed &&
                          in->x > row_name_right(L, idx) + SC(8);
             // Multi-selection: Ctrl toggles the row, Shift takes the range
@@ -24578,7 +25242,9 @@ static void handle_mouse(const Layout* L, InputState* in) {
             // range took ~9 notches - "the wheel has to turn a lot").  Five
             // notches now go from the smallest to the biggest icons; the
             // slider and Ctrl +/- still give the fine 10% steps.
-            adjust_zoom(in->wheel * 0.60f);
+            // Explorer style: the size change walks through the views.
+            if (g_exm) ex_view_step(in->wheel);
+            else adjust_zoom(in->wheel * 0.60f);
         } else if (in->y <= SC(TAB_H) && in->x >= L->tabs_x &&
                    in->x <= L->tabs_x + L->tab_area &&
                    L->tab_scroll_max > 0) {
@@ -24596,6 +25262,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
             if (g_side_scroll < 0) g_side_scroll = 0;
         } else {
             int step = mode_is_grid() ? 2 : 6;            // 2x faster
+            if (ex_compact()) step = L->hlist ? 1 : 4;
             g_app.scroll -= in->wheel * step;
             clamp_scroll(L);
         }
@@ -24626,7 +25293,8 @@ static int topbar_hit(int x, int y) {
     if (inside(&L->cap_min, x, y) || inside(&L->cap_max, x, y) ||
         inside(&L->cap_close, x, y) || inside(&L->menu_btn, x, y) ||
         inside(&L->set_btn, x, y) || inside(&L->side_btn, x, y) ||
-        inside(&L->new_tab_btn, x, y))
+        inside(&L->new_tab_btn, x, y) || inside(&L->mode_sw[0], x, y) ||
+        inside(&L->mode_sw[1], x, y))
         return 1;
     for (int i = 0; i < L->tab_drawn; i++)
         if (L->tab_rects[i].w > 0 && inside(&L->tab_rects[i], x, y))
@@ -24972,6 +25640,7 @@ static void handle_input(void) {
     search_pump();                  // finish / progress / retry a folder scan
     update_pump();                  // publish the update worker's status
     paste_pump();                   // background copy: progress / landing
+    ex_zip_pump();
     del_pump();                     // background delete: landing
     drop_pump();                    // files dropped in from Explorer
     folder_watch_pump();            // auto-refresh when the folder changes
@@ -33662,7 +34331,9 @@ static void run_selftest(void) {
                 home, "C:\\", "C:\\Windows", "C:\\Windows\\Fonts",
                 "C:\\Windows\\System32", "C:\\Users", "C:\\PerfLogs",
                 "C:\\Program Files", "C:\\Program Files (x86)",
-                "C:\\ProgramData", "D:\\", "D:\\Osaf", "D:\\Osaf\\Work",
+                "C:\\ProgramData", "C:\\Windows\\Fonts", "C:\\Windows\\INF",
+                "C:\\Windows\\Help", "C:\\Windows\\Media", "C:\\Windows\\Web",
+                "D:\\", "D:\\Osaf", "D:\\Osaf\\Work",
                 "D:\\Osaf\\Work\\C", "D:\\Osaf\\Work\\C\\FPilotClone"
             };
             for (size_t pi = 0;
@@ -37238,6 +37909,9 @@ static void pane_open_in_new_pane(const char* path) {
 
 // The [x] at the right end of a pane's title strip - drawing AND hit
 // testing read this one rect, so they can never drift apart.
+static int pane_title_h(void) {
+    return g_exm && pane_count(g_pane_root) <= 1 ? 0 : SC(24);
+}
 static RectI pane_close_rect(RectI r) {
     return (RectI){r.x + r.w - SC(20), r.y + SC(2), SC(18),
                    PANE_TITLE_H - SC(4)};
@@ -37499,6 +38173,7 @@ static void pane_close_active(void) {
 // rows) are never clobbered with pane-sized values - a pane layout is
 // always "the window layout + this rect's list metrics".
 static void pane_list_metrics(Layout* L, RectI rect) {
+    if (g_exm) L->list_head_h = SC(mode_is_grid() ? 6 : LIST_HEAD_H);
     rect.y += PANE_TITLE_H;               // the pane's title strip sits
     rect.h -= PANE_TITLE_H;               // above its list ...
     rect.h -= SC(STATUS_H);               // ... and its own bottom bar below
@@ -37510,14 +38185,17 @@ static void pane_list_metrics(Layout* L, RectI rect) {
     // overriding the window-wide g_zoom base from compute_layout().  The
     // same g_app.zoom drives row hit-testing (pane_input_build -> here), so
     // clicks and rendering always agree per pane.
-    L->row_h = (int)(SC(ROW_H) * g_app.zoom + 0.5f);
+    L->row_h = (int)(SC(ROW_H) * ROW_Z(g_app.zoom) + 0.5f);
     if (L->row_h < SC(22)) L->row_h = SC(22);
     L->cell_w = (int)(SC(CELL_W) * g_app.zoom + 0.5f);
     if (L->cell_w < SC(48)) L->cell_w = SC(48);
     L->thumb = (int)(SC(THUMB_BOX) * g_app.zoom + 0.5f);
     L->cell_h = L->thumb + SC(62);
     int body_h = rect.h - L->list_head_h;
-    if (mode_is_grid()) {
+    ex_cells(L, rect.w, body_h);
+    if (L->hlist) {
+        // filled by ex_cells
+    } else if (mode_is_grid()) {
         int avail = rect.w - L->scroll_w - L->pad_x * 2;
         L->cols = avail / L->cell_w; if (L->cols < 1) L->cols = 1;
         L->rows_visible = (body_h - L->pad_y * 2) / L->cell_h;
@@ -37529,6 +38207,7 @@ static void pane_list_metrics(Layout* L, RectI rect) {
     L->max_scroll = (rows_needed > (size_t)L->rows_visible)
         ? (int)(rows_needed - (size_t)L->rows_visible) : 0;
     L->has_scroll = (L->max_scroll > 0);
+    rows_needed = ex_group_layout(L, body_h, rows_needed);
     int track_h = body_h;
     L->scroll_track = (RectI){rect.x + rect.w - L->scroll_w,
         rect.y + L->list_head_h, L->scroll_w, track_h};
@@ -37543,6 +38222,7 @@ static void pane_list_metrics(Layout* L, RectI rect) {
     if (L->max_scroll > 0 && travel > 0)
         thumb_y += travel * g_app.scroll / L->max_scroll;
     L->scroll_thumb = (RectI){L->scroll_track.x, thumb_y, L->scroll_w, thumb_h};
+    if (L->hlist) ex_hbar(L, rows_needed);
     col_metrics(L, rect.x, rect.w, rect.y, L->has_scroll ? L->scroll_w : 0);
 }
 
@@ -37652,12 +38332,18 @@ static void render_pane_view(Pane* p, const Layout* win) {
         if (g_app.selected >= 0 && g_app.view_count > 0) {
             int row = mode_is_grid() ? g_app.selected / L.cols
                                      : g_app.selected;
-            if (row < g_app.scroll) g_app.scroll = row;
-            if (row >= g_app.scroll + L.rows_visible)
-                g_app.scroll = row - L.rows_visible + 1;
+            if (L.grp_n) ex_show(&L, g_app.selected);
+            else {
+                if (row < g_app.scroll) g_app.scroll = row;
+                if (row >= g_app.scroll + L.rows_visible)
+                    g_app.scroll = row - L.rows_visible + 1;
+            }
             clamp_scroll(&L);
         }
     }
+
+    if (g_exm && p == g_active_pane && ex_anchor(&L))
+        pane_list_metrics(&L, pane_body_rect(p));    // the scrollbar follows
 
     // ICON PHASE: cheap type icons first so the pane shows real icons
     // quickly. The starvation burst belongs to the pane that navigated
@@ -37668,6 +38354,12 @@ static void render_pane_view(Pane* p, const Layout* win) {
         long first = (long)g_app.scroll * per;
         long last = first + (long)L.rows_visible * per + per;
         if (first < 0) first = 0;
+        if (L.grp_n) {                         // grouped: from the top line on
+            int gy, gl = g_app.scroll, v;
+            while ((v = ex_line(&L, gl, &gy, NULL)) == -1) gl++;
+            first = v < 0 ? 0 : v;
+            last = first + (long)L.rows_visible * per + per;
+        }
         for (long i = first; i < last && (size_t)i < g_app.view_count; i++)
             icon_for_e(&g_app.entries[g_app.view[i]]);
     }
@@ -37693,7 +38385,7 @@ static void render_pane_view(Pane* p, const Layout* win) {
     // ---- pane title strip: [icon  path] .......... [x] - the pane's
     //      identity, its drag handle and its close button, drawn for
     //      every pane in the workspace's existing palette only ----
-    {
+    if (PANE_TITLE_H > 0) {
         RectI tt = pane_body_rect(p);
         bool act = (p == g_active_pane);
         fill(tt.x, tt.y, tt.w, PANE_TITLE_H, act ? P->head : P->panel);
@@ -37748,19 +38440,20 @@ static void render_pane_view(Pane* p, const Layout* win) {
         // Red, so "close this pane" is unmistakable; hovered = a red chip
         // with a white cross (the window close button's colours).
         static const Color PANE_X_RED = {0.93f, 0.33f, 0.30f, 1.0f};
-        Color xc = PANE_X_RED;
+        Color xc = g_exm ? P->dim : PANE_X_RED;
         if (ch) {
             rrect(xr.x, xr.y, xr.w, xr.h, SC(4), CAP_CLOSE_HOV, CAP_CLOSE_HOV, 1.0f);
             xc = (Color){1.0f, 1.0f, 1.0f, 1.0f};
         }
         line(cx, cy, cx + SC(9), cy + SC(9), xc, 1.8f);
         line(cx + SC(9), cy, cx, cy + SC(9), xc, 1.8f);
+        if (g_exm && act) fill(tt.x, tt.y, tt.w, SC(2), P->accent);
         if (maxed) {          // Ctrl+Space: accent edge + "N hidden" badge
             fill(tt.x, tt.y, tt.w, SC(2), P->accent);
             draw_pane_max_badge(tt, in);
         }
     }
-    vline(L.list.x, L.list.y, L.list.y + L.list.h, P->border);
+    if (!g_exm) vline(L.list.x, L.list.y, L.list.y + L.list.h, P->border);
     // While the window is split, the active pane's header is tinted so it
     // is obvious which pane the keyboard / address bar / status bar drive
     // (with one pane the UI is pixel-identical to before).
@@ -37799,10 +38492,12 @@ static void render_pane_view(Pane* p, const Layout* win) {
         text_px(msg, L.list.x + SC(28), L.list.y + L.list_head_h + SC(8),
                 L.text_h, P->dim);
     } else if (mode_is_grid()) {
+        if (L.grp_n) ex_draw_groups(&L, in);
         draw_grid(&L, in);
     } else if (g_app.view_mode == MODE_TREE) {
         draw_tree(&L, in);
     } else {
+        if (L.grp_n) ex_draw_groups(&L, in);
         draw_details(&L, in);
     }
     if (g_mq_on && p == g_mq_pane) draw_marquee(&L);   // selection box
@@ -37819,7 +38514,7 @@ static void render_pane_view(Pane* p, const Layout* win) {
     // ---- focus: the active pane stays at full brightness, every other
     //      pane is dimmed, so it is obvious at a glance which pane the
     //      keyboard, the toolbar and the menus act on (split view only) ----
-    if (total > 1 && p != g_active_pane) {
+    if (total > 1 && p != g_active_pane && !g_exm) {
         RectI b = pane_body_rect(p);
         Color dim = P->bg;
         dim.a = 0.42f;
@@ -38229,6 +38924,7 @@ static void app_run(bool selftest) {
     bool work_wake = false;              // a worker result waits for paint
 #ifdef NOVA_DEMO
     if (!selftest && demo_init()) {
+        if (getenv("NOVA_SHOW_WELCOME")) { g_welcome_open = true; g_welcome_step = -1; }
         // scripted, invisible recording at a steady 30 frames a second
         LARGE_INTEGER qf, t0, tn;
         QueryPerformanceFrequency(&qf);
@@ -38257,8 +38953,16 @@ static void app_run(bool selftest) {
     }
 #endif
 
-    if (selftest && !g_smoke) run_selftest();
-    if (g_bench) {                     // benchmark mode: measure, then out
+    // The test and benchmark code is only in a -DNOVA_TESTS build: nothing
+    // refers to it otherwise, so the compiler leaves all of it out of the
+    // program users get (about a fifth of its size).
+#ifdef NOVA_TESTS
+    const bool tests = true;
+#else
+    const bool tests = false;
+#endif
+    if (tests && selftest && !g_smoke) run_selftest();
+    if (tests && g_bench) {                     // benchmark mode: measure, then out
         if (g_bench_exr) run_bench_exr();
         else if (g_bench_nav) run_bench_nav();
         else if (g_bench_thumbs) run_bench_thumbs();
@@ -38283,7 +38987,7 @@ static void app_run(bool selftest) {
     if (!selftest && !g_bench &&
         ((!g_opt_welcomed && !platform_offscreen_mode()) || getenv("NOVA_SHOW_WELCOME"))) {
         g_welcome_open = true;
-        g_welcome_step = 0;
+        g_welcome_step = -1;              // first: which style?
     }
     while (g_app.running) {
         if (!platform_poll_events()) break;
@@ -38458,11 +39162,16 @@ int main(int argc, char* argv[]) {
     bool selftest = false;
     int update_cli_mode = 0;      // 1 = --update-check, 2 = --update-apply
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--selftest") == 0) selftest = true;
-        else if (strcmp(argv[i], "--smoke") == 0) { selftest = true; g_smoke = true; }
+        if (strcmp(argv[i], "--smoke") == 0) { selftest = true; g_smoke = true; }
+#ifdef NOVA_TESTS
+        else if (strcmp(argv[i], "--selftest") == 0) selftest = true;
         else if (strcmp(argv[i], "--bench") == 0) g_bench = true;
+#else
+        else if (strcmp(argv[i], "--selftest") == 0) { selftest = true; g_smoke = true; }
+#endif
         else if (strcmp(argv[i], "--update-check") == 0) update_cli_mode = 1;
         else if (strcmp(argv[i], "--update-apply") == 0) update_cli_mode = 2;
+#ifdef NOVA_TESTS
         else if (strcmp(argv[i], "--bench-ops") == 0) {
             g_bench = true;
             g_bench_ops = true;
@@ -38487,6 +39196,7 @@ int main(int argc, char* argv[]) {
             snprintf(g_bench_query, sizeof g_bench_query, "%s", argv[i] + 14);
         else if (strncmp(argv[i], "--bench-runs=", 13) == 0)
             g_bench_runs = atoi(argv[i] + 13);
+#endif
         else if (!g_init_path[0] && argv[i][0] && argv[i][0] != '-')
             snprintf(g_init_path, sizeof g_init_path, "%s", argv[i]);
     }

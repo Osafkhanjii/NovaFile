@@ -30,6 +30,17 @@ bool shell_menu_handle_msg(unsigned msg, uintptr_t wp, intptr_t lp,
 // the very sheet Explorer's Alt+Enter opens.  False = the shell refused.
 bool shell_properties(void* hwnd, char** paths, int n);
 
+// The folders of Windows' Quick access, in Explorer's own order: pinned
+// first, then the frequent ones.  Slow (asks the shell): worker thread with
+// its own COM apartment only.  Returns the count.  *gallery = this Windows
+// has the Gallery page (11 23H2+).
+typedef struct {
+    char label[80];
+    char path[1024];        // "This PC" for the computer itself
+    bool pinned;
+} ShellQuick;
+int shell_quick_access(ShellQuick* out, int max, bool* gallery);
+
 // Drag the items out of the app (modal until dropped / cancelled).
 // Returns 0 when nothing was dropped, else 0x100 | DROPEFFECT_*.
 int shell_drag_files(void* hwnd, char** paths, int n);
@@ -77,6 +88,8 @@ void shmsvc_stop(void);
 // Ask for the menu of n items (folder=false) or of a folder background
 // (folder=true, paths[0] = the folder).  Returns a request id (0 = failed).
 int  shmsvc_request(char** paths, int n, bool folder, bool extended);
+// Pin / unpin a folder in Windows' own Quick access (COM thread; blocks).
+bool shell_quick_pin(const char* path, bool pin);
 int  shmsvc_version(int gen);          // 0 pending, 1 top, 2 complete, -1 failed
 int  shmsvc_snapshot(int gen, ShmNode** out, int* n);   // caller frees *out
 void shmsvc_invoke(int gen, unsigned id, int sx, int sy);

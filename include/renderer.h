@@ -104,6 +104,11 @@ void renderer_draw_line(RendererContext* ctx, float x1, float y1, float x2, floa
 void renderer_draw_text(RendererContext* ctx, const char* text, float x, float y, float font_size, Color color);
 float renderer_text_width(RendererContext* ctx, const char* text, float font_size);
 int renderer_text_height(RendererContext* ctx, float font_size);
+// How many BYTES of text fit in max_w pixels.
+int renderer_text_fit(RendererContext* ctx, const char* text, float font_size, int max_w);
+// One glyph of Windows' icon font, centred on (cx, cy).
+void renderer_draw_glyph(RendererContext* ctx, unsigned cp, float cx, float cy,
+                         int px, Color color);
 void renderer_set_scissor(RendererContext* ctx, Rect clip);
 void renderer_reset_scissor(RendererContext* ctx);
 void renderer_begin_batch(RendererContext* ctx);

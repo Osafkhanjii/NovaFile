@@ -15,7 +15,7 @@ A file manager written from scratch in **C** for Windows.
 | External libs  | Only `lib/stb_sprintf.h`                           |
 
 No GUI toolkit, no OpenGL/DirectX, no third-party frameworks - everything
-is in this repository. Output: `build\NovaFile.exe` (~955 KB).
+is in this repository. Output: `build\NovaFile.exe` (~690 KB).
 
 ## Features
 
@@ -371,7 +371,8 @@ GCC ships with Dev-Cpp on this machine; the path is set at the top of
 Test without clicking around:
 
 ```
-build\NovaFile.exe --selftest
+compile.bat tests
+build\NovaFile_tests.exe --selftest
 ```
 
 It exercises every feature and prints `SELFTEST OK` — including two colour-accuracy checks:

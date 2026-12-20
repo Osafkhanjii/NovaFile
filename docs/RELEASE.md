@@ -156,7 +156,7 @@ updates**, the app:
 7. Launches the installer silently (`/SILENT /SUPPRESSMSGBOXES
    /UPDATE`). The installer backs up the current exe as
    `NovaFile.exe.prev`, replaces files, runs the new build's own
-   `--selftest`; on failure it restores the backup and exits non-zero.
+   `--smoke`; on failure it restores the backup and exits non-zero.
    On success (and `/UPDATE`) it relaunches the app. The updater never
    overwrites the running exe itself and never runs a package that
    failed verification.

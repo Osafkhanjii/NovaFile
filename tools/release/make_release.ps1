@@ -84,17 +84,24 @@ if ($fvi.FileVersion -ne $Ver) {
 
 # ---- 3. tests ---------------------------------------------------------
 if (-not $SkipTests) {
-    Write-Host '[2/9] selftest...'
+    Write-Host '[2/9] selftest (test build: same sources + the test code)...'
+    $tc = cmd /c "echo.|`"$Root\compile.bat`" tests" 2>&1
+    $TestExe = Join-Path $Root 'build\NovaFile_tests.exe'
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $TestExe)) { $tc | Write-Host; Fail 'test build failed' }
     $env:NOVA_OFFSCREEN = '1'
     # Shell extensions (cloud clients) may log to stderr while the system
     # menu checks run: that is not a failure - only the exit code and the
     # FAIL lines are.  'Stop' would abort on the first stderr line.
     $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $st = & $Exe --selftest 2>&1 | Out-String
+    $st = & $TestExe --selftest 2>&1 | Out-String
     $rc = $LASTEXITCODE
+    & $Exe --smoke 2>&1 | Out-Null          # what the installer runs
+    $rcSmoke = $LASTEXITCODE
+    Remove-Item -LiteralPath $TestExe, (Join-Path $Root 'build\NovaFile_tests.map') -ErrorAction SilentlyContinue
     $ErrorActionPreference = $eap
     Remove-Item Env:NOVA_OFFSCREEN -ErrorAction SilentlyContinue
     if ($rc -ne 0) { Write-Host $st; Fail "selftest exit=$rc" }
+    if ($rcSmoke -ne 0) { Fail "smoke exit=$rcSmoke" }
     if ($st -match '\[selftest\] FAIL') { Write-Host $st; Fail 'selftest reported FAIL' }
     if ($st -notmatch 'updates:\s+\d+/\d+\s+check\(s\)\s+ok') {
         Write-Host $st; Fail 'selftest updates section missing'

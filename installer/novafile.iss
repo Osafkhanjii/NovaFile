@@ -70,7 +70,9 @@ UninstallDisplayIcon={app}\NovaFile.exe
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
 MinVersion=6.1sp1
-ChangesAssociations=no
+; yes = after an install or update Windows refreshes its icon cache,
+; so the taskbar / Start menu show the current app icon, not an old one.
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

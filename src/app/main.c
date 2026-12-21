@@ -23399,6 +23399,21 @@ static bool sb_drag_tick(InputState* in) {
     return true;                          // the drag owns the mouse
 }
 
+// A drag that starts AND ends in this window is handled by the app itself:
+// the shell's WM_DROPFILES path does not reliably reach the window that
+// started the drag.  The echo of such a drop, if one still arrives, is
+// ignored (same first item, within a moment).
+static void drop_apply(char** v, int n, int dx, int dy);
+static char  g_self_drop_first[1024];
+static DWORD g_self_drop_t = 0;
+static bool self_drop_echo(char** v, int n) {
+    if (!g_self_drop_first[0] || n <= 0) return false;
+    bool echo = GetTickCount() - g_self_drop_t < 3000 &&
+                _stricmp(v[0], g_self_drop_first) == 0;
+    g_self_drop_first[0] = '\0';
+    return echo;
+}
+
 static bool file_drag_tick(InputState* in) {
     if (!g_fdrag_armed) return false;
     if (!in->left_down) {                  // released without dragging
@@ -23429,6 +23444,27 @@ static bool file_drag_tick(InputState* in) {
         if (GetCapture() == (HWND)g_app.hwnd) ReleaseCapture();
         set_status("Dragging %d item%s...", n, n == 1 ? "" : "s");
         int eff = shell_drag_files(g_app.hwnd, ps, n);
+        // Released over our OWN window: drop it here (a folder under the
+        // pointer, or that pane's open folder) - Explorer does the same.
+        POINT cp;
+        HWND hw = (HWND)g_app.hwnd;
+        if (!shell_drag_escaped() && GetCursorPos(&cp)) {
+            HWND under = WindowFromPoint(cp);
+            RECT cr;
+            if (under && GetAncestor(under, GA_ROOT) == hw &&
+                ScreenToClient(hw, &cp) && GetClientRect(hw, &cr) &&
+                cp.x >= cr.left && cp.y >= cr.top &&
+                cp.x < cr.right && cp.y < cr.bottom) {
+                snprintf(g_self_drop_first, sizeof g_self_drop_first, "%s", ps[0]);
+                g_self_drop_t = GetTickCount();
+                platform_discard_dropped();      // an echo already parked
+                set_status("%s", "");
+                drop_apply(ps, n, cp.x, cp.y);
+                folder_watch_poke();
+                sel_paths_free(ps, n);
+                return true;
+            }
+        }
         if (eff) {
             set_status("Dropped %d item%s", n, n == 1 ? "" : "s");
             folder_watch_poke();          // a move removed them from here
@@ -25304,46 +25340,123 @@ static int topbar_hit(int x, int y) {
     return 0;
 }
 
-// Files dragged in from Explorer / the desktop and dropped on the window
-// land in the open folder with Explorer's rule: the SAME drive moves,
-// another drive copies; Ctrl forces a copy, Shift forces a move.
+// The folder a drop at (x, y) lands in, like Explorer: a FOLDER under the
+// pointer - a list row / icon in a pane, or a folder in the side pane -
+// takes the drop; anywhere else it lands in the open folder of the pane
+// under the pointer.  Call after that pane was made active.  Fills `out`
+// (empty = no usable target) and tells whether a folder ITEM was hit.
+static bool g_drop_quiet = false;   // drop_target_at: a non-folder side row
+static bool drop_target_at(int x, int y, char* out, size_t cap) {
+    out[0] = '\0';
+    g_drop_quiet = false;
+    int w = 0, h = 0;
+    platform_window_size(&w, &h);
+    if (w > 0 && h > 0) {
+        Layout L, PL;
+        compute_layout(&L, w, h);
+        g_content = L.list;
+        // 1) a folder in the side pane (only the visible part of the panel)
+        if (L.side_panel.w > 0 && inside(&L.side_panel, x, y)) {
+            for (int i = 0; i < g_side_n; i++) {
+                const SideRow* s = &g_side[i];
+                if (s->kind != SIDE_ITEM || s->is_file || !s->path[0]) continue;
+                if (!inside(&s->rect, x, y)) continue;
+                if (is_this_pc(s->path) || !dir_exists(s->path)) return false;
+                snprintf(out, cap, "%s", s->path);
+                return true;
+            }
+            g_drop_quiet = true;          // side pane, but not on a folder
+            return false;
+        }
+        // 2) a folder row / icon in the pane under the pointer
+        pane_input_build(&PL, &L);
+        int vi = item_at(&PL, x, y);
+        if (vi >= 0 && (size_t)vi < g_app.view_count) {
+            int ei = g_app.view[vi];
+            if (ei >= 0 && (size_t)ei < g_app.count) {
+                const DirEntry* e = &g_app.entries[ei];
+                if (e->is_directory && e->path[0] && !is_this_pc(e->path) &&
+                    dir_exists(e->path)) {
+                    snprintf(out, cap, "%s", e->path);
+                    return true;
+                }
+            }
+        }
+    }
+    // 3) the open folder of the pane
+    if (!is_this_pc(g_app.current_path) && dir_exists(g_app.current_path))
+        snprintf(out, cap, "%s", g_app.current_path);
+    return false;
+}
+
+// Files dragged in from Explorer / the desktop - or from NovaFile itself -
+// and dropped on the window land in the folder under the pointer (see
+// drop_target_at) with Explorer's rule: the SAME drive moves, another drive
+// copies; Ctrl forces a copy, Shift forces a move.
+static void drop_apply(char** v, int n, int dx, int dy);
 static void drop_pump(void) {
     char** v = NULL;
     int dx = 0, dy = 0;
     int n = platform_take_dropped(&v, &dx, &dy);
     if (n <= 0) return;
+    if (!self_drop_echo(v, n)) drop_apply(v, n, dx, dy);
+    for (int i = 0; i < n; i++) free(v[i]);
+    free(v);
+}
+
+// The drop itself (the selftest calls it directly).  Does not free `v`.
+static void drop_apply(char** v, int n, int dx, int dy) {
+    if (!v || n <= 0) return;
     // The drop belongs to the pane UNDER the pointer (a drag from one pane
     // to another), not to whichever pane happened to be active.
     {
         Pane* tp = pane_at_point(g_pane_root, dx, dy);
         if (tp && tp != g_active_pane) activate_pane(tp);
     }
-    // Dropped back onto the folder it came from: nothing to do.
-    bool same = true;
+    char dst[1024];
+    bool on_item = drop_target_at(dx, dy, dst, sizeof dst);
+    // Dropped back onto the folder it came from, or onto one of the
+    // dragged folders itself: nothing to do (Explorer does nothing too).
+    bool same = dst[0] != '\0';
     for (int i = 0; i < n && same; i++) {
         char par[1024];
-        same = parent_path(v[i], par, sizeof par) &&
-               _stricmp(par, g_app.current_path) == 0;
+        same = parent_path(v[i], par, sizeof par) && _stricmp(par, dst) == 0;
     }
-    if (same) {
-        for (int i = 0; i < n; i++) free(v[i]);
-        free(v);
-        return;
+    for (int i = 0; i < n && dst[0] && !same; i++)
+        if (_stricmp(v[i], dst) == 0) same = true;
+    if (same) return;
+    // A folder can never go inside itself (or inside its own sub folder).
+    bool inner = false;
+    for (int i = 0; i < n && dst[0] && !inner; i++) {
+        size_t l = strlen(v[i]);
+        inner = l > 0 && _strnicmp(dst, v[i], l) == 0 &&
+                (dst[l] == '\\' || v[i][l - 1] == '\\');
     }
-    if (is_this_pc(g_app.current_path) || !dir_exists(g_app.current_path)) {
-        set_status("Open a folder first to drop files into it");
+    // The raw $Recycle.Bin folder is Windows' own store: never drop into it.
+    bool bin = false;
+    for (const char* q = dst; *q && !bin; q++)
+        bin = (q == dst || q[-1] == '\\') && _strnicmp(q, "$Recycle.Bin", 12) == 0 &&
+              (q[12] == '\0' || q[12] == '\\');
+    if (!dst[0]) {
+        if (!g_drop_quiet) set_status("Open a folder first to drop files into it");
+    } else if (bin) {
+        set_status("Use Delete to send items to the Recycle Bin");
+    } else if (inner) {
+        set_status("A folder can't be moved into itself");
     } else {
         InputState* in = platform_get_input();
         char dv[MAX_PATH] = "", sv[MAX_PATH] = "";
-        GetVolumePathNameA(g_app.current_path, dv, sizeof dv);
+        GetVolumePathNameA(dst, dv, sizeof dv);
         GetVolumePathNameA(v[0], sv, sizeof sv);
         bool move = dv[0] && _stricmp(dv, sv) == 0;
-        if (in && in->ctrl_pressed) move = false;
-        if (in && in->shift_pressed) move = true;
-        paste_start(v, n, move, g_app.current_path);
+        bool ctrl = (in && in->ctrl_pressed) || (GetKeyState(VK_CONTROL) & 0x8000);
+        bool shift = (in && in->shift_pressed) || (GetKeyState(VK_SHIFT) & 0x8000);
+        if (ctrl) move = false;
+        if (shift) move = true;
+        if (paste_start(v, n, move, dst) && on_item)
+            set_status("%s %d item%s to %s", move ? "Moving" : "Copying", n,
+                       n == 1 ? "" : "s", path_name(dst));
     }
-    for (int i = 0; i < n; i++) free(v[i]);
-    free(v);
 }
 
 // ---- AUTO-REFRESH: watch every open folder like Explorer does ----------
@@ -27842,6 +27955,179 @@ static void st_system_menu(void) {
     fs_delete_one(base, err, sizeof err);
 #undef M_EXP
     printf("[selftest] system menu: %d/%d check(s) %s\n", r - f, r, f ? "FAILED" : "ok");
+}
+
+// ---- drag & drop INTO a folder (Explorer) --------------------------------
+// A file dropped on a FOLDER in the list goes into that folder; a drop on
+// empty space lands in the open folder; a folder dropped on itself does
+// nothing.  Runs in Details, List and Icons (grid) on a temp folder.
+static int st_vi_named(const char* name) {
+    for (size_t i = 0; i < g_app.view_count; i++)
+        if (_stricmp(g_app.entries[g_app.view[i]].name, name) == 0) return (int)i;
+    return -1;
+}
+// A window point over view item `vi` (vi = -1: over EMPTY list space).
+static bool st_point_of(int vi, int* px, int* py) {
+    int w = 0, h = 0;
+    platform_window_size(&w, &h);
+    Layout L, PL;
+    compute_layout(&L, w, h);
+    g_content = L.list;
+    pane_input_build(&PL, &L);
+    int y0 = PL.list.y + PL.list_head_h + 2, y1 = PL.list.y + PL.list.h - PL.status_h - 2;
+    for (int y = (vi < 0 ? y1 : y0); vi < 0 ? y > y0 : y < y1; y += (vi < 0 ? -3 : 3))
+        for (int x = PL.list.x + 6; x < PL.list.x + PL.list.w - 6; x += 7)
+            if (item_at(&PL, x, y) == vi) { *px = x; *py = y; return true; }
+    return false;
+}
+static bool st_exists(const char* p) {
+    return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+}
+static void st_drop_into_folder(void) {
+    int r = 0, f = 0;
+#define D_EXP(cond, what) do { r++; if (!(cond)) { f++; \
+        printf("[selftest] FAIL: drop into folder: %s\n", what); } } while (0)
+    char base[MAX_PATH + 64], err[256];
+    GetTempPathA(MAX_PATH, base);
+    strcat(base, "nova_drop_st");
+    if (dir_exists(base)) fs_delete_one(base, err, sizeof err);
+    CreateDirectoryA(base, NULL);
+    char box[MAX_PATH + 96], fold[MAX_PATH + 96], item[MAX_PATH + 96];
+    char inbox[MAX_PATH + 128], foldin[MAX_PATH + 128];
+    snprintf(box, sizeof box, "%s\\box", base);
+    snprintf(fold, sizeof fold, "%s\\fold", base);
+    snprintf(item, sizeof item, "%s\\item.txt", base);
+    snprintf(inbox, sizeof inbox, "%s\\item.txt", box);
+    snprintf(foldin, sizeof foldin, "%s\\fold", box);
+    CreateDirectoryA(box, NULL);
+    CreateDirectoryA(fold, NULL);
+    FILE* fp = fopen(item, "wb");
+    if (fp) { fputs("drop me", fp); fclose(fp); }
+
+    char keep[1024];
+    snprintf(keep, sizeof keep, "%s", g_app.current_path);
+    int keep_mode = g_app.view_mode;
+    while (pane_count(g_pane_root) > 1) pane_close_active();
+    static const int modes[3] = {MODE_DETAILS, MODE_LIST, MODE_ICONS};
+    static const char* const mname0[3] = {"details", "list", "icons"};
+    static const char* const mname1[3] = {"explorer details", "explorer list", "explorer icons"};
+    bool keep_exm = g_exm;
+    for (int k = 0; k < 6; k++) {
+        int m = k % 3;
+        const char* const* mname = k < 3 ? mname0 : mname1;
+        if (k == 0 || k == 3) { g_exm = (k == 3); ex_apply(g_exm); }
+        char what[128];
+        set_view_mode(modes[m], false);
+        load_dir(base);
+        g_app.scroll = 0;
+        int px = 0, py = 0, ex = 0, ey = 0;
+        int vb = st_vi_named("box");
+        bool hit = vb >= 0 && st_point_of(vb, &px, &py);
+        snprintf(what, sizeof what, "%s: the folder row is found", mname[m]);
+        D_EXP(hit, what);
+        char dst[1024] = "";
+        bool on = hit && drop_target_at(px, py, dst, sizeof dst);
+        snprintf(what, sizeof what, "%s: target = the folder under the pointer", mname[m]);
+        D_EXP(on && _stricmp(dst, box) == 0, what);
+        // 1) a file dropped on the folder goes INTO it
+        char* one[1] = {item};
+        if (hit) drop_apply(one, 1, px, py);
+        snprintf(what, sizeof what, "%s: file dropped on a folder moves into it", mname[m]);
+        D_EXP(!st_exists(item) && st_exists(inbox), what);
+        // 2) dropped on empty space: back into the open folder
+        load_dir(base);
+        g_app.scroll = 0;
+        bool emp = st_point_of(-1, &ex, &ey);
+        snprintf(what, sizeof what, "%s: empty space is found", mname[m]);
+        D_EXP(emp, what);
+        on = emp && drop_target_at(ex, ey, dst, sizeof dst);
+        snprintf(what, sizeof what, "%s: empty space -> the open folder", mname[m]);
+        D_EXP(emp && !on && _stricmp(dst, base) == 0, what);
+        char* back[1] = {inbox};
+        if (emp) drop_apply(back, 1, ex, ey);
+        snprintf(what, sizeof what, "%s: drop on empty space lands in the open folder", mname[m]);
+        D_EXP(st_exists(item) && !st_exists(inbox), what);
+        // 3) a folder dropped on ITSELF: nothing happens
+        load_dir(base);
+        g_app.scroll = 0;
+        int vf = st_vi_named("fold");
+        bool fh = vf >= 0 && st_point_of(vf, &px, &py);
+        char* fo[1] = {fold};
+        if (fh) drop_apply(fo, 1, px, py);
+        snprintf(what, sizeof what, "%s: a folder dropped on itself stays", mname[m]);
+        D_EXP(fh && dir_exists(fold) && !st_exists(foldin), what);
+        // 4) a folder in the side pane is a target too (target only: real
+        //    user folders are never touched by the test)
+        if (m == 0) {
+            int w = 0, h = 0;
+            platform_window_size(&w, &h);
+            Layout L;
+            compute_layout(&L, w, h);
+            int si = -1;
+            for (int i = 0; i < g_side_n && si < 0; i++) {
+                const SideRow* sr = &g_side[i];
+                if (sr->kind == SIDE_ITEM && !sr->is_file && sr->path[0] &&
+                    !is_this_pc(sr->path) && dir_exists(sr->path) &&
+                    sr->rect.y >= L.side_panel.y &&
+                    sr->rect.y + sr->rect.h <= L.side_panel.y + L.side_panel.h)
+                    si = i;
+            }
+            if (si >= 0 && L.side_panel.w > 0) {
+                const SideRow* sr = &g_side[si];
+                int sx = sr->rect.x + sr->rect.w / 2, sy = sr->rect.y + sr->rect.h / 2;
+                on = drop_target_at(sx, sy, dst, sizeof dst);
+                snprintf(what, sizeof what, "%s: a side pane folder takes the drop", mname[m]);
+                D_EXP(on && _stricmp(dst, sr->path) == 0, what);
+            } else {
+                printf("[selftest]   %s: no side pane folder visible (skipped)\n", mname[m]);
+            }
+        }
+    }
+    // 4) a folder dropped on ANOTHER folder moves in (and Ctrl+Z brings it back)
+    set_view_mode(MODE_DETAILS, false);
+    load_dir(base);
+    g_app.scroll = 0;
+    int px = 0, py = 0;
+    int vb = st_vi_named("box");
+    char* fo[1] = {fold};
+    if (vb >= 0 && st_point_of(vb, &px, &py)) drop_apply(fo, 1, px, py);
+    D_EXP(!dir_exists(fold) && dir_exists(foldin), "folder dropped on a folder moves into it");
+    undo_run();
+    D_EXP(dir_exists(fold) && !dir_exists(foldin), "Ctrl+Z moves the folder back");
+    // 5) a folder can never go inside its own sub folder
+    {
+        char* bx[1] = {box};
+        CreateDirectoryA(foldin, NULL);
+        load_dir(box);
+        g_app.scroll = 0;
+        int vi = st_vi_named("fold");
+        if (vi >= 0 && st_point_of(vi, &px, &py)) drop_apply(bx, 1, px, py);
+        char deep[MAX_PATH + 160];
+        snprintf(deep, sizeof deep, "%s\\box", foldin);
+        D_EXP(dir_exists(box) && !dir_exists(deep), "a folder never goes into itself");
+    }
+    // 6) a folder named like the bin is refused as a drop target
+    {
+        char rb[MAX_PATH + 128], rbin[MAX_PATH + 160];
+        snprintf(rb, sizeof rb, "%s\\$Recycle.Bin", base);
+        snprintf(rbin, sizeof rbin, "%s\\item.txt", rb);
+        CreateDirectoryA(rb, NULL);
+        set_view_mode(MODE_DETAILS, false);
+        load_dir(base);
+        g_app.scroll = 0;
+        int vi = st_vi_named("$Recycle.Bin");
+        char* it[1] = {item};
+        if (vi >= 0 && st_point_of(vi, &px, &py)) drop_apply(it, 1, px, py);
+        D_EXP(vi >= 0 && st_exists(item) && !st_exists(rbin),
+              "nothing is dropped into $Recycle.Bin");
+    }
+    g_exm = keep_exm;
+    ex_apply(g_exm);
+    set_view_mode(keep_mode, false);
+    load_dir(keep[0] ? keep : platform_get_home_directory());
+    fs_delete_one(base, err, sizeof err);
+#undef D_EXP
+    printf("[selftest] drop into folder: %d/%d check(s) %s\n", r - f, r, f ? "FAILED" : "ok");
 }
 
 static void run_selftest(void) {
@@ -36562,6 +36848,7 @@ static void run_selftest(void) {
 
     st_explorer_parity();
     st_system_menu();
+    st_drop_into_folder();
     if (g_st_failures == 0) printf("[selftest] all features OK\n");
 }
 #undef printf

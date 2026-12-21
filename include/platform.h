@@ -144,6 +144,7 @@ bool platform_window_minimized(void);
 // Returns the count; *out = malloc'd array of malloc'd paths (caller frees).
 // (*x, *y) = the client point of the drop (may be NULL).
 int  platform_take_dropped(char*** out, int* x, int* y);
+void platform_discard_dropped(void);   // forget a parked drop
 
 // ---- Custom title bar (the client area IS the whole window) -------------
 // There is no OS caption: WM_NCHITTEST asks the app what a client point

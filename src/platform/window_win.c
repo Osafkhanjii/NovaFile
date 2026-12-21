@@ -766,6 +766,11 @@ bool platform_window_minimized(void) {
 
 // Files dropped on the window since the last call: returns the count and
 // a malloc'd array of malloc'd paths (caller frees both), or 0.
+void platform_discard_dropped(void) {
+    if (g_drop_pending) DragFinish(g_drop_pending);
+    g_drop_pending = NULL;
+}
+
 int platform_take_dropped(char*** out, int* x, int* y) {
     if (out) *out = NULL;
     if (!g_drop_pending) return 0;

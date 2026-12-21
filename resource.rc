@@ -1,5 +1,5 @@
 // NovaFile app icon + version resource.
-// Icon: the wave logo from Icon.png, converted by build/icon_from_png.ps1
+// Icon: the blue folder + spark logo, made by tools/icon/make_folder_icon.py
 // (see BUILDING.txt, APP ICON).  Embedded by windres in compile.bat /
 // Makefile; icon resource id 1 is loaded as the window class icon in
 // src/platform/window_win.c.  The VERSIONINFO block below is the single

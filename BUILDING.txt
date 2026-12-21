@@ -26,10 +26,12 @@ The result is always:
 
 APP ICON
 --------
-The exe carries the NovaFile wave logo.  The source art is Icon.png at
-the top of this folder (square, with its own transparent background);
+The exe carries the NovaFile logo: a blue folder with a white spark.
+NovaFile.ico (16-256 px, each size drawn on its own so small sizes stay
+sharp), Icon.png and NovaFile_logo.png are all made by
+tools\icon\make_folder_icon.py (Python + Pillow, run inside tools\icon).
 resource.rc + NovaFile.ico are what windres embeds, in both build
-options.  To rebuild the icon from Icon.png, run from a shell:
+options.  The older converter still works from Icon.png:
 
   powershell -NoProfile -ExecutionPolicy Bypass -File build\icon_from_png.ps1
 

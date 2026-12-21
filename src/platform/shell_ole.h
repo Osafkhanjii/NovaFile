@@ -44,6 +44,9 @@ int shell_quick_access(ShellQuick* out, int max, bool* gallery);
 // Drag the items out of the app (modal until dropped / cancelled).
 // Returns 0 when nothing was dropped, else 0x100 | DROPEFFECT_*.
 int shell_drag_files(void* hwnd, char** paths, int n);
+// True when the last shell_drag_files ended by Esc (a real cancel), not by
+// releasing the button - a release over no target also reports "nothing".
+int shell_drag_escaped(void);
 
 // ---- the shell menu as DATA (the app draws it in its own style) ----
 typedef struct ShellMenu ShellMenu;

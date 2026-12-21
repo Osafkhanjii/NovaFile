@@ -253,10 +253,12 @@ static ULONG STDMETHODCALLTYPE ds_release(IDropSource* This) {
     LONG r = InterlockedDecrement(&((NovaDropSource*)This)->ref);
     return (ULONG)(r < 0 ? 0 : r);          // lives on the caller's stack
 }
+static int g_ds_escaped = 0;
+int shell_drag_escaped(void) { return g_ds_escaped; }
 static HRESULT STDMETHODCALLTYPE ds_continue(IDropSource* This, BOOL esc,
                                              DWORD keys) {
     (void)This;
-    if (esc) return DRAGDROP_S_CANCEL;
+    if (esc) { g_ds_escaped = 1; return DRAGDROP_S_CANCEL; }
     if (!(keys & MK_LBUTTON)) return DRAGDROP_S_DROP;
     return S_OK;
 }
@@ -305,6 +307,7 @@ bool shell_properties(void* hwnd, char** paths, int n) {
 }
 
 int shell_drag_files(void* hwnd, char** paths, int n) {
+    g_ds_escaped = 0;
     if (!paths || n <= 0) return 0;
     if (n > 4096) n = 4096;
     PIDLIST_ABSOLUTE* abs = (PIDLIST_ABSOLUTE*)calloc((size_t)n, sizeof *abs);

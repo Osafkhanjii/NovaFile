@@ -31,7 +31,7 @@ static bool ex_icon(int cmd, int x, int y, int s, Color c) {
     case CTX_CMD_PASTE: case CTX_CMD_PASTE_SHORTCUT:     g = 0xE77F; break;
     case CTX_CMD_RENAME: case CTX_CMD_TAB_RENAME:        g = 0xE8AC; break;
     case CTX_CMD_DELETE:                                 g = 0xE74D; break;
-    case CTX_CMD_BOOKMARK:                               g = 0xE718; break;
+    case CTX_CMD_BOOKMARK: case CTX_CMD_SIDE_PIN:        g = 0xE718; break;
     case CTX_CMD_EX_STAR: case CTX_CMD_SIDE_STAR:        g = 0xE734; break;
     case CTX_CMD_PROPERTIES:                             g = 0xE90F; break;
     case CTX_CMD_SHELL_MENU:                             g = 0xE712; break;
@@ -46,6 +46,8 @@ static bool ex_icon(int cmd, int x, int y, int s, Color c) {
     case CTX_CMD_VIEW_MEDIUM: case CTX_CMD_VIEW_SMALL:   g = 0xE80A; break;
     case CTX_CMD_VIEW_LIST:                              g = 0xEA37; break;
     case CTX_CMD_EX_TILES:                               g = 0xE8A9; break;
+    case CTX_CMD_BIN_RESTORE:                            g = 0xE7A7; break;
+    case CTX_CMD_BIN_EMPTY:                              g = 0xE74D; break;
     case CTX_CMD_EX_MAXPANE:                             g = 0xE740; break;
     case CTX_CMD_EX_CLOSEPANE: case CTX_CMD_TAB_CLOSE:   g = 0xE711; break;
     case CTX_CMD_EX_NEWWIN: case CTX_CMD_TAB_DUP_WIN:    g = 0xE78B; break;
@@ -88,7 +90,6 @@ static const Palette* ex_palette(void) {
     bool dark = g_ex_theme == 1 || (g_ex_theme == 0 && ex_windows_dark());
     return dark ? &PAL_EX_DARK : &PAL_EX_LIGHT;
 }
-static void ex_qa_pump(void);
 static void ex_theme_tick(void) {          // Windows theme changed meanwhile?
     ex_qa_pump();
     static DWORD last = 0;
@@ -226,11 +227,13 @@ static void ex_draw_tabs(const Layout* L, const InputState* in) {
 // ---- command bar ----
 static bool ex_enabled(int i) {
     switch (i) {
-    case EXB_COPY: return g_sel_n > 0;
-    case EXB_CUT: case EXB_DELETE: return g_sel_n > 0 && !sel_lock();
+    case EXB_COPY: return g_sel_n > 0 && !is_bin(g_app.current_path) &&
+                          !is_net(g_app.current_path);
+    case EXB_DELETE: if (is_bin(g_app.current_path)) return g_sel_n > 0;   // fall through
+    case EXB_CUT: return g_sel_n > 0 && !sel_lock();
     case EXB_RENAME: return g_sel_n == 1 && !sel_lock();
-    case EXB_PASTE: return !is_this_pc(g_app.current_path) && clip_can_paste();
-    case EXB_NEW: return !is_this_pc(g_app.current_path);
+    case EXB_PASTE: return !no_create(g_app.current_path) && clip_can_paste();
+    case EXB_NEW: return !no_create(g_app.current_path);
     default: return true;
     }
 }
@@ -426,8 +429,6 @@ static void ex_zip_pump(void) {                        // UI thread, every frame
     set_status("Created %s", file_name_of(g_zip->out));
 }
 
-static bool ex_pinned(const char* p);
-static void ex_pin(const char* p);
 
 static void ex_run(int cmd, const DirEntry* e) {
     switch (cmd) {
@@ -572,6 +573,24 @@ static void ex_pin(const char* p) {
     snprintf(g_qa_job_path, sizeof g_qa_job_path, "%s", p);
     g_qa_asked = false;
     ex_qa_ask();
+    // shown at once; Windows' own answer replaces it a moment later
+    for (int i = 0; on && i < g_qa_n; i++)
+        if (_stricmp(g_qa[i].path, p) == 0) {
+            memmove(&g_qa[i], &g_qa[i + 1], sizeof g_qa[0] * (size_t)(g_qa_n - i - 1));
+            g_qa_n--;
+            break;
+        }
+    if (!on && g_qa_n >= 0 && g_qa_n < QA_MAX) {
+        int at = 0;
+        while (at < g_qa_n && g_qa[at].pinned) at++;
+        memmove(&g_qa[at + 1], &g_qa[at], sizeof g_qa[0] * (size_t)(g_qa_n - at));
+        memset(&g_qa[at], 0, sizeof g_qa[0]);
+        snprintf(g_qa[at].label, sizeof g_qa[at].label, "%s", path_name(p));
+        snprintf(g_qa[at].path, sizeof g_qa[at].path, "%s", p);
+        g_qa[at].pinned = true;
+        g_qa_n++;
+    }
+    build_sidebar();
 }
 
 // Rows opened / closed with their chevron.  This PC starts open, the rest
@@ -639,18 +658,9 @@ static void ex_side_drive(const char* label, const char* root) {
     ex_side_row(lb, root, 1, true, false);
 }
 
-static void ex_build_sidebar(void) {
-    const char* home = platform_get_home_directory();
-    bool demo = false;
-#ifdef NOVA_DEMO
-    if (getenv("NOVA_DEMO_HOME")) { home = getenv("NOVA_DEMO_HOME"); demo = true; }
-#endif
-    if (!demo) ex_qa_ask();
-    side_add(SIDE_ITEM, "Home", home, false);
-    if (g_qa_gallery || demo) ex_side_page("Gallery", EX_GALLERY);
-    const char* od = demo ? NULL : getenv("OneDrive");
-    if (od && od[0] && dir_exists(od)) ex_side_row("OneDrive", od, 0, true, false);
-    side_add(SIDE_SPACER, "-", NULL, false);
+// What is pinned: in Windows, then in NovaFile alone.
+static void ex_quick_rows(const char* home, bool demo) {
+    int from = g_side_n;
     if (g_qa_n > 0 && !demo) {
         for (int i = 0; i < g_qa_n; i++)
             if (g_qa[i].pinned) ex_side_row(g_qa[i].label, g_qa[i].path, 0, false, true);
@@ -666,14 +676,29 @@ static void ex_build_sidebar(void) {
     int first = g_side_n;
     for (int i = 0; i < g_bookmark_n; i++) {            // pinned in NovaFile
         bool dup = false;
-        for (int k = 0; k < first && !dup; k++)
+        for (int k = from; k < first && !dup; k++)
             dup = _stricmp(g_side[k].path, g_bookmarks[i]) == 0;
         if (dup) continue;
         int at = g_side_n;
         side_add(SIDE_ITEM, g_bookmark_labels[i], g_bookmarks[i],
-                 !dir_exists(g_bookmarks[i]) && !is_this_pc(g_bookmarks[i]));
+                 !place_ok(g_bookmarks[i]));
         if (at < g_side_n) g_side[at].pinned = 1;
     }
+}
+
+static void ex_build_sidebar(void) {
+    const char* home = platform_get_home_directory();
+    bool demo = false;
+#ifdef NOVA_DEMO
+    if (getenv("NOVA_DEMO_HOME")) { home = getenv("NOVA_DEMO_HOME"); demo = true; }
+#endif
+    if (!demo) ex_qa_ask();
+    side_add(SIDE_ITEM, "Home", home, false);
+    if (g_qa_gallery || demo) ex_side_page("Gallery", EX_GALLERY);
+    const char* od = demo ? NULL : getenv("OneDrive");
+    if (od && od[0] && dir_exists(od)) ex_side_row("OneDrive", od, 0, true, false);
+    side_add(SIDE_SPACER, "-", NULL, false);
+    ex_quick_rows(home, demo);
     for (int i = 0; i < g_qa_n && !demo; i++)           // frequent, not pinned
         if (!g_qa[i].pinned && bookmark_find(g_qa[i].path) < 0)
             ex_side_row(g_qa[i].label, g_qa[i].path, 0, false, false);
@@ -728,12 +753,174 @@ static bool ex_side_click(int row, const InputState* in) {
         navigate(p, true);
         return true;
     }
-    if (_stricmp(s->path, EX_NETWORK) == 0) {          // Windows lists it
-        ShellExecuteA(g_app.hwnd, "open", "explorer.exe", "shell:NetworkPlacesFolder",
-                      NULL, SW_SHOWNORMAL);
+    if (_stricmp(s->path, EX_NETWORK) == 0) {          // our own list (places.c)
+        navigate(NET_PATH, true);
         return true;
     }
     return false;
+}
+
+// ---- address row: commands, like the real one ----
+// "cmd", "notepad a.txt", "%appdata%", "shell:startup", "ms-settings:",
+// "www.site.com", "Downloads": Enter runs it in the open folder.
+static struct { bool on, ran; char file[1100], args[1100], dir[1024]; } g_ex_run;   // selftest
+
+static bool ex_start(const char* file, const char* args) {
+    const char* cwd = g_app.current_path;
+    if (!cwd[0] || no_create(cwd) || !dir_exists(cwd)) cwd = platform_get_home_directory();
+    char push[1100];
+    if (is_unc(cwd) && !args[0] && _stricmp(path_name(file), "cmd.exe") == 0) {
+        // cmd cannot start in a network folder: give that folder a letter
+        snprintf(push, sizeof push, "/k pushd \"%s\"", cwd);
+        args = push;
+    }
+    if (g_ex_run.on) {
+        g_ex_run.ran = true;
+        snprintf(g_ex_run.file, sizeof g_ex_run.file, "%s", file);
+        snprintf(g_ex_run.args, sizeof g_ex_run.args, "%s", args);
+        snprintf(g_ex_run.dir, sizeof g_ex_run.dir, "%s", cwd);
+        return true;
+    }
+    SHELLEXECUTEINFOA sei;
+    memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    sei.hwnd = (HWND)g_app.hwnd;
+    sei.lpFile = file;
+    sei.lpParameters = args[0] ? args : NULL;
+    sei.lpDirectory = cwd;
+    sei.nShow = g_st_running ? SW_HIDE : SW_SHOWNORMAL;
+    if (ShellExecuteExA(&sei)) return true;
+    return GetLastError() == ERROR_CANCELLED;          // "No" to Windows' question
+}
+static bool ex_is_file(const char* p) {
+    DWORD a = GetFileAttributesA(p);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+// The program or file a typed name means; false = Windows may still know it.
+static bool ex_find(const char* name, char* out, size_t cap) {
+    if (name[0] == '\\' || (name[0] && name[1] == ':')) {
+        snprintf(out, cap, "%s", name);
+        return ex_is_file(out);
+    }
+    // programs of Windows come first: a "cmd.exe" lying in a download
+    // folder must never be started in place of the real one
+    static const char* const ext[] = {".exe", ".com", ".bat", ".cmd", ".msc", ".cpl"};
+    static char env[32768];
+    DWORD n = GetEnvironmentVariableA("PATH", env, sizeof env);
+    if (n && n < sizeof env && !strpbrk(name, "\\/"))
+        for (int i = 0; i < 6; i++) {
+            n = SearchPathA(env, name, ext[i], (DWORD)cap, out, NULL);
+            if (n && n < cap && ex_is_file(out)) return true;
+        }
+    if (!g_app.current_path[0] || is_this_pc(g_app.current_path) || is_virt(g_app.current_path))
+        return false;
+    path_join(g_app.current_path, name, out, cap);     // a file of this folder
+    return ex_is_file(out);
+}
+// Open a folder Windows knows by name ("shell:startup").
+static bool ex_open_known(const char* nm) {
+    wchar_t w[600];
+    char p[MAX_PATH] = "";
+    void* pidl = NULL;
+    if (MultiByteToWideChar(CP_ACP, 0, nm, -1, w, 600) <= 0 ||
+        SHParseDisplayName(w, NULL, &pidl, 0, NULL) < 0 || !pidl) return false;
+    bool ok = SHGetPathFromIDListA(pidl, p) && p[0] && dir_exists(p);
+    CoTaskMemFree(pidl);
+    if (!ok) return false;
+    blur_fields();
+    navigate(p, true);
+    return true;
+}
+// Enter in the address row.  True = done (or its message is shown); false =
+// a plain path, for commit_address() to open.
+static bool ex_addr_run(const char* typed) {
+    char t[1024], x[1100], f[1100];
+    snprintf(t, sizeof t, "%s", typed);
+    if (strchr(t, '%')) {                              // %appdata%, %temp%\x
+        DWORD n = ExpandEnvironmentStringsA(typed, x, sizeof x);
+        if (n && n <= sizeof t) snprintf(t, sizeof t, "%s", x);
+    }
+    size_t n = strlen(t);
+    if (n > 2 && t[0] == '"' && strchr(t + 1, '"') == t + n - 1) {   // "a path"
+        memmove(t, t + 1, n);
+        t[n - 2] = '\0';
+        n -= 2;
+    }
+    if (is_this_pc(t) || is_virt(t)) return false;
+    bool abs = t[0] == '\\' || t[0] == '/' || t[1] == ':';
+    if (abs && dir_exists(t)) {
+        if (strcmp(t, typed) == 0) return false;
+        for (char* c = t; *c; c++) if (*c == '/') *c = '\\';
+        blur_fields();
+        navigate(t, true);
+        return true;
+    }
+    if (!abs && t[0] != '"' && !no_create(g_app.current_path)) {     // a folder in here
+        path_join(g_app.current_path, t, x, sizeof x);
+        for (char* c = x; *c; c++) if (*c == '/') *c = '\\';
+        if (!strchr(t, ':') && dir_exists(x)) {
+            GetFullPathNameA(x, sizeof f, f, NULL);
+            blur_fields();
+            navigate(f, true);
+            return true;
+        }
+    }
+    static const char* const known[][2] = {
+        {"Desktop", "shell:Desktop"}, {"Downloads", "shell:Downloads"},
+        {"Documents", "shell:Personal"}, {"Pictures", "shell:My Pictures"},
+        {"Music", "shell:My Music"}, {"Videos", "shell:My Video"},
+        {"Control Panel", "shell:ControlPanelFolder"}};
+    for (int i = 0; i < 7; i++)
+        if (_stricmp(t, known[i][0]) == 0) snprintf(t, sizeof t, "%s", known[i][1]);
+    const char* own = _stricmp(t, "shell:RecycleBinFolder") == 0 ? BIN_PATH
+                    : _stricmp(t, "shell:NetworkPlacesFolder") == 0 ? NET_PATH
+                    : _stricmp(t, "shell:MyComputerFolder") == 0 ? THIS_PC : NULL;
+    if (own) { blur_fields(); navigate(own, true); return true; }
+    bool shell = _strnicmp(t, "shell:", 6) == 0 || strncmp(t, "::{", 3) == 0;
+    if (shell && ex_open_known(t)) return true;
+
+    const char* args = "";
+    char word[1100];
+    snprintf(word, sizeof word, "%s", t);
+    size_t sch = strspn(t, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.");
+    bool link = sch > 1 && t[sch] == ':';              // https:, mailto:, ms-settings:
+    bool found = true;
+    if (_strnicmp(t, "www.", 4) == 0 && !strchr(t, ' ')) {
+        snprintf(f, sizeof f, "https://%s", t);
+    } else if (link || shell) {
+        snprintf(f, sizeof f, "%s", t);
+    } else if (t[0] == '"') {                          // "C:\a b\c.exe" -x
+        char* q = strchr(word + 1, '"');
+        if (q) { *q = '\0'; args = t + (q - word) + 1; }
+        memmove(word, word + 1, strlen(word));
+        found = ex_find(word, f, sizeof f);
+    } else {                                           // longest name first is
+        found = ex_find(word, f, sizeof f);            // a file with spaces
+        for (size_t i = 0; !found && t[i]; i++) {
+            if (t[i] != ' ' || i == 0) continue;
+            snprintf(word, sizeof word, "%.*s", (int)i, t);
+            if ((found = ex_find(word, f, sizeof f))) args = t + i;
+        }
+        if (!found) {                                  // "chrome x": first word
+            size_t i = strcspn(t, " ");
+            snprintf(word, sizeof word, "%.*s", (int)i, t);
+            args = t + i;
+        }
+    }
+    while (*args == ' ') args++;
+    if (!found) snprintf(f, sizeof f, "%s", word);     // Windows' own list (chrome)
+    if (!found && (abs || strpbrk(word, "\\/"))) {
+        set_status("Path not found: %s", t);
+        return true;
+    }
+    if (!f[0] || !ex_start(f, args)) {
+        set_status("Windows cannot find \"%s\". Check the name and try again.", t);
+        return true;                                   // still there to correct
+    }
+    blur_fields();
+    set_status("Opened: %s", typed);
+    return true;
 }
 
 static void ex_draw_sidebar(const Layout* L, const InputState* in) {
@@ -753,7 +940,8 @@ static void ex_draw_sidebar(const Layout* L, const InputState* in) {
             hline(r->x + SC(6), r->x + r->w - SC(6), r->y + r->h / 2, P->border);
             continue;
         }
-        bool act = !marked && !s->is_file && _stricmp(s->path, g_app.current_path) == 0;
+        bool act = !marked && (s->is_file ? is_net(g_app.current_path) && !strcmp(s->path, EX_NETWORK)
+                                          : _stricmp(s->path, g_app.current_path) == 0);
         marked |= act;                     // the first match only, as Windows
         bool hov = over && inside(r, in->x, in->y);
         if (act)
@@ -851,17 +1039,18 @@ static bool ex_path_is(const char* a, size_t n, const char* b) {
     return n > 0 && strlen(b) == n && _strnicmp(a, b, n) == 0;
 }
 static bool ex_groupable_n(const char* p, size_t n) {
-    if (!g_exm || !n) return false;
-    if (g_exg_dl && ex_path_is(p, n, ex_downloads())) return true;
+    if (!n) return false;
+    if (g_exg_dl && ex_path_is(p, n, ex_downloads())) return true;   // both styles
+    if (!g_exm) return false;
     for (int i = 0; i < g_exg_n; i++)
         if (ex_path_is(p, n, g_exg_path[i])) return true;
     return false;
 }
+static bool ex_is_downloads(const char* p) { return ex_path_is(p, strlen(p), ex_downloads()); }
 static bool ex_groupable(const char* path) { return ex_groupable_n(path, strlen(path)); }
 
 // A listing about to be sorted: is it the content of a grouped folder?
 static bool ex_sort_grouped(const DirEntry* a, size_t n) {
-    if (!g_exm) return false;
     for (int k = 0; k < 2; k++) {
         const char* p = a[k ? n - 1 : 0].path;
         const char* s = strrchr(p, '\\');
@@ -1024,9 +1213,9 @@ static int ex_group_of(const DirEntry* e) {            // its heading
     return GetDriveTypeA(e->path) == DRIVE_REMOTE ? 9 : 8;
 }
 static bool ex_grouped_now(void) {
-    return g_exm && g_app.view_count > 0 && g_app.view && g_app.view_mode != MODE_TREE &&
+    return g_app.view_count > 0 && g_app.view && g_app.view_mode != MODE_TREE &&
            !g_app.search_buf[0] && !g_res_show_path &&
-           (is_this_pc(g_app.current_path) || ex_groupable(g_app.current_path));
+           ((g_exm && is_this_pc(g_app.current_path)) || ex_groupable(g_app.current_path));
 }
 static size_t ex_group_layout(Layout* L, int body_h, size_t rows) {
     L->grp_n = 0;
@@ -1259,6 +1448,7 @@ static void ex_draw_tiles(const Layout* L, const InputState* in) {
         if (ic) DrawIconEx((HDC)renderer_paint_dc(g_app.renderer), r.x + SC(4), iy,
                            ic, s, s, 0, NULL, DI_NORMAL);
         else draw_item_icon(e, r.x + SC(4), iy, s, s);
+        if (!ic) hp_note(e, r.x + SC(4), s, iy, s, in);    // hover preview
         HICON ov = ic ? g_tile_ov[(e->path[0] & ~32) - 'A'] : NULL;
         int os = s * 2 / 3;                            // small, in the corner
         if (ov) DrawIconEx((HDC)renderer_paint_dc(g_app.renderer), r.x + SC(4), iy + s - os,
@@ -1367,6 +1557,7 @@ static void ex_draw_compact(const Layout* L, const InputState* in) {
                       sel ? P->selected : P->row_hover, COLOR_BLACK, 0.0f);
             int s = L->thumb, iy = b.y + (b.h - s) / 2;
             draw_item_icon(e, b.x + SC(5), iy, s, s);
+            hp_note(e, b.x + SC(5), s, iy, s, in);          // hover preview
             bool cut = clip_cut_path(e->path);
             if (cut) fill(b.x + SC(5), iy, s, s, (Color){0, 0, 0, 0.45f});
             char nm[512];
@@ -1378,29 +1569,53 @@ static void ex_draw_compact(const Layout* L, const InputState* in) {
                            search_hl_active() ? g_search_case : false);
             else
                 text_px(nm, b.x + SC(26), ty, L->text_h, cut ? P->dim : P->text);
+            ren_note(vi, b.x + SC(26), b.y + b.h / 2, L->text_h,
+                     (int)measure_px(nm, L->text_h) + SC(12),
+                     b.w - SC(26), false);        // stays in its own column
         }
     }
 }
 
 // -- Ctrl+wheel: the size walks through the views, like Windows ---------
-static const struct { int mode; float zoom; const char* name; } EX_VIEW[8] = {
+typedef struct { int mode; float zoom; const char* name; } ViewStage;
+static const ViewStage EX_VIEW[8] = {
     {MODE_DETAILS, 0.60f, "Details"},      {MODE_LIST, 0.60f, "List"},
     {MODE_ICONS, 0.45f, "Small icons"},    {MODE_ICONS, 0.60f, "Medium icons"},
     {MODE_ICONS, 1.20f, "Large icons"},    {MODE_ICONS, 1.80f, "Large icons"},
     {MODE_ICONS, 2.40f, "Extra large icons"}, {MODE_XL, 3.00f, "Extra large icons"}};
+// The NovaFile style walks the same way, in finer stages.
+static const ViewStage NV_VIEW[9] = {
+    {MODE_DETAILS, 0.60f, "Details"},      {MODE_LIST, 0.60f, "List"},
+    {MODE_LIST, 1.50f, "Large list"},      {MODE_ICONS, 0.60f, "Small icons"},
+    {MODE_ICONS, 1.05f, "Medium icons"},   {MODE_ICONS, 1.50f, "Medium icons"},
+    {MODE_ICONS, 1.95f, "Large icons"},    {MODE_ICONS, 2.40f, "Large icons"},
+    {MODE_XL, 3.00f, "XL icons"}};
 static int  g_ex_top_vi = 0;                           // first item on screen
 static bool g_ex_sel_seen = false, g_ex_hold = false;
 
 static int ex_view_now(void) {
     if (ex_tiles()) return -1;
     if (g_app.view_mode == MODE_DETAILS || g_app.view_mode == MODE_TREE) return 0;
-    if (g_app.view_mode == MODE_LIST) return 1;
-    int lv = 2;
-    while (lv < 7 && g_zoom_target > EX_VIEW[lv].zoom + 0.07f) lv++;
+    if (g_app.view_mode == MODE_LIST) return !g_exm && g_zoom_target > 1.0f ? 2 : 1;
+    const ViewStage* v = g_exm ? EX_VIEW : NV_VIEW;
+    int lv = g_exm ? 2 : 3, top = g_exm ? 7 : 8;
+    while (lv < top && g_zoom_target > v[lv].zoom + 0.07f) lv++;
     return lv;
 }
+// Another view at once: same rows, same selection, same place in the list.
+static void ex_view_put(int mode, float zoom) {
+    g_zoom = g_zoom_target = g_app.zoom = quantize_zoom(zoom);
+    if ((g_app.view_mode == MODE_TREE) != (mode == MODE_TREE)) {
+        set_view_mode(mode, false);                    // builds / drops the tree's rows
+        return;
+    }
+    g_app.view_mode = mode;
+    g_app.view_menu_open = false;
+    g_icon_starved = true;
+    g_ex_hold = true;
+}
 static void ex_view_level(int lv) {
-    if (is_this_pc(g_app.current_path) && (lv < 0) == g_ex_pc_plain) {
+    if (g_exm && is_this_pc(g_app.current_path) && (lv < 0) == g_ex_pc_plain) {
         g_ex_pc_plain = lv >= 0;                       // into / out of Tiles
         g_app.view_menu_open = false;
         g_icon_starved = true;
@@ -1410,19 +1625,55 @@ static void ex_view_level(int lv) {
     }
     if (lv < 0 && ex_tiles()) return;
     if (lv < 0) lv = 0;
-    if (lv > 7) lv = 7;
-    set_status("%s", EX_VIEW[lv].name);
-    if (g_app.view_mode == EX_VIEW[lv].mode && g_zoom_target == quantize_zoom(EX_VIEW[lv].zoom))
-        return;
-    g_zoom = g_zoom_target = g_app.zoom = quantize_zoom(EX_VIEW[lv].zoom);
-    if (g_app.view_mode == MODE_TREE) {
-        set_view_mode(EX_VIEW[lv].mode, false);        // drops the tree's rows
+    if (lv > (g_exm ? 7 : 8)) lv = g_exm ? 7 : 8;
+    const ViewStage* v = (g_exm ? EX_VIEW : NV_VIEW) + lv;
+    if (!g_exm) g_zoom_pop_until = tick_in(1700);      // the slider shows where we are
+    if (g_app.view_mode != v->mode || g_zoom_target != quantize_zoom(v->zoom))
+        ex_view_put(v->mode, v->zoom);
+    set_status("%s", v->name);
+}
+// Alt+1 again and again: the next view (File Explorer style has no Tree).
+static void nv_view_next(void) {
+    if (ex_tiles()) { ex_view_level(0); return; }      // This PC: out of Tiles
+    int m = (g_app.view_mode + 1) % VIEW_MENU_MAX;
+    if (g_exm && m == MODE_TREE) m = MODE_ICONS;
+    ex_view_put(m, m == MODE_XL ? 3.00f : 0.60f);
+    set_status("%s view", MODE_NAMES[m]);
+}
+// The slider: Details and List at the bottom, the icon sizes above them.
+static void nv_slider(const Layout* L, int y) {
+    const RectI* tr = &L->zoom_pop_track;
+    int span = tr->h - SC(12), up = tr->y + tr->h - SC(6) - y;
+    float t = span > 0 ? (float)up / (float)span : 0.0f;
+    float was = g_zoom_target;
+    int vm = g_app.view_mode;
+    if (t < ZOOM_LISTS) {
+        int lv = t < ZOOM_LISTS * 0.25f ? 0 : t < ZOOM_LISTS * 0.65f ? 1 : 2;
+        if (ex_view_now() != lv) ex_view_level(lv);
+        g_zoom_pop_until = tick_in(1700);
         return;
     }
-    g_app.view_mode = EX_VIEW[lv].mode;                // same rows, same selection
-    g_app.view_menu_open = false;
-    g_icon_starved = true;
-    g_ex_hold = true;
+    float z = zoom_at_y(L, y);
+    int m = z >= ZOOM_MAX ? MODE_XL : MODE_ICONS;
+    if (g_app.view_mode == MODE_ICONS || g_app.view_mode == MODE_XL) {
+        g_app.view_mode = m;
+        set_zoom_target(z);                            // eases, as before
+    } else {
+        ex_view_put(m, z);
+    }
+    if (was != g_zoom_target || vm != g_app.view_mode) {
+        g_size_moved = GetTickCount();
+        set_status("%s", m == MODE_XL ? "XL icons" : z < 0.9f ? "Small icons" :
+                         z < 1.8f ? "Medium icons" : "Large icons");
+    }
+    g_zoom_pop_until = tick_in(1700);
+}
+static int nv_knob_y(const Layout* L) {
+    if (g_app.view_mode == MODE_ICONS || g_app.view_mode == MODE_XL)
+        return y_for_zoom(L, g_zoom);
+    const RectI* tr = &L->zoom_pop_track;
+    return tr->y + tr->h - SC(6) -
+           (int)((tr->h - SC(12)) * ZOOM_LISTS * 0.4f * ex_view_now() + 0.5f);
 }
 static void ex_view_step(int d) {
     if (d) ex_view_level(ex_view_now() + d);
@@ -1475,7 +1726,7 @@ static void ex_draw_groups(const Layout* L, const InputState* in) {
             rrect(r.x, r.y + SC(2), r.w, r.h - SC(4), SC(4), P->row_hover, COLOR_BLACK, 0.0f);
         ex_glyph(ex_rows(L, g) ? 0xE70D : 0xE76C, (RectI){r.x + SC(1), r.y, SC(18), r.h},
                  SC(9), P->dim);
-        ex_text(EXG_NAME[L->grp[g].bucket], r.x + SC(20), r, SC(14), P->text);
+        ex_text(EXG_NAME[L->grp[g].bucket], r.x + SC(20), r, g_exm ? SC(14) : L->text_h, P->text);
     }
 }
 // The chevron (or a double-click) folds a group, the name selects it.
@@ -1574,6 +1825,8 @@ static void ex_draw_header(const Layout* L, const InputState* in) {
     fill(L->list.x, L->list.y, L->list.w, L->list_head_h, P->bg);
     if (mode_is_grid()) return;
     static const char* nm[4] = {"Name", "Size", "Date modified", "Type"};
+    if (is_bin(g_app.current_path)) nm[2] = "Date deleted";
+    else nm[2] = "Date modified";
     for (int i = 0; i < L->hdr_count; i++) {
         if (i > 0 && !col_shown(L, i)) continue;
         RectI h = L->hdr[i];
@@ -1933,7 +2186,8 @@ static RectI g_exc_card[2];
 static int g_exc_sel = 0;
 static void ex_choose(int i) {
     ex_set_mode(i == 0);
-    g_welcome_step = 0;                    // on to the tour
+    g_welcome_step = 0;                    // on to the tour: the keyboard
+    tour_keys();
 }
 static void ex_draw_chooser(const Layout* L, const InputState* in) {
     int ww = 0, hh = 0;

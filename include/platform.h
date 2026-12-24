@@ -138,6 +138,9 @@ void platform_invalidate(void);                   // request a repaint
 int  platform_last_activity(void);   // messages (non-paint) the last poll handled
 void platform_wait(int ms);          // wait for a message or ms, whichever first
 void platform_wake(void);            // any thread: wake the UI loop now
+// Alt+F4 / taskbar close: when fn returns true the window stays (the app
+// asks the user first); NULL = close at once.
+void platform_set_close_veto(bool (*fn)(void));
 bool platform_take_wake(void);   // a wake arrived since the last call
 bool platform_window_minimized(void);
 // Files dropped onto the window since the last call (Explorer drag-in).

@@ -75,6 +75,8 @@ inside the install dir, so installs/uninstalls/updates never touch it.
 ## 3. Cutting a release
 
 1. Bump the version in `include/version.h` (three numbers + string).
+   Then write what changed in the `NEWS` list in `src/app/main.c`: the app
+   shows it once after the update ("What's new").
 2. Update your changelog/notes (the generated notes page has a placeholder).
 3. Run:
 

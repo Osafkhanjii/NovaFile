@@ -78,14 +78,21 @@ int search_rank(const char* name, const char* query, bool case_sensitive,
                           ? SRCH_EXACT : SRCH_NONE;
     if (str_eq_n(name, query, ql, case_sensitive)) return SRCH_PREF;
 
+    // most places are ruled out by the first letter alone
+    unsigned char a = (unsigned char)query[0], b = a;
+    if (!case_sensitive) {
+        a = (unsigned char)ci_lower(a);
+        b = a >= 'a' && a <= 'z' ? a - 32 : a;
+    }
+    #define FIRST(i) ((unsigned char)name[i] == a || (unsigned char)name[i] == b)
     if (want_substr) {
         for (size_t i = 1; i + ql <= nl; i++)
-            if (str_eq_n(name + i, query, ql, case_sensitive)) return SRCH_SUB;
+            if (FIRST(i) && str_eq_n(name + i, query, ql, case_sensitive)) return SRCH_SUB;
         return SRCH_NONE;
     }
     if (want_word) {
         for (size_t i = 1; i + ql <= nl; i++)
-            if (is_word_start(name, i) &&
+            if (FIRST(i) && is_word_start(name, i) &&
                 str_eq_n(name + i, query, ql, case_sensitive))
                 return SRCH_WORD;
     }

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <intrin.h>
 
 static Theme g_current_theme;
 
@@ -27,6 +28,7 @@ static HDC g_bb_dc = NULL;
 static HBITMAP g_bb_bmp = NULL;
 static HBITMAP g_bb_old = NULL;
 static int g_bb_w = 0, g_bb_h = 0;
+static DWORD* g_bb_bits = NULL;    // the back buffer's pixels (a DIB)
 static PAINTSTRUCT g_ps;
 static int g_paint_w = 0;
 static int g_paint_h = 0;
@@ -40,6 +42,13 @@ static HFONT g_old_font = NULL;
 static COLORREF g_brush_key[BRUSH_CACHE];
 static HBRUSH g_brush_val[BRUSH_CACHE];
 static int g_brush_count = 0;
+
+// The frame's clip rectangle as last set here, so that no shape or text has
+// to ask GDI for it.  Code that takes the frame's DC to set a clip of its own
+// makes it unknown until the next reset.
+static RECT g_clip;
+static bool g_clip_known = false;
+static bool g_gdi_owed = false;    // GDI drew: flush before touching the pixels
 
 static COLORREF to_colorref(Color c) {
     int r = (int)(c.r * 255.0f); if (r < 0) r = 0; if (r > 255) r = 255;
@@ -242,6 +251,7 @@ void renderer_destroy(RendererContext* ctx) {
     if (g_bb_bmp) { DeleteObject(g_bb_bmp); g_bb_bmp = NULL; }
     g_bb_old = NULL;
     g_bb_w = g_bb_h = 0;
+    g_bb_bits = NULL;
     if (g_text_dc) {                    // measurement DC: a real GDI handle
         DeleteDC(g_text_dc);            // (HDCs are a limited resource)
         g_text_dc = NULL;
@@ -284,7 +294,14 @@ void* renderer_last_frame(int* w, int* h) {
 }
 
 void* renderer_paint_dc(RendererContext* ctx) {
+    g_clip_known = false;
+    return renderer_draw_dc(ctx);
+}
+
+// The same DC for a caller that only DRAWS with it (its clip stays as it is).
+void* renderer_draw_dc(RendererContext* ctx) {
     if (!ctx || !g_in_paint || !g_mem_dc) return NULL;
+    g_gdi_owed = true;
     return (void*)g_mem_dc;
 }
 
@@ -300,6 +317,7 @@ bool renderer_probe_pixel(RendererContext* ctx, int x, int y, Color* out) {
     return true;
 }
 
+static bool sw_fill(const RECT* r, COLORREF cr, int a);
 void renderer_begin_paint(void* window_handle) {
     if (g_in_paint) return;   // never nest paint blocks
 
@@ -324,10 +342,25 @@ void renderer_begin_paint(void* window_handle) {
         DeleteObject(g_bb_bmp);
         g_bb_bmp = NULL;
         g_bb_old = NULL;
+        g_bb_bits = NULL;
     }
     if (!g_bb_dc) g_bb_dc = CreateCompatibleDC(paint_dc);
     if (g_bb_dc && !g_bb_bmp) {
-        g_bb_bmp = CreateCompatibleBitmap(paint_dc, w, h);
+        // A 32-bit DIB, not a screen-compatible bitmap: GDI draws into a
+        // DIB in plain memory, while every shape, icon blend and text run
+        // into the compatible bitmap took a slow path (measured: the star
+        // on each row alone was ~40% of a frame).  Screen copy unchanged.
+        BITMAPINFO bi;
+        void* bits = NULL;
+        memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        g_bb_bmp = CreateDIBSection(paint_dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        g_bb_bits = g_bb_bmp ? (DWORD*)bits : NULL;
+        if (!g_bb_bmp) g_bb_bmp = CreateCompatibleBitmap(paint_dc, w, h);
         if (g_bb_bmp) {
             g_bb_old = (HBITMAP)SelectObject(g_bb_dc, g_bb_bmp);
             g_bb_w = w;
@@ -353,14 +386,19 @@ void renderer_begin_paint(void* window_handle) {
     SetBkMode(g_mem_dc, TRANSPARENT);
     SelectClipRgn(g_mem_dc, NULL);   // reused DC: no clip left from last frame
 
+    g_in_paint = true;
+    g_gdi_owed = true;
+    SetRect(&g_clip, 0, 0, w, h);
+    g_clip_known = true;
+
     // Fill the whole surface with the theme background.
     RECT full = {0, 0, w, h};
-    bool cached = false;
-    HBRUSH bg = acquire_brush(to_colorref((Color)COLOR_BG), &cached);
-    FillRect(g_mem_dc, &full, bg);
-    if (!cached) DeleteObject(bg);
-
-    g_in_paint = true;
+    if (!sw_fill(&full, to_colorref((Color)COLOR_BG), 255)) {
+        bool cached = false;
+        HBRUSH bg = acquire_brush(to_colorref((Color)COLOR_BG), &cached);
+        FillRect(g_mem_dc, &full, bg);
+        if (!cached) DeleteObject(bg);
+    }
 }
 
 void renderer_end_paint(void) {
@@ -410,6 +448,78 @@ void renderer_present(RendererContext* ctx) {
 // used when a < 1: the opaque path is bit-for-bit unchanged.
 // (The g_af_* state lives with the caches at the top of the file, above
 // renderer_destroy, which releases it.)
+// ---- drawing straight into the frame's pixels ----------------------------
+// Every GDI call costs a trip into the kernel (~6-15 us here); a frame
+// made hundreds of them for row fills, hover tints and lines.  Those are
+// now written into the DIB directly.  Order is kept: GDI work still queued
+// (text...) is flushed first; a non-rectangular clip falls back to GDI.
+static bool sw_clip(const RECT* want, RECT* out) {
+    if (!g_in_paint || !g_bb_bits || g_mem_dc != g_bb_dc) return false;
+    RECT b = g_clip;
+    if (!g_clip_known) {
+        int k = GetClipBox(g_mem_dc, &b);
+        if (k == ERROR || k == COMPLEXREGION) return false;
+        if (k == NULLREGION) SetRectEmpty(&b);
+    }
+    if (g_gdi_owed) { GdiFlush(); g_gdi_owed = false; }
+    if (b.left < 0) b.left = 0;
+    if (b.top < 0) b.top = 0;
+    if (b.right > g_bb_w) b.right = g_bb_w;
+    if (b.bottom > g_bb_h) b.bottom = g_bb_h;
+    if (!IntersectRect(out, &b, want)) SetRectEmpty(out);
+    return true;
+}
+// a = 255: plain fill; else constant-alpha blend, as AlphaBlend does
+static bool sw_fill(const RECT* r, COLORREF cr, int a) {
+    RECT c;
+    if (!sw_clip(r, &c)) return false;
+    DWORD px = ((DWORD)GetRValue(cr) << 16) | ((DWORD)GetGValue(cr) << 8) | GetBValue(cr);
+    int w = c.right - c.left;
+    for (int y = c.top; y < c.bottom; y++) {
+        DWORD* d = g_bb_bits + (size_t)y * g_bb_w + c.left;
+        if (a >= 255) {
+            if (w > 0) __stosd((unsigned long*)d, px, (size_t)w);
+        } else {
+            int ia = 255 - a;
+            DWORD sr = ((px >> 16) & 255) * a, sg = ((px >> 8) & 255) * a, sb = (px & 255) * a;
+            for (int x = 0; x < w; x++) {
+                DWORD v = d[x];
+                DWORD rr = (sr + ((v >> 16) & 255) * ia + 127) / 255;
+                DWORD gg = (sg + ((v >> 8) & 255) * ia + 127) / 255;
+                DWORD bb = (sb + (v & 255) * ia + 127) / 255;
+                d[x] = (rr << 16) | (gg << 8) | bb;
+            }
+        }
+    }
+    return true;
+}
+
+bool renderer_blend_bgra(const void* bits, int w, int h, int stride, int dx, int dy) {
+    if (!bits || w <= 0 || h <= 0) return false;
+    RECT want = {dx, dy, dx + w, dy + h}, c;
+    if (!sw_clip(&want, &c)) return false;
+    for (int y = c.top; y < c.bottom; y++) {
+        const unsigned char* s = (const unsigned char*)bits + (size_t)(y - dy) * stride +
+                                 (size_t)(c.left - dx) * 4;
+        DWORD* d = g_bb_bits + (size_t)y * g_bb_w + c.left;
+        for (int x = c.left; x < c.right; x++, s += 4, d++) {
+            unsigned a = s[3];
+            if (a == 0) continue;
+            if (a == 255) { *d = ((DWORD)s[2] << 16) | ((DWORD)s[1] << 8) | s[0]; continue; }
+            DWORD v = *d;
+            unsigned ia = 255 - a;
+            unsigned rr = s[2] + (((v >> 16) & 255) * ia + 127) / 255;
+            unsigned gg = s[1] + (((v >> 8) & 255) * ia + 127) / 255;
+            unsigned bb = s[0] + ((v & 255) * ia + 127) / 255;
+            if (rr > 255) rr = 255;
+            if (gg > 255) gg = 255;
+            if (bb > 255) bb = 255;
+            *d = (rr << 16) | (gg << 8) | bb;
+        }
+    }
+    return true;
+}
+
 static void rect_fill_alpha(const RECT* r, Color color) {
     int w = r->right - r->left, h = r->bottom - r->top;
     if (w <= 0 || h <= 0) return;
@@ -466,6 +576,7 @@ static void rect_fill_alpha(const RECT* r, Color color) {
         g_af_filled = true;
     }
 
+    g_gdi_owed = true;
     BLENDFUNCTION bf = {AC_SRC_OVER, 0, (BYTE)sa, 0};
     AlphaBlend(g_mem_dc, r->left, r->top, w, h, g_af_dc, 0, 0, w, h, bf);
 }
@@ -483,14 +594,108 @@ void renderer_draw_rect_fill(RendererContext* ctx, Rect rect, Color color) {
 
     if (color.a <= 0.0f) return;              // nothing to paint
     if (color.a < 0.999f) {                   // translucent: blend, not fill
+        int sa = (int)(color.a * 255.0f + 0.5f);
+        if (sw_fill(&r, to_colorref(color), sa)) return;
         rect_fill_alpha(&r, color);
         return;
     }
+    if (sw_fill(&r, to_colorref(color), 255)) return;   // straight into the pixels
+    g_gdi_owed = true;
 
     bool cached = false;
     HBRUSH b = acquire_brush(to_colorref(color), &cached);
     FillRect(g_mem_dc, &r, b);
     if (!cached) DeleteObject(b);
+}
+
+static HDC g_tc_dc;
+static HBITMAP g_tc_bmp;
+static DWORD* g_tc_bits;
+static int g_tc_bw, g_tc_bh;
+// Room for bw x bh pixels on the shared drawing sheet.
+static bool sheet_room(int bw, int bh) {
+    if (bw > g_tc_bw || bh > g_tc_bh) {         // the shared drawing sheet
+        int nw = bw > g_tc_bw ? bw + 64 : g_tc_bw, nh = bh > g_tc_bh ? bh + 16 : g_tc_bh;
+        BITMAPINFO bi;
+        memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = nw;
+        bi.bmiHeader.biHeight = -nh;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        void* bits = NULL;
+        HBITMAP b = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (!b) return false;
+        if (!g_tc_dc) g_tc_dc = CreateCompatibleDC(NULL);
+        if (!g_tc_dc) { DeleteObject(b); return false; }
+        SelectObject(g_tc_dc, b);
+        if (g_tc_bmp) DeleteObject(g_tc_bmp);
+        g_tc_bmp = b;
+        g_tc_bits = (DWORD*)bits;
+        g_tc_bw = nw;
+        g_tc_bh = nh;
+    }
+    return true;
+}
+
+// ---- rounded boxes ----------------------------------------------------
+// GDI draws a box of each size once; its corners are kept and copied, the
+// middle stretched: exactly GDI's pixels without its ~10 us a box.
+#define RR_N 256
+#define RR_MAX 24                   // largest corner ellipse kept this way
+static bool rr_draw(int x, int y, int w, int h, int ew, bool filled, COLORREF fill,
+                    bool line, COLORREF stroke) {
+    static struct { short w, h, ew, line; unsigned char* m; } seen[RR_N];
+    int c = ew / 2 + 2, n = 2 * c + 1;             // corner, middle, corner
+    if (ew > RR_MAX || w < n || h < n || w > 1400 || h > 300) return false;
+    RECT want = {x, y, x + w, y + h}, cl;
+    if (!sw_clip(&want, &cl)) return false;
+    int at = ((unsigned)(w * 1009 + h * 131 + ew * 2 + line) * 2654435761u) >> 24;
+    unsigned char* m = seen[at].m;                 // 0 nothing, 1 inside, 2 line
+    if (!m || seen[at].w != w || seen[at].h != h || seen[at].ew != ew || seen[at].line != line) {
+        if (!sheet_room(w, h) || !(m = (unsigned char*)realloc(m, (size_t)n * n))) return false;
+        for (int i = 0; i < h; i++) memset(g_tc_bits + (size_t)i * g_tc_bw, 0, (size_t)w * 4);
+        HGDIOBJ o1 = SelectObject(g_tc_dc, GetStockObject(WHITE_BRUSH));
+        HGDIOBJ o2 = SelectObject(g_tc_dc, GetStockObject(line ? DC_PEN : NULL_PEN));
+        SetDCPenColor(g_tc_dc, RGB(255, 0, 0));
+        RoundRect(g_tc_dc, 0, 0, w, h, ew, ew);
+        SelectObject(g_tc_dc, o1);
+        SelectObject(g_tc_dc, o2);
+        GdiFlush();
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < n; k++) {
+                DWORD v = g_tc_bits[(size_t)(i <= c ? i : i + h - n) * g_tc_bw + (k <= c ? k : k + w - n)];
+                m[i * n + k] = !(v & 0xFFFFFF) ? 0 : (v & 255) ? 1 : 2;
+            }
+        seen[at].w = (short)w;
+        seen[at].h = (short)h;
+        seen[at].ew = (short)ew;
+        seen[at].line = line;
+        seen[at].m = m;
+    }
+    DWORD col[3] = {0, ((DWORD)GetRValue(fill) << 16) | ((DWORD)GetGValue(fill) << 8) | GetBValue(fill),
+                    ((DWORD)GetRValue(stroke) << 16) | ((DWORD)GetGValue(stroke) << 8) | GetBValue(stroke)};
+    bool on[3] = {false, filled, true};
+    for (int yy = cl.top; yy < cl.bottom; yy++) {
+        int ry = yy - y;
+        const unsigned char* row = m + (size_t)n * (ry < c ? ry : ry >= h - c ? ry - h + n : c);
+        DWORD* d = g_bb_bits + (size_t)yy * g_bb_w;
+        for (int xx = cl.left; xx < cl.right; xx++) {
+            int rx = xx - x;
+            if (rx == c) {                          // the straight middle at once
+                int e = x + w - c;
+                if (e > cl.right) e = cl.right;
+                if (e > xx) {
+                    if (on[row[c]]) __stosd((unsigned long*)d + xx, col[row[c]], (size_t)(e - xx));
+                    xx = e - 1;
+                    continue;
+                }
+            }
+            int k = row[rx < c ? rx : rx >= w - c ? rx - w + n : c];
+            if (on[k]) d[xx] = col[k];
+        }
+    }
+    return true;
 }
 
 void renderer_draw_round_rect(RendererContext* ctx, Rect rect, float radius,
@@ -506,9 +711,21 @@ void renderer_draw_round_rect(RendererContext* ctx, Rect rect, float radius,
     int ew = rr * 2;
     if (ew > w) ew = w;
     if (ew > h) ew = h;
+    if ((int)(stroke_width + 0.5f) <= 1 || stroke.a <= 0.001f) {
+        bool ln = stroke.a > 0.001f && (int)(stroke_width + 0.5f) == 1;
+        if (rr_draw(x, y, w, h, ew, fill.a > 0.001f, to_colorref(fill), ln, to_colorref(stroke)))
+            return;
+    }
+    g_gdi_owed = true;
 
     bool cached = false;
-    HBRUSH brush = acquire_brush(to_colorref(fill), &cached);
+    // A fully transparent fill means NO fill (an outline only).  Brushes have
+    // no alpha either: the search magnifiers used to be filled solid black.
+    HBRUSH brush;
+    if (fill.a <= 0.001f) {
+        brush = (HBRUSH)GetStockObject(NULL_BRUSH);
+        cached = true;                             // a stock object: never deleted
+    } else brush = acquire_brush(to_colorref(fill), &cached);
 
     int pw = (int)(stroke_width + 0.5f);
     // A FULLY TRANSPARENT stroke means NO stroke.  GDI pens carry no alpha
@@ -546,12 +763,15 @@ void renderer_draw_line(RendererContext* ctx, float x1, float y1, float x2, floa
     int ax = (int)x1, ay = (int)y1, bx = (int)x2, by = (int)y2;
     if (w == 1 && ((ay == by && bx > ax) || (ax == bx && by > ay))) {
         RECT r = {ax, ay, ay == by ? bx : ax + 1, ay == by ? ay + 1 : by};
+        if (sw_fill(&r, to_colorref(color), 255)) return;
+        g_gdi_owed = true;
         bool cached = false;
         HBRUSH b = acquire_brush(to_colorref(color), &cached);
         FillRect(g_mem_dc, &r, b);
         if (!cached) DeleteObject(b);
         return;
     }
+    g_gdi_owed = true;
     HPEN pen = w == 1 ? (HPEN)GetStockObject(DC_PEN)
                       : CreatePen(PS_SOLID, w, to_colorref(color));
     if (!pen) return;
@@ -565,25 +785,198 @@ void renderer_draw_line(RendererContext* ctx, float x1, float y1, float x2, floa
     if (w != 1) DeleteObject(pen);
 }
 
+static HDC text_dc(void);
+static HFONT icon_font(int px);
+#define PX_ICON 0x1000              // size flag: the icon font, not the text font
+static HFONT any_font(int px) { return px & PX_ICON ? icon_font(px & ~PX_ICON) : font_for(px); }
+// ---- text cache -------------------------------------------------------
+// TextOut is the costliest call left (~14 us each, ~150 a frame).  A text
+// on a plain background is drawn by GDI ONCE onto that very colour and
+// kept; later frames copy those exact pixels (only the inked box) when
+// the background under it is still that one colour.  Anything else (a
+// gradient, a picture, a cut-off clip) goes to GDI as before.
+#define TC_N 1024                   // entries (a power of two)
+#define TC_PAD 6                    // ink may reach past the cell a little
+typedef struct {
+    unsigned h;                     // hash of the key
+    char* s;                        // text (owned)
+    short px;
+    DWORD fg, bg;                   // text colour, background pixel
+    short ox, oy, w, ih;            // inked box: offset from (x, y), size
+    DWORD* pix;                     // w * ih pixels (NULL: no ink)
+    DWORD used;
+} TextC;
+static TextC g_tc[TC_N];
+static DWORD g_tc_tick;
+
+static TextC* tc_build(TextC* e, const char* text, size_t len, int px, DWORD fg,
+                       DWORD bg, const WideText* wt) {
+    HFONT f = any_font(px);
+    HDC m = text_dc();
+    SIZE sz = {0, 0};
+    HGDIOBJ of = SelectObject(m, f);
+    GetTextExtentPoint32W(m, wt->w, wt->n, &sz);
+    TEXTMETRICW tm;
+    GetTextMetricsW(m, &tm);
+    SelectObject(m, of);
+    int bw = sz.cx + 2 * TC_PAD, bh = (int)tm.tmHeight + 2 * TC_PAD;
+    if (bw > 1400 || bh > 300 || bw <= 0 || bh <= 0) return NULL;
+    if (!sheet_room(bw, bh)) return NULL;
+    for (int yy = 0; yy < bh; yy++)
+        __stosd((unsigned long*)g_tc_bits + (size_t)yy * g_tc_bw, bg, (size_t)bw);
+    of = SelectObject(g_tc_dc, f);
+    SetTextColor(g_tc_dc, RGB((fg >> 16) & 255, (fg >> 8) & 255, fg & 255));
+    SetBkMode(g_tc_dc, TRANSPARENT);
+    TextOutW(g_tc_dc, TC_PAD, TC_PAD, wt->w, wt->n);
+    SelectObject(g_tc_dc, of);
+    GdiFlush();
+    int x0 = bw, y0 = bh, x1 = -1, y1 = -1;     // the inked box
+    for (int yy = 0; yy < bh; yy++)
+        for (int xx = 0; xx < bw; xx++)
+            if ((g_tc_bits[(size_t)yy * g_tc_bw + xx] & 0xFFFFFF) != bg) {
+                if (xx < x0) x0 = xx;
+                if (xx > x1) x1 = xx;
+                if (yy < y0) y0 = yy;
+                if (yy > y1) y1 = yy;
+            }
+    char* cp = (char*)malloc(len + 1);
+    if (!cp) return NULL;
+    memcpy(cp, text, len + 1);
+    DWORD* pix = NULL;
+    int w = 0, ih = 0;
+    if (x1 >= 0) {
+        w = x1 - x0 + 1;
+        ih = y1 - y0 + 1;
+        pix = (DWORD*)malloc((size_t)w * ih * 4);
+        if (!pix) { free(cp); return NULL; }
+        for (int yy = 0; yy < ih; yy++)
+            for (int xx = 0; xx < w; xx++)
+                pix[(size_t)yy * w + xx] = g_tc_bits[(size_t)(y0 + yy) * g_tc_bw + x0 + xx] & 0xFFFFFF;
+    }
+    free(e->s);
+    free(e->pix);
+    e->s = cp;
+    e->px = (short)px;
+    e->fg = fg;
+    e->bg = bg;
+    e->ox = (short)(x0 - TC_PAD);
+    e->oy = (short)(y0 - TC_PAD);
+    e->w = (short)w;
+    e->ih = (short)ih;
+    e->pix = pix;
+    return e;
+}
+
+static void text_gdi(HDC dc, const WideText* wt, int x, int y, int px, Color color) {
+    HGDIOBJ old = SelectObject(dc, any_font(px));
+    SetTextColor(dc, to_colorref(color));
+    SetBkMode(dc, TRANSPARENT);
+    TextOutW(dc, x, y, wt->w, wt->n);
+    if (old) SelectObject(dc, old);
+    g_gdi_owed = true;
+}
+
+// Text over a picture or another glyph (box r of the frame): the pixels that
+// were under it are kept with the result, and used while they are the same.
+static bool tc_over(const char* text, unsigned h, int x, int y, int px, DWORD fg,
+                    Color color, const RECT* r) {
+    int w = r->right - r->left, ih = r->bottom - r->top;
+    size_t n = (size_t)w * ih;
+    h = h * 31 + 7;
+    TextC* e = &g_tc[(h ^ h >> 13) & (TC_N - 1)];
+    DWORD* fr = g_bb_bits + (size_t)r->top * g_bb_w + r->left;
+    if (e->s && e->pix && e->h == h && e->px == px && e->fg == fg && e->w == w &&
+        e->ih == ih && strcmp(e->s, text) == 0) {
+        int k = 0;
+        while (k < ih && !memcmp(fr + (size_t)k * g_bb_w, e->pix + (size_t)k * w, (size_t)w * 4)) k++;
+        if (k == ih) {
+            for (k = 0; k < ih; k++)
+                memcpy(fr + (size_t)k * g_bb_w, e->pix + n + (size_t)k * w, (size_t)w * 4);
+            e->used = ++g_tc_tick;
+            return true;
+        }
+    }
+    WideText wt;
+    size_t len = strlen(text);
+    char* cp = (char*)malloc(len + 1);
+    DWORD* pix = (DWORD*)malloc(n * 8);
+    if (!cp || !pix || !wide_text(text, &wt)) { free(cp); free(pix); return false; }
+    memcpy(cp, text, len + 1);
+    for (int k = 0; k < ih; k++) memcpy(pix + (size_t)k * w, fr + (size_t)k * g_bb_w, (size_t)w * 4);
+    text_gdi(g_mem_dc, &wt, x, y, px, color);
+    wide_text_free(&wt);
+    GdiFlush();
+    for (int k = 0; k < ih; k++) memcpy(pix + n + (size_t)k * w, fr + (size_t)k * g_bb_w, (size_t)w * 4);
+    free(e->s);
+    free(e->pix);
+    TextC t = {h, cp, (short)px, fg, ~0u, 0, 0, (short)w, (short)ih, pix, ++g_tc_tick};
+    *e = t;
+    return true;
+}
+
+// true = drawn from the cache (or nothing to draw)
+static bool tc_draw(const char* text, int x, int y, int px, Color color) {
+    if (!g_bb_bits || !g_in_paint || g_mem_dc != g_bb_dc) return false;
+    size_t len = strlen(text);
+    if (len > 400) return false;
+    if (x < 0 || y < 0 || x >= g_bb_w || y >= g_bb_h) return false;
+    COLORREF c = to_colorref(color);
+    DWORD fg = ((DWORD)GetRValue(c) << 16) | ((DWORD)GetGValue(c) << 8) | GetBValue(c);
+    RECT all = {0, 0, g_bb_w, g_bb_h}, b;
+    if (!sw_clip(&all, &b)) return false;       // (and the frame is up to date)
+    DWORD bg = g_bb_bits[(size_t)y * g_bb_w + x] & 0xFFFFFF;
+    unsigned h = 2166136261u ^ (unsigned)px * 16777619u;
+    for (size_t i = 0; i < len; i++) h = (h ^ (unsigned char)text[i]) * 16777619u;
+    h = (h ^ fg * 2654435761u) * 16777619u ^ bg * 40503u;
+    TextC* e = NULL;
+    TextC* slot = &g_tc[h & (TC_N - 1)];
+    TextC* alt = &g_tc[(h >> 10 ^ h) & (TC_N - 1)];
+    TextC* cand[2] = {slot, alt};
+    for (int k = 0; k < 2 && !e; k++)
+        if (cand[k]->s && cand[k]->h == h && cand[k]->px == px && cand[k]->fg == fg &&
+            cand[k]->bg == bg && strcmp(cand[k]->s, text) == 0)
+            e = cand[k];
+    if (!e) {
+        WideText wt;
+        if (!wide_text(text, &wt)) return false;
+        TextC* v = slot->used <= alt->used ? slot : alt;   // older one goes
+        e = tc_build(v, text, len, px, fg, bg, &wt);
+        wide_text_free(&wt);
+        if (!e) return false;
+        e->h = h;
+    }
+    e->used = ++g_tc_tick;
+    if (!e->pix) return true;
+    RECT want = {x + e->ox, y + e->oy, x + e->ox + e->w, y + e->oy + e->ih}, cl;
+    if (!IntersectRect(&cl, &b, &want)) return true;   // all clipped away
+    // the background must be that one colour under the whole inked box
+    for (int yy = cl.top; yy < cl.bottom; yy++) {
+        const DWORD* d = g_bb_bits + (size_t)yy * g_bb_w;
+        for (int xx = cl.left; xx < cl.right; xx++)
+            if ((d[xx] & 0xFFFFFF) != bg)
+                return EqualRect(&cl, &want) &&
+                       tc_over(text, h, x, y, px, fg, color, &want);
+    }
+    for (int yy = cl.top; yy < cl.bottom; yy++)
+        memcpy(g_bb_bits + (size_t)yy * g_bb_w + cl.left,
+               e->pix + (size_t)(yy - want.top) * e->w + (cl.left - want.left),
+               (size_t)(cl.right - cl.left) * 4);
+    return true;
+}
+
 void renderer_draw_text(RendererContext* ctx, const char* text, float x, float y,
                         float font_size, Color color) {
     if (!ctx || !g_mem_dc || !text || !text[0]) return;
     if (!g_in_paint) return;
+    if (tc_draw(text, (int)x, (int)y, (int)(font_size + 0.5f), color)) return;
 
     // Pick the font that matches the requested (DPI scaled) size, draw,
     // then put the previous font back so DC state stays clean.
-    HFONT use = font_for((int)(font_size + 0.5f));
-    HFONT old = (HFONT)SelectObject(g_mem_dc, use);
-
-    SetTextColor(g_mem_dc, to_colorref(color));
-    SetBkMode(g_mem_dc, TRANSPARENT);
     WideText wt;
     if (wide_text(text, &wt)) {
-        TextOutW(g_mem_dc, (int)x, (int)y, wt.w, wt.n);
+        text_gdi(g_mem_dc, &wt, (int)x, (int)y, (int)(font_size + 0.5f), color);
         wide_text_free(&wt);
     }
-
-    if (old) SelectObject(g_mem_dc, old);
 }
 
 // Persistent screen-compatible DC for text MEASUREMENT. Metrics are asked
@@ -674,6 +1067,16 @@ int renderer_text_height(RendererContext* ctx, float font_size) {
 int renderer_text_fit(RendererContext* ctx, const char* text, float font_size, int max_w) {
     if (!ctx || !text || !text[0] || max_w <= 0) return 0;
     int len = (int)strlen(text), fit = 0;
+    // the same long names are cut to the same width on every frame
+    static struct { unsigned h; int max_w; short px, len, fit; char s[118]; } seen[256];
+    int px = (int)(font_size + 0.5f);
+    unsigned h = 2166136261u ^ (unsigned)px ^ (unsigned)max_w << 8;
+    for (int i = 0; i < len; i++) h = (h ^ (unsigned char)text[i]) * 16777619u;
+    int at = (h ^ h >> 15) & 255;
+    bool keep = len < (int)sizeof seen[0].s;
+    if (keep && seen[at].h == h && seen[at].px == px && seen[at].max_w == max_w &&
+        seen[at].len == len && memcmp(seen[at].s, text, (size_t)len) == 0)
+        return seen[at].fit;
     HDC dc = text_dc();
     WideText wt;
     if (!dc || !wide_text(text, &wt)) return len;
@@ -686,7 +1089,16 @@ int renderer_text_fit(RendererContext* ctx, const char* text, float font_size, i
     int bytes = fit >= wt.n ? len
               : WideCharToMultiByte(CP_ACP, 0, wt.w, fit, NULL, 0, NULL, NULL);
     wide_text_free(&wt);
-    return bytes > len ? len : bytes;
+    if (bytes > len) bytes = len;
+    if (keep) {
+        seen[at].h = h;
+        seen[at].px = (short)px;
+        seen[at].max_w = max_w;
+        seen[at].len = (short)len;
+        seen[at].fit = (short)bytes;
+        memcpy(seen[at].s, text, (size_t)len);
+    }
+    return bytes;
 }
 
 // Windows' icon font: "Segoe Fluent Icons" (11), else "Segoe MDL2 Assets"
@@ -727,24 +1139,35 @@ void renderer_draw_glyph(RendererContext* ctx, unsigned cp, float cx, float cy,
                          int px, Color color) {
     if (!ctx || !g_mem_dc || !g_in_paint || px < 1) return;
     wchar_t w = (wchar_t)cp;
-    HFONT old = (HFONT)SelectObject(g_mem_dc, icon_font(px));
+    HFONT old = NULL;
     static struct { wchar_t cp; short px, cx, cy; } seen[256];
     int at = (cp * 31 + (unsigned)px) & 255;
     SIZE sz = {px, px};
     if (seen[at].cp == w && seen[at].px == px) {
         sz.cx = seen[at].cx;
         sz.cy = seen[at].cy;
-    } else if (GetTextExtentPoint32W(g_mem_dc, &w, 1, &sz)) {
-        seen[at].cp = w;
-        seen[at].px = (short)px;
-        seen[at].cx = (short)sz.cx;
-        seen[at].cy = (short)sz.cy;
+    } else {
+        old = (HFONT)SelectObject(g_mem_dc, icon_font(px));
+        if (GetTextExtentPoint32W(g_mem_dc, &w, 1, &sz)) {
+            seen[at].cp = w;
+            seen[at].px = (short)px;
+            seen[at].cx = (short)sz.cx;
+            seen[at].cy = (short)sz.cy;
+        }
+        if (old) SelectObject(g_mem_dc, old);
     }
-    SetTextColor(g_mem_dc, to_colorref(color));
-    SetBkMode(g_mem_dc, TRANSPARENT);
-    TextOutW(g_mem_dc, (int)(cx - sz.cx / 2.0f + 0.5f), (int)(cy - sz.cy / 2.0f + 0.5f),
-             &w, 1);
-    if (old) SelectObject(g_mem_dc, old);
+    int x = (int)(cx - sz.cx / 2.0f + 0.5f), y = (int)(cy - sz.cy / 2.0f + 0.5f);
+    char u[8];
+    int un = WideCharToMultiByte(CP_ACP, 0, &w, 1, u, 7, NULL, NULL);
+    if (un > 2 && px < PX_ICON) {              // (UTF-8 page: the glyph survives)
+        u[un] = 0;
+        if (tc_draw(u, x, y, px | PX_ICON, color)) return;
+    }
+    WideText wt;
+    wt.w = wt.stack;
+    wt.stack[0] = w;
+    wt.n = 1;
+    text_gdi(g_mem_dc, &wt, x, y, px | PX_ICON, color);
 }
 
 void renderer_set_scissor(RendererContext* ctx, Rect clip) {
@@ -757,11 +1180,14 @@ void renderer_set_scissor(RendererContext* ctx, Rect clip) {
     // INTERSECT, never Exclude: ExcludeClipRect would hide everything
     // INSIDE the rect (that is what made the sidebar rows disappear).
     IntersectClipRect(g_mem_dc, r.left, r.top, r.right, r.bottom);
+    if (g_clip_known && !IntersectRect(&g_clip, &g_clip, &r)) SetRectEmpty(&g_clip);
 }
 
 void renderer_reset_scissor(RendererContext* ctx) {
     if (!ctx || !g_in_paint || !g_mem_dc) return;
     SelectClipRgn(g_mem_dc, NULL);
+    SetRect(&g_clip, 0, 0, g_paint_w, g_paint_h);
+    g_clip_known = true;
 }
 
 void renderer_begin_batch(RendererContext* ctx) { (void)ctx; }

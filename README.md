@@ -172,7 +172,7 @@ is in this repository. Output: `build\NovaFile.exe` (~690 KB).
 - **Rename tabs** - double-click a tab, or right-click it -> **Rename
   Tab**; Enter saves, Esc cancels, an empty name goes back to the folder
   name. Tab names are kept with the session
-- **Themes** - dark and light (**Ctrl+T**)
+- **Themes** - dark and light (Settings)
 - **Fast scrolling** - the wheel moves **2 rows** (thumbnails) or **6
   rows** (details) per notch, with a blue pill scrollbar; the sidebar
   scrolls on its own when you turn the wheel over it
@@ -239,9 +239,9 @@ is in this repository. Output: `build\NovaFile.exe` (~690 KB).
 | Bottom zoom % (hover/click)| Show the vertical zoom slider    |
 | Bottom Hidden button       | Show / hide hidden + system files |
 | Ctrl+L (also Ctrl+F)        | Focus the search / filter box   |
-| Ctrl+T                     | Dark <-> Light theme            |
 | Ctrl+B                     | Bookmark the current folder     |
-| Ctrl+N                     | New tab                         |
+| Ctrl+T (or Ctrl+N)         | New tab                         |
+| Ctrl+W                     | Close the tab                   |
 | Ctrl+Shift+N               | New folder here (type its name) |
 | Ctrl+Tab / Ctrl+Shift+Tab  | Next / previous tab             |
 | Ctrl+Shift+PgUp / PgDn     | Shift the active tab left/right |
@@ -253,7 +253,7 @@ is in this repository. Output: `build\NovaFile.exe` (~690 KB).
 | Ctrl+F (or Ctrl+L)          | Focus the search / filter box   |
 | F5                          | Refresh the current folder      |
 | Ctrl+E                      | Split the pane to the right     |
-| Ctrl+W                      | Close the focused pane          |
+| Ctrl+Shift+W                | Close the focused pane          |
 | Move the mouse into a pane  | Make it the active pane (Settings -> Panes -> Pane follows the mouse) |
 | C                           | Quick Access wheel (radial menu of starred folders) |
 | Ctrl+,                      | Open Settings (gear panel)      |

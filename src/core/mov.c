@@ -71,10 +71,13 @@ static bool is_prores(const uint8_t* f) {
     return false;
 }
 
-// The video track's codec fourcc and the byte range of one frame (10% in,
-// the way Explorer picks a frame, so a fade-in does not give a black tile).
+// The video track's codec fourcc and the byte range of frame `pick` (-1:
+// 10% in, the way Explorer picks a frame, so a fade-in does not give a
+// black tile).  *count / *fps (may be NULL): the track's frames and rate.
+static __thread int g_se_w, g_se_h, g_se_depth;   // (set with fourcc)
 static bool mov_find_frame(const uint8_t* d, size_t size, uint8_t fourcc[4],
-                           uint64_t* foff, uint32_t* fsz) {
+                           int64_t pick, uint64_t* foff, uint32_t* fsz,
+                           uint32_t* count_out, double* fps_out) {
     Box moov;
     if (!find_box(d, size, "moov", &moov)) return false;
     uint64_t off = 0;
@@ -112,10 +115,26 @@ static bool mov_find_frame(const uint8_t* d, size_t size, uint8_t fourcc[4],
         }
         if (stco.n < 8) continue;
         memcpy(fourcc, stsd.p + 12, 4);       // first sample entry's format
+        if (stsd.n >= 8 + 84) {               // its frame size and depth
+            g_se_w = be16(stsd.p + 8 + 32);
+            g_se_h = be16(stsd.p + 8 + 34);
+            g_se_depth = be16(stsd.p + 8 + 82);
+        }
         uint32_t fixed = be32(stsz.p + 4), count = be32(stsz.p + 8);
         if (count == 0) continue;
         if (fixed == 0 && (uint64_t)count * 4 > stsz.n - 12) continue;
-        uint32_t want = count / 10;
+        uint32_t want = pick < 0 ? count / 10 : (uint32_t)(pick % count);
+        if (count_out) *count_out = count;
+        if (fps_out) {                        // mdhd: timescale + duration
+            Box mdhd;
+            *fps_out = 0;
+            if (find_box(mdia.p, mdia.n, "mdhd", &mdhd) && mdhd.n >= 24) {
+                bool v1 = mdhd.p[0] == 1 && mdhd.n >= 32;
+                uint32_t ts = be32(mdhd.p + (v1 ? 20 : 12));
+                uint64_t du = v1 ? be64(mdhd.p + 24) : be32(mdhd.p + 16);
+                if (ts && du) *fps_out = (double)count * ts / (double)du;
+            }
+        }
         uint32_t nchunks = be32(stco.p + 4);
         uint64_t esz = c64 ? 8 : 4;
         if ((uint64_t)nchunks * esz > stco.n - 8) continue;
@@ -357,14 +376,106 @@ static bool prores_dc(const uint8_t* f, size_t fn, DcImg* img, int* matrix) {
 }
 
 // ------------------------------------------------------------ preview
+bool mov_prores_frames(const unsigned char* data, size_t size,
+                       unsigned* count, double* fps) {
+    uint8_t fourcc[4];
+    uint64_t foff = 0;
+    uint32_t fsz = 0, n = 0;
+    double r = 0;
+    if (!data || size < 16 ||
+        !mov_find_frame(data, size, fourcc, 0, &foff, &fsz, &n, &r) ||
+        !is_prores(fourcc))
+        return false;
+    if (count) *count = n;
+    if (fps) *fps = r;
+    return true;
+}
+
+bool mov_frame_ref(const unsigned char* data, size_t size, long long frame,
+                   MovFrame* out) {
+    uint8_t fourcc[4];
+    uint64_t foff = 0;
+    uint32_t fsz = 0, n = 0;
+    double r = 0;
+    if (!data || !out || size < 16) return false;
+    g_se_w = g_se_h = g_se_depth = 0;
+    if (!mov_find_frame(data, size, fourcc, frame, &foff, &fsz, &n, &r))
+        return false;
+    memcpy(out->fourcc, fourcc, 4);
+    out->off = foff;
+    out->size = fsz;
+    out->count = n;
+    out->fps = r;
+    out->w = g_se_w;
+    out->h = g_se_h;
+    out->depth = g_se_depth;
+    return true;
+}
+
+// QuickTime Animation ("rle "), 24 / 32 bit: each frame changes only the
+// lines and runs it codes, on top of the previous frame (bgra, w x h).
+bool mov_qtrle_apply(const unsigned char* f, size_t n, int depth,
+                     unsigned char* bgra, int w, int h) {
+    int bpp = depth == 24 ? 3 : depth == 32 ? 4 : 0;
+    if (!bpp || !f || !bgra || w < 1 || h < 1 || n < 6) return false;
+    size_t i = 4;                                  // chunk size
+    unsigned flags = be16(f + i);
+    i += 2;
+    int y = 0, lines = h;
+    if (flags & 8) {
+        if (n < i + 8) return false;
+        y = be16(f + i);
+        lines = be16(f + i + 4);
+        i += 8;
+    }
+    for (; lines > 0 && y < h; lines--, y++) {
+        if (i >= n) return false;
+        int x = f[i++] - 1;                        // skip count + 1
+        unsigned char* row = bgra + (size_t)y * w * 4;
+        for (;;) {
+            if (i >= n) return false;
+            int code = (signed char)f[i++];
+            if (code == -1) break;                 // end of the line
+            if (code == 0) {                       // skip pixels
+                if (i >= n) return false;
+                x += f[i++] - 1;
+                continue;
+            }
+            int cnt = code > 0 ? code : -code;
+            size_t need = code > 0 ? (size_t)cnt * bpp : (size_t)bpp;
+            if (n - i < need) return false;
+            for (int k = 0; k < cnt; k++, x++) {
+                const unsigned char* p = f + i + (code > 0 ? (size_t)k * bpp : 0);
+                if (x >= 0 && x < w) {
+                    unsigned char* o = row + (size_t)x * 4;
+                    int a = bpp == 4;              // ARGB, else RGB
+                    o[0] = p[a + 2];
+                    o[1] = p[a + 1];
+                    o[2] = p[a];
+                    o[3] = 255;
+                }
+            }
+            i += need;
+        }
+    }
+    return true;
+}
+
 bool mov_preview_mem(const unsigned char* data, size_t size, int max_w, int max_h,
                      unsigned char** out_bgra, int* out_w, int* out_h) {
+    return mov_preview_mem_at(data, size, -1, max_w, max_h, out_bgra, out_w, out_h);
+}
+
+bool mov_preview_mem_at(const unsigned char* data, size_t size, long long frame,
+                        int max_w, int max_h,
+                        unsigned char** out_bgra, int* out_w, int* out_h) {
     if (!data || !out_bgra || !out_w || !out_h || size < 16) return false;
     *out_bgra = NULL;
     uint8_t fourcc[4];
     uint64_t foff = 0;
     uint32_t fsz = 0;
-    if (!mov_find_frame(data, size, fourcc, &foff, &fsz)) return false;
+    if (!mov_find_frame(data, size, fourcc, frame, &foff, &fsz, NULL, NULL))
+        return false;
     if (!is_prores(fourcc)) return false;
     DcImg img;
     memset(&img, 0, sizeof img);

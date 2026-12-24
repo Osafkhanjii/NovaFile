@@ -175,6 +175,8 @@ static int  g_ex_theme = 0;    // its theme: 0 follow Windows, 1 dark, 2 light
 #define SEARCH_TX (g_exm ? 10 : 26)   // text origin inside the search box
 #define STATUS_H  (g_exm ? 28 : 34)   // bottom bar: path + size slider + view button
 #define SIDEBAR_W       240
+#define SIDE_W_MIN      160      // the user drags its edge between these
+#define SIDE_W_MAX      480
 #define LIST_HEAD_H (g_exm ? 32 : 26)
 #define ROW_H       (g_exm ? 30 : 26)
 #define TEXT_H           16
@@ -235,6 +237,7 @@ typedef struct {
     int fwd_count;
     char addr_buf[1024];
     char search_buf[128];       // per-pane filter (switching panes keeps it)
+    int  search_kind;           // ... and its kind button (SK_*, 0 = all)
     bool search_focused;
     // Per-pane address-bar typing focus.  This used to live ONLY in g_app,
     // so while one pane's address was focused EVERY pane's nav row drew
@@ -294,6 +297,8 @@ struct Pane {
 #define RECENT_MAX        4    // fixed slots in the sidebar (never shifts)
 #define BOOKMARK_MAX      8
 #define SIDE_MAX         256  // (Explorer style can open folders in the pane)
+#define BIN_PATH       "Recycle Bin"   // virtual folders too: places.c
+#define NET_PATH       "Network"
 #define THIS_PC        "This PC"   // virtual folder: one row per drive
 
 static float g_dpi = 1.0f;                      // 1.0 = 96 DPI, 2.0 = 4K
@@ -769,6 +774,7 @@ typedef struct {
     int btn_h, side_head_h, side_row_h, radius, icon_s;
 
     int col_size_right, col_mod_left, col_type_left;
+    int row_w, gutter;      // a row's width; the empty strip right of it
     int rows_visible;
     int cols;
     int max_scroll;
@@ -784,6 +790,11 @@ static bool g_ex_more = false, g_ex_more_next = false;   // full right-click men
 static Color mixc(Color a, Color b, float t);
 static void ex_apply(bool on);
 static void ex_theme_tick(void);
+static void ex_qa_pump(void);
+static void ex_qa_ask(void);
+static bool ex_pinned(const char* p);
+static void ex_pin(const char* p);
+static void ex_quick_rows(const char* home, bool demo);
 static void ex_glyph(unsigned cp, RectI r, int px, Color c);
 static void ex_text(const char* s, int x, RectI r, int px, Color c);
 static bool ex_icon(int cmd, int x, int y, int s, Color c);
@@ -792,6 +803,7 @@ static bool g_cmp_ex = false;                // cmp_entry: grouped order
 static int  g_exg_key = 2, g_exg_dir = -1;   // its own sort (newest first)
 static bool g_exg_dl = true;                 // Downloads is grouped (saved)
 static bool ex_groupable(const char* path);
+static bool ex_is_downloads(const char* path);
 static bool g_ex_pc_plain = false;           // This PC: another view than Tiles (saved)
 static bool ex_tiles(void);
 static int  ex_cmp_drive(const DirEntry* x, const DirEntry* y);
@@ -809,6 +821,9 @@ static int  ex_compact_at(const Layout* L, int x, int y);
 static void ex_draw_compact(const Layout* L, const InputState* in);
 static void ex_view_level(int lv);
 static void ex_view_step(int d);
+static void nv_view_next(void);              // Alt+1, both styles
+static void nv_slider(const Layout* L, int y);
+static int  nv_knob_y(const Layout* L);
 static bool ex_anchor(const Layout* L);
 static int  ex_off(const Layout* L);
 static bool ex_cell(const Layout* L, int vi, RectI* r);
@@ -864,6 +879,7 @@ typedef struct {
     char addr_buf[1024];
     bool addr_focused;
     char search_buf[128];
+    int  search_kind;        // SK_*: only folders / pictures / ... (0 = all)
     bool search_focused;
     // Caret + selection for the two text fields (byte indices into the
     // buffer). anchor == caret means no selection; a selection spans the
@@ -1089,6 +1105,7 @@ typedef enum {
     CTX_CMD_SIDE_OPEN_TAB,
     CTX_CMD_SIDE_OPEN_PANE,
     CTX_CMD_SIDE_STAR,
+    CTX_CMD_SIDE_PIN,
     // Explorer extras
     CTX_CMD_SHELL_MENU,       // "Show more options" - the real shell menu
     CTX_CMD_TERMINAL,         // "Open in Terminal" (this folder / that one)
@@ -1099,6 +1116,7 @@ typedef enum {
     CTX_CMD_EX_COMPRESS, CTX_CMD_EX_ZIP, CTX_CMD_EX_7Z, CTX_CMD_EX_TAR,
     CTX_CMD_EX_ZIPMORE, CTX_CMD_EX_ADDRCOPY, CTX_CMD_EX_ADDREDIT,
     CTX_CMD_EX_TILES,
+    CTX_CMD_BIN_RESTORE, CTX_CMD_BIN_EMPTY,    // the Recycle Bin (places.c)
 } CtxCmd;
 
 static CtxRow g_m[CTX_MAX];    // the open menu's root rows + submenu children
@@ -1358,6 +1376,7 @@ static void tc_init(void);
 // This window is the MAIN one (see instance_claim) - extra windows start
 // fresh and leave shared chores to it.
 static bool g_primary = true;
+static char g_show_evt_name[80];   // "show yourself" signal (background copy)
 static void tc_shutdown(void);
 static void tc_drain(void);
 static bool tc_request(const char* path, int w, int h, int bg, int slot);
@@ -1387,11 +1406,17 @@ static bool zoom_settling(void) {
     return d > 0.001f;
 }
 static bool g_size_drag = false;      // mouse held on the vertical zoom track
+static DWORD g_size_moved = 0;        // when that drag last changed the size
+// Held but resting counts as settled: the pictures sharpen under the hand.
+static bool size_dragging(void) {
+    return g_size_drag && GetTickCount() - g_size_moved < 120;
+}
 // Internally the zoom factor still runs to 3.0 (= the old 300%), but it is
 // SHOWN as z/3: the slider ends at 100%, and 100% is as big as 300% used
 // to be ("large icon" size).
 #define ZOOM_MIN 0.45f                // displayed 15%
 #define ZOOM_MAX 3.0f                 // displayed 100%
+#define ZOOM_LISTS 0.22f              // foot of the slider: Details, List
 
 static float quantize_zoom(float z) {              // 5% steps on the DISPLAY
     z = (float)((int)(z * 6.6666667f + 0.5f)) * 0.15f;
@@ -1483,6 +1508,7 @@ static void tree_build(void);
 static void smooth_scale_clear(void);
 static void ct_sheet_clear(void);   // custom-thumbnail sheet cache (below)
 static void smooth_drop(HBITMAP src);
+static void spr_drop(const void* src);   // sprites made from a dying icon
 
 // ------------------------------------------------------------
 // Small helpers
@@ -1505,6 +1531,47 @@ static bool dir_exists(const char* path) {
 static bool is_this_pc(const char* p) {
     return p && (p[0] | 32) == 't' && _stricmp(p, THIS_PC) == 0;
 }
+// The Recycle Bin, Network and one computer in it ("\\NAME") are lists
+// NovaFile builds itself (places.c), not folders on a disk.
+static bool is_bin(const char* p) {
+    return p && (p[0] | 32) == 'r' && _stricmp(p, BIN_PATH) == 0;
+}
+static bool is_net(const char* p) {
+    return p && (p[0] | 32) == 'n' && _stricmp(p, NET_PATH) == 0;
+}
+static bool is_unc(const char* p) {
+    return p && p[0] == '\\' && p[1] == '\\' && p[2] && p[2] != '\\' && p[2] != '?' && p[2] != '.';
+}
+static bool is_server(const char* p) {
+    return is_unc(p) && !strchr(p + 2, '\\') && !strchr(p + 2, '/');
+}
+static bool is_share_root(const char* p) {             // \\NAME\\Share
+    const char* c = is_unc(p) ? strchr(p + 2, '\\') : NULL;
+    if (!c || !c[1]) return false;
+    c = strchr(c + 1, '\\');
+    return !c || !c[1];
+}
+static bool is_virt(const char* p) { return is_bin(p) || is_net(p) || is_server(p); }
+// Windows' own store of deleted things: "X:\$Recycle.Bin" and all in it.
+static bool in_bin(const char* p) {
+    return p && p[0] && p[1] == ':' && p[2] == '\\' && _strnicmp(p + 3, "$Recycle.Bin", 12) == 0 &&
+           (p[15] == '\0' || p[15] == '\\');
+}
+// Nothing can be created or pasted here.
+static bool no_create(const char* p) { return is_this_pc(p) || is_virt(p) || in_bin(p); }
+// Is it a place that can be opened?  (never asks a sleeping computer)
+static bool place_ok(const char* p) { return is_this_pc(p) || is_virt(p) || dir_exists(p); }
+static DirEntry* virt_entries(const char* path, size_t* count);
+static const char* virt_empty_text(const char* path);
+static const char* bin_orig(const char* r);
+static bool bin_record_path(const char* r, char* out, size_t cap);
+static void bin_mark_gone(const char* r);
+static void bin_all_gone(void);
+static void bin_relist(void);
+static void bin_restore(void);
+static void bin_empty_confirm(void);
+static void virt_menu(bool bg);
+static void virt_pump(void);
 
 // ------------------------------------------------------------
 // Navigation chain (the Windows shell namespace)
@@ -1575,7 +1642,8 @@ static void lock_init(void) {
 static int path_lock(const char* p) {
     if (!p || !p[0]) return 0;
     if (is_drive_root(p)) return 1;
-    if (is_this_pc(p) || p[0] == ':') return 2;
+    if (is_server(p) || is_share_root(p)) return 4;
+    if (is_this_pc(p) || is_bin(p) || is_net(p) || p[0] == ':') return 2;
     if (g_lock_n < 0) lock_init();
     for (int i = 0; i < g_lock_n; i++) {
         size_t n = strlen(g_lock_path[i]);
@@ -1587,18 +1655,21 @@ static int path_lock(const char* p) {
 }
 static const char* lock_text(int lock) {
     return lock == 1 ? "A drive cannot be cut, renamed or deleted"
+         : lock == 3 ? "It is in the Recycle Bin - restore it first"
+         : lock == 4 ? "A computer or its shared folder cannot be cut, renamed or deleted"
                      : "Windows needs this folder - it cannot be cut, renamed or deleted";
 }
 // The same question for the current selection (what the commands act on).
 static int sel_lock(void) {
     if (g_lock_n < 0) lock_init();
+    if (!g_ctx_onside && (is_bin(g_app.current_path) || in_bin(g_app.current_path))) return 3;
     if (g_sel_n <= 0 || g_ctx_onside) {
         DirEntry* t = ctx_target();
         return t ? path_lock(t->path) : 0;
     }
     // deep inside a folder there is nothing to protect: skip the walk
     if (!g_app.search_buf[0] && !g_res_show_path && !is_this_pc(g_app.current_path) &&
-        strlen(g_app.current_path) > g_lock_parent)
+        !is_virt(g_app.current_path) && strlen(g_app.current_path) > g_lock_parent)
         return 0;
     for (int i = 0; i < g_sel_n; i++) {
         int vi = g_sel[i];
@@ -1634,6 +1705,9 @@ static bool parent_path(const char* path, char* out, size_t n) {
         snprintf(out, n, "%s", desktop_dir());
         return true;
     }
+    if (is_bin(path) || is_net(path)) { snprintf(out, n, "%s", THIS_PC); return true; }
+    if (is_server(path)) { snprintf(out, n, "%s", NET_PATH); return true; }
+    if (in_bin(path) && bin_orig(path)) { snprintf(out, n, "%s", BIN_PATH); return true; }
     if (is_drive_root(path)) {                    // "D:\" -> This PC
         snprintf(out, n, "%s", THIS_PC);
         return true;
@@ -1660,7 +1734,6 @@ static bool has_parent(void) {
 }
 
 // ---- forward declarations (the file-operation layer calls these) ----
-static void props_size_worker(const char* path);
 // Text-model operations (defined with the caret/selection model below;
 // the Settings filter uses the same model as the main text fields).
 static void text_del_sel(char* buf, int* caret, int* anchor);
@@ -1795,11 +1868,9 @@ enum {                                  // panel categories (order = column)
     SCAT_SEARCH, SCAT_UPDATE, SCAT_ADV, SCAT_COUNT
 };
 static const char* SCAT_NAMES[SCAT_COUNT] = {
-    "General", "Appearance", "Navigation and Tabs", "File Operations",
-    "Thumbnails and Previews", "Keyboard Shortcuts",
-    "Mouse and Pointer Gestures", "Split Panes and Layout",
-    "Starred Items and Quick Access", "Performance", "Search", "Updates",
-    "Advanced",
+    "General", "Look", "Moving around and tabs", "Files and folders",
+    "Pictures", "Keyboard shortcuts", "Mouse", "Two folders side by side",
+    "Quick access and stars", "Speed", "Search", "Updates", "More",
 };
 
 typedef struct {
@@ -1829,7 +1900,7 @@ enum {                                  // entry ids (index into g_ents)
     CMD_VIEW_1, CMD_VIEW_2, CMD_VIEW_3, CMD_VIEW_4, CMD_VIEW_5,
     CMD_ZOOM, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_SCALE_UP, CMD_SCALE_DOWN,
     CMD_WIN_MAX,
-    CMD_NEW_TAB, CMD_CYCLE_TAB, CMD_SHIFT_TAB_L, CMD_SHIFT_TAB_R,
+    CMD_NEW_TAB, CMD_CLOSE_TAB, CMD_CYCLE_TAB, CMD_SHIFT_TAB_L, CMD_SHIFT_TAB_R,
     CMD_FOCUS_SEARCH, CMD_SEARCH2, CMD_FOCUS_ADDR, CMD_ADDR_SEL, CMD_ADDR_SEL2,
     CMD_OPEN, CMD_OPEN2, CMD_UP, CMD_UP2, CMD_UP3, CMD_BACK, CMD_FORWARD,
     CMD_HOME,
@@ -1857,8 +1928,17 @@ enum {                                  // entry ids (index into g_ents)
 // slide animation (0 = hidden, 1 = shown; eased every frame).
 static bool  g_opt_sidebar = true;
 static float g_side_anim = 1.0f;
+static int   g_side_w = SIDEBAR_W;        // its width (design px, saved)
+static bool  g_side_drag = false, g_side_hot = false;
+static int   g_side_drag_off = 0;
+// The files always keep room: in a small window the pane gets narrower too.
+static int side_w_max(int win_w) {
+    int m = (int)((float)win_w / g_dpi) - 360;
+    return m < SIDE_W_MIN ? SIDE_W_MIN : m > SIDE_W_MAX ? SIDE_W_MAX : m;
+}
 // The first-start welcome tour has been seen (hidden registry row).
 static bool  g_opt_welcomed = false;
+static char  g_seen_ver[16];           // the version whose news was shown (saved)
 
 // Updates (auto-update) - the option persists through the normal settings
 // store; the URL itself lives in %LOCALAPPDATA%\NovaFile\updates.cfg so a
@@ -1871,28 +1951,28 @@ static bool cmd_run(int id);           // button rows: run without a key
 // The registry itself. Defaults live HERE; persistence only overrides.
 static SetEnt g_ents[CMD_COUNT] = {
     // ---- General ----
-    [CMD_SET_OPEN] = { .id="settings", .name="Open Settings",
-        .desc="This panel: find any feature, rebind any shortcut, switch features on or off.",
-        .how="Click the gear in the top bar, or press the shortcut.",
+    [CMD_SET_OPEN] = { .id="settings", .name="Settings",
+        .desc="Opens this page",
+        .how="You can also click the gear at the top.",
         .cat=SCAT_GENERAL, .kind=EK_ACTION,
         .key=VK_OEM_COMMA, .mods=M_CTRL, .dkey=VK_OEM_COMMA, .dmods=M_CTRL,
         .rebindable=true, .has_sw=false, .on=true, .don=true },
-    [CMD_HELP] = { .id="help", .name="Keyboard shortcuts guide",
-        .desc="Every shortcut and mouse gesture on one searchable page.",
-        .how="Press the key anywhere; type to filter, Esc closes.",
+    [CMD_HELP] = { .id="help", .name="See all shortcuts",
+        .desc="Shows every shortcut on one page",
+        .how="Type there to find one. Esc closes it.",
         .cat=SCAT_GENERAL, .kind=EK_ACTION,
         .key=VK_F1, .dkey=VK_F1,
         .rebindable=true, .has_sw=false, .on=true, .don=true },
-    [CMD_SIDEBAR] = { .id="sidebar", .name="Show the sidebar",
-        .desc="ON = Recents, Bookmarks, Storage and Places on the left. OFF = the files use the whole width.",
-        .how="The panel button at the top left, or the shortcut.",
+    [CMD_SIDEBAR] = { .id="sidebar", .name="Sidebar",
+        .desc="Shows or hides the list on the left (recents, Quick access, drives)",
+        .how="You can also use the panel button at the top left.",
         .cat=SCAT_APPEARANCE, .kind=EK_OPTION,
         .key='S', .mods=M_CTRL, .dkey='S', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .key_gated=false,
         .var=&g_opt_sidebar, .dval=true },
     [CMD_EXMODE] = { .id="explorer_style", .name="File Explorer style",
-        .desc="ON = looks and feels like Windows File Explorer. OFF = the NovaFile style.",
-        .how="Or the switch at the top of the window. Features and shortcuts stay the same.",
+        .desc="On looks like Windows File Explorer. Off is the NovaFile look",
+        .how="You can also use the switch at the top of the window.",
         .cat=SCAT_APPEARANCE, .kind=EK_OPTION,
         .rebindable=true, .has_sw=true, .key_gated=false,
         .var=&g_exm, .dval=false, .apply=ex_apply },
@@ -1900,21 +1980,21 @@ static SetEnt g_ents[CMD_COUNT] = {
         .desc="The first-start welcome tour was shown.",
         .how="Hidden.", .cat=SCAT_ADV, .kind=EK_OPTION, .hidden=true,
         .has_sw=false, .var=&g_opt_welcomed, .dval=false },
-    [CMD_QUIT] = { .id="quit", .name="Exit",
-        .desc="Close the application. Panes, tabs and settings are kept for next time.",
-        .how="Escape only cancels; close with the X button or this key.",
+    [CMD_QUIT] = { .id="quit", .name="Close NovaFile",
+        .desc="Closes the app. Your tabs are saved for next time",
+        .how="You can also click the X at the top.",
         .cat=SCAT_GENERAL, .kind=EK_ACTION,
         .key='Q', .mods=M_CTRL, .dkey='Q', .dmods=M_CTRL,
         .rebindable=true, .has_sw=false, .on=true, .don=true },
     [CMD_REFRESH] = { .id="refresh", .name="Refresh",
-        .desc="Re-read the current folder from disk (new and removed files appear).",
-        .how="Or the hamburger menu -> Refresh.",
+        .desc="Shows new files if the folder has changed",
+        .how="You can also right-click an empty place and choose Refresh.",
         .cat=SCAT_GENERAL, .kind=EK_ACTION,
         .key=VK_F5, .dkey=VK_F5,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_ESCAPE] = { .id="escape", .name="Cancel / close",
-        .desc="Escape closes the topmost menu, panel or text field.",
-        .how="With nothing open it does nothing - Escape never quits.",
+    [CMD_ESCAPE] = { .id="escape", .name="Close or cancel",
+        .desc="Closes the menu or box that is open",
+        .how="It never closes the app.",
         .cat=SCAT_GENERAL, .kind=EK_DOC, .key=VK_ESCAPE, .dkey=VK_ESCAPE },
 
     // ---- Appearance ----
@@ -1928,408 +2008,415 @@ static SetEnt g_ents[CMD_COUNT] = {
         .cat=SCAT_APPEARANCE, .kind=EK_DOC,
         .key=0, .mods=0, .dkey=0, .dmods=0,
         .rebindable=false, .hidden=true, .on=true, .don=true },
-    [CMD_VIEW] = { .id="view", .name="Cycle view mode",
-        .desc="Details -> List -> Tree -> Icons -> XL icons.",
-        .how="Or the view button in the status bar.",
+    [CMD_VIEW] = { .id="view", .name="Rows or icons",
+        .desc="Switches the files between rows and icons",
+        .how="You can also use the view button at the bottom.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
         .key=VK_F3, .dkey=VK_F3,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_VIEW_1] = { .id="view_details", .name="View: Details",
-        .desc="Switch the list straight to the Details view.",
-        .how="Or pick it in the view menu in the status bar.",
+    [CMD_VIEW_1] = { .id="view_details", .name="Change view",
+        .desc="Press it again and again: rows, list, tree, icons, big icons",
+        .how="You can also use the view button at the bottom.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
         .key='1', .mods=M_ALT, .dkey='1', .dmods=M_ALT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_VIEW_2] = { .id="view_list", .name="View: List",
-        .desc="Switch the list straight to the List view.",
-        .how="Or pick it in the view menu in the status bar.",
+    [CMD_VIEW_2] = { .id="view_list", .name="List view",
+        .desc="Shows only the file names",
+        .how="No key needed: Change view goes there too.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
-        .key='2', .mods=M_ALT, .dkey='2', .dmods=M_ALT,
+        .key=0, .dkey=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_VIEW_3] = { .id="view_tree", .name="View: Tree",
-        .desc="Switch the list straight to the Tree view.",
-        .how="Or pick it in the view menu in the status bar.",
+    [CMD_VIEW_3] = { .id="view_tree", .name="Tree view",
+        .desc="Shows folders that open inside the list",
+        .how="No key needed: Change view goes there too.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
-        .key='3', .mods=M_ALT, .dkey='3', .dmods=M_ALT,
+        .key=0, .dkey=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_VIEW_4] = { .id="view_icons", .name="View: Icons",
-        .desc="Switch the list straight to the Icons view.",
-        .how="Or pick it in the view menu in the status bar.",
+    [CMD_VIEW_4] = { .id="view_icons", .name="Icons view",
+        .desc="Shows files as icons",
+        .how="No key needed: Change view goes there too.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
-        .key='4', .mods=M_ALT, .dkey='4', .dmods=M_ALT,
+        .key=0, .dkey=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_VIEW_5] = { .id="view_xl", .name="View: XL icons",
-        .desc="Switch the list straight to the XL icons view.",
-        .how="Or pick it in the view menu in the status bar.",
+    [CMD_VIEW_5] = { .id="view_xl", .name="Big icons view",
+        .desc="Shows files as very big icons",
+        .how="No key needed: Change view goes there too.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
-        .key='5', .mods=M_ALT, .dkey='5', .dmods=M_ALT,
+        .key=0, .dkey=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_ZOOM] = { .id="zoom", .name="Zoom the icon size",
-        .desc="Change how large rows, cells and thumbnails are drawn.",
-        .how="Ctrl + mouse wheel over the list, or the % control in the status bar.",
+    [CMD_ZOOM] = { .id="zoom", .name="Icon size",
+        .desc="Makes the files bigger or smaller",
+        .how="Hold Ctrl and turn the mouse wheel.",
         .cat=SCAT_APPEARANCE, .kind=EK_DOC },
     [CMD_ZOOM_IN] = { .id="zoom_in", .name="Bigger icons",
-        .desc="Make rows, cells and thumbnails one step bigger.",
-        .how="Unbound by default - Ctrl + mouse wheel does the same.",
+        .desc="Makes the files one step bigger",
+        .how="You can also hold Ctrl and turn the mouse wheel.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_ZOOM_OUT] = { .id="zoom_out", .name="Smaller icons",
-        .desc="Make rows, cells and thumbnails one step smaller.",
-        .how="Unbound by default - Ctrl + mouse wheel does the same.",
+        .desc="Makes the files one step smaller",
+        .how="You can also hold Ctrl and turn the mouse wheel.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_SCALE_UP] = { .id="scale_up", .name="Bigger interface",
-        .desc="Scale the whole interface up by 10%.",
-        .how="Unbound by default - Alt + wheel or hold V and press + also work.",
+    [CMD_SCALE_UP] = { .id="scale_up", .name="Everything bigger",
+        .desc="Makes all text and buttons bigger",
+        .how="You can also hold Alt and turn the mouse wheel.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_SCALE_DOWN] = { .id="scale_down", .name="Smaller interface",
-        .desc="Scale the whole interface down by 10%.",
-        .how="Unbound by default - Alt + wheel or hold V and press - also work.",
+    [CMD_SCALE_DOWN] = { .id="scale_down", .name="Everything smaller",
+        .desc="Makes all text and buttons smaller",
+        .how="You can also hold Alt and turn the mouse wheel.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_WIN_MAX] = { .id="window_max", .name="Maximize / restore window",
-        .desc="Fill the screen with the NovaFile window, or bring it back.",
-        .how="Or double-click the title bar.",
+    [CMD_WIN_MAX] = { .id="window_max", .name="Full screen",
+        .desc="Makes the window fill the screen. Press again to go back",
+        .how="You can also double-click the top of the window.",
         .cat=SCAT_APPEARANCE, .kind=EK_ACTION,
         .key=VK_F11, .mods=0, .dkey=VK_F11, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
 
     // ---- Navigation and Tabs ----
     [CMD_NEW_TAB] = { .id="new_tab", .name="New tab",
-        .desc="Open another workspace tab with its own pane and history.",
-        .how="Or the + button in the tab strip.",
+        .desc="Opens one more tab, like in a web browser",
+        .how="You can also click the + next to the tabs.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
-        .key='N', .mods=M_CTRL, .dkey='N', .dmods=M_CTRL,
+        .key='T', .mods=M_CTRL, .dkey='T', .dmods=M_CTRL,
+        .akey='N', .amods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_CYCLE_TAB] = { .id="cycle_tab", .name="Next / previous tab",
-        .desc="Walk through the open tabs without touching the mouse.",
-        .how="Ctrl+Shift+Tab walks backwards.",
+    [CMD_CLOSE_TAB] = { .id="close_tab", .name="Close tab",
+        .desc="Closes the tab you are using",
+        .how="The last tab stays open and goes back to Home.",
+        .cat=SCAT_NAV, .kind=EK_ACTION,
+        .key='W', .mods=M_CTRL, .dkey='W', .dmods=M_CTRL,
+        .rebindable=true, .has_sw=true, .on=true, .don=true },
+    [CMD_CYCLE_TAB] = { .id="cycle_tab", .name="Next tab",
+        .desc="Goes to the next open tab",
+        .how="Hold Shift too to go to the tab before.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_TAB, .mods=M_CTRL, .dkey=VK_TAB, .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_SHIFT_TAB_L] = { .id="shift_tab_left", .name="Shift tab left",
-        .desc="Move the active tab one position to the left in the strip.",
-        .how="Or right-click a tab -> Shift Tab Left.",
+    [CMD_SHIFT_TAB_L] = { .id="shift_tab_left", .name="Move tab left",
+        .desc="Moves this tab one place to the left",
+        .how="You can also drag the tab.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_PRIOR, .mods=M_CTRL | M_SHIFT,
         .dkey=VK_PRIOR, .dmods=M_CTRL | M_SHIFT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_SHIFT_TAB_R] = { .id="shift_tab_right", .name="Shift tab right",
-        .desc="Move the active tab one position to the right in the strip.",
-        .how="Or right-click a tab -> Shift Tab Right.",
+    [CMD_SHIFT_TAB_R] = { .id="shift_tab_right", .name="Move tab right",
+        .desc="Moves this tab one place to the right",
+        .how="You can also drag the tab.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_NEXT, .mods=M_CTRL | M_SHIFT,
         .dkey=VK_NEXT, .dmods=M_CTRL | M_SHIFT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_FOCUS_SEARCH] = { .id="focus_search", .name="Focus the search box",
-        .desc="Jump straight to instant, in-folder filtering.",
-        .how="Type to filter; Enter scans subfolders; Escape clears. Ctrl+L also works.",
+    [CMD_FOCUS_SEARCH] = { .id="focus_search", .name="Search",
+        .desc="Finds files in this folder while you type",
+        .how="Press Enter to look inside its folders too.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key='F', .mods=M_CTRL, .dkey='F', .dmods=M_CTRL,
         .rebindable=true, .has_sw=false, .on=true, .don=true },
-    [CMD_SEARCH2] = { .id="focus_search2", .name="Focus the search box (2nd key)",
-        .desc="A second key for the search box.",
-        .how="Ctrl+L by default.",
+    [CMD_SEARCH2] = { .id="focus_search2", .name="Search (second key)",
+        .desc="Does the same as Search",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key='L', .mods=M_CTRL, .dkey='L', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_FOCUS_ADDR] = { .id="focus_addr", .name="Focus the address bar",
-        .desc="Edit the current path directly instead of clicking crumbs.",
-        .how="Type a path and press Enter; Tab jumps back to search.",
+    [CMD_FOCUS_ADDR] = { .id="focus_addr", .name="Type a folder path",
+        .desc="Lets you type where you want to go",
+        .how="Press Enter to go there.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_TAB, .dkey=VK_TAB,
         .rebindable=true, .has_sw=false, .on=true, .don=true },
-    [CMD_ADDR_SEL] = { .id="addr_select", .name="Address bar, path selected",
-        .desc="Open the address bar with the whole path selected - copy it or type over it.",
-        .how="Works even while a text field has focus.",
+    [CMD_ADDR_SEL] = { .id="addr_select", .name="Copy the folder path",
+        .desc="Selects the path at the top, so you can copy it or type a new one",
+        .how="Then press Ctrl+C to copy it.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key='D', .mods=M_ALT, .dkey='D', .dmods=M_ALT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_ADDR_SEL2] = { .id="addr_select2", .name="Address bar, path selected (2nd key)",
-        .desc="A second key for the selected address bar.",
-        .how="Alt+E by default.",
+    [CMD_ADDR_SEL2] = { .id="addr_select2", .name="Copy the folder path (second key)",
+        .desc="Does the same as Copy the folder path",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key='E', .mods=M_ALT, .dkey='E', .dmods=M_ALT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_OPEN] = { .id="open", .name="Open the selection",
-        .desc="Folders open in place, files open with their associated app.",
-        .how="Or double-click it. The 2nd key below is the Right arrow by default.",
+    [CMD_OPEN] = { .id="open", .name="Open",
+        .desc="Opens the selected file or folder",
+        .how="You can also double-click it.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_RETURN, .dkey=VK_RETURN,
         .rebindable=true, .has_sw=false, .on=true, .don=true },
-    [CMD_OPEN2] = { .id="open2", .name="Open the selection (2nd key)",
-        .desc="A second key that opens the selected item.",
-        .how="Right arrow by default.",
+    [CMD_OPEN2] = { .id="open2", .name="Open (second key)",
+        .desc="Opens the selected file or folder",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_RIGHT, .mods=0, .dkey=VK_RIGHT, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_UP] = { .id="up", .name="Go to the parent folder",
-        .desc="Walk one level up the folder tree.",
-        .how="Or the up arrow button. More keys below: Left arrow, Alt+Up.",
+    [CMD_UP] = { .id="up", .name="One folder up",
+        .desc="Goes to the folder that this one is in",
+        .how="You can also click the up arrow at the top.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_BACK, .dkey=VK_BACK,
         .rebindable=true, .has_sw=false, .on=true, .don=true },
-    [CMD_UP2] = { .id="up2", .name="Go to the parent folder (2nd key)",
-        .desc="A second key for one folder up.",
-        .how="Left arrow by default.",
+    [CMD_UP2] = { .id="up2", .name="One folder up (second key)",
+        .desc="Goes to the folder that this one is in",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_LEFT, .mods=0, .dkey=VK_LEFT, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_UP3] = { .id="up3", .name="Go to the parent folder (3rd key)",
-        .desc="A third key for one folder up.",
-        .how="Alt+Up by default.",
+    [CMD_UP3] = { .id="up3", .name="One folder up (third key)",
+        .desc="Goes to the folder that this one is in",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_UP, .mods=M_ALT, .dkey=VK_UP, .dmods=M_ALT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_BACK] = { .id="back", .name="Back",
-        .desc="Go to the previous folder of this pane.",
-        .how="Or the back arrow, or the mouse side button.",
+        .desc="Goes to the folder you were in before",
+        .how="You can also click the back arrow at the top.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_LEFT, .mods=M_ALT, .dkey=VK_LEFT, .dmods=M_ALT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_FORWARD] = { .id="forward", .name="Forward",
-        .desc="Go forward again after Back.",
-        .how="Or the forward arrow, or the mouse side button.",
+        .desc="Goes forward again after Back",
+        .how="You can also click the forward arrow at the top.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_RIGHT, .mods=M_ALT, .dkey=VK_RIGHT, .dmods=M_ALT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_HOME] = { .id="home", .name="Go Home",
-        .desc="Jump to your user profile folder.",
-        .how="Or the hamburger menu -> Home. Unbound by default - assign a key here if you want one.",
+    [CMD_HOME] = { .id="home", .name="Go to Home",
+        .desc="Opens your own folder (Desktop, Documents, Downloads)",
+        .how="It has no key until you choose one.",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .rebindable=true, .has_sw=false, .on=true, .don=true },
-    [CMD_SEL_UP] = { .id="sel_up", .name="Selection up",
-        .desc="Move the highlight one row up.",
-        .how="Inside a text field the key keeps its text meaning.",
+    [CMD_SEL_UP] = { .id="sel_up", .name="Item above",
+        .desc="Selects the file above",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_UP, .mods=0, .dkey=VK_UP, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_SEL_DOWN] = { .id="sel_down", .name="Selection down",
-        .desc="Move the highlight one row down.",
-        .how="Inside a text field the key keeps its text meaning.",
+    [CMD_SEL_DOWN] = { .id="sel_down", .name="Item below",
+        .desc="Selects the file below",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_DOWN, .mods=0, .dkey=VK_DOWN, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_PAGE_UP] = { .id="page_up", .name="Page up",
-        .desc="Jump the highlight one page up.",
-        .how="Inside a text field the key keeps its text meaning.",
+        .desc="Moves up one screen of files",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_PRIOR, .mods=0, .dkey=VK_PRIOR, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_PAGE_DOWN] = { .id="page_down", .name="Page down",
-        .desc="Jump the highlight one page down.",
-        .how="Inside a text field the key keeps its text meaning.",
+        .desc="Moves down one screen of files",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_NEXT, .mods=0, .dkey=VK_NEXT, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_SEL_FIRST] = { .id="sel_first", .name="First item",
-        .desc="Jump to the first item of the list.",
-        .how="Inside a text field the key keeps its text meaning.",
+        .desc="Jumps to the first file",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_HOME, .mods=0, .dkey=VK_HOME, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_SEL_LAST] = { .id="sel_last", .name="Last item",
-        .desc="Jump to the last item of the list.",
-        .how="Inside a text field the key keeps its text meaning.",
+        .desc="Jumps to the last file",
+        .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_END, .mods=0, .dkey=VK_END, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_DEEP] = { .id="deep_search", .name="Deep folder search",
-        .desc="Search a whole folder tree, not just the visible rows.",
-        .how="Type in the search box and press Enter; progress shows in the status bar; Escape cancels.",
+    [CMD_DEEP] = { .id="deep_search", .name="Search inside folders",
+        .desc="Looks in this folder and in all folders inside it",
+        .how="Type in the search box and press Enter.",
         .cat=SCAT_NAV, .kind=EK_DOC },
     [CMD_RESTORE_SESSION] = { .id="restore_session",
-        .name="Restore Previous Session",
-        .desc="Reopen your previous tabs, folders, and workspace layout when NovaFile starts.",
-        .how="While ON, tabs and split layouts are saved (debounced) to session.txt beside settings.txt and restored at the next start. Turning it OFF starts fresh next launch and drops the old snapshot - settings and other user data are never touched.",
+        .name="Open where I left off",
+        .desc="Your tabs and folders come back when you start NovaFile again",
+        .how="Off starts with one fresh tab.",
         .cat=SCAT_NAV, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_opt_restore, .dval=true,
         .apply=session_apply },
 
     // ---- File operations ----
     [CMD_RENAME] = { .id="rename", .name="Rename",
-        .desc="Edit the selected item's name inline in the list.",
-        .how="Or right-click -> Rename. Escape cancels, Enter keeps it.",
+        .desc="Changes the name of the selected file",
+        .how="Enter saves the new name, Esc cancels.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key=VK_F2, .dkey=VK_F2,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_NEW_FOLDER] = { .id="new_folder", .name="New folder",
-        .desc="Create a new folder here and start typing its name.",
-        .how="Or right-click empty space -> New -> Folder (same as Explorer).",
+        .desc="Makes a new folder here",
+        .how="You can also right-click an empty place.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key='N', .mods=M_CTRL | M_SHIFT, .dkey='N', .dmods=M_CTRL | M_SHIFT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_DELETE] = { .id="delete", .name="Delete",
-        .desc="Ask to remove the selection. The confirmation always runs - that is never optional.",
-        .how="Turning the shortcut off only removes the key; right-click -> Delete still works.",
+        .desc="Moves the selected files to the Recycle Bin (asks first)",
+        .how="You can also right-click a file and choose Delete.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key=VK_DELETE, .dkey=VK_DELETE,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_DELETE_PERM] = { .id="delete_perm", .name="Delete permanently",
-        .desc="Remove the selection without the Recycle Bin (asks first).",
-        .how="This one cannot be undone.",
+    [CMD_DELETE_PERM] = { .id="delete_perm", .name="Delete forever",
+        .desc="Deletes without the Recycle Bin (asks first)",
+        .how="You cannot get these files back.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key=VK_DELETE, .mods=M_SHIFT, .dkey=VK_DELETE, .dmods=M_SHIFT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_UNDO] = { .id="undo", .name="Undo",
-        .desc="Undo the last rename, delete, new item or paste (press again for more).",
-        .how="Up to 64 steps.",
+        .desc="Takes back your last change: rename, delete, new or paste",
+        .how="Press again to take back more.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key='Z', .mods=M_CTRL, .dkey='Z', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_COPY] = { .id="copy", .name="Copy",
-        .desc="Put the selection on the app clipboard for pasting.",
-        .how="Or right-click -> Cut / Copy.",
+        .desc="Copies the selected files. Then go to a folder and paste",
+        .how="You can also right-click and choose Copy.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key='C', .mods=M_CTRL, .dkey='C', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_CUT] = { .id="cut", .name="Cut",
-        .desc="Move the selection on the next paste instead of copying it.",
-        .how="Or right-click -> Cut.",
+        .desc="Moves the selected files when you paste",
+        .how="You can also right-click and choose Cut.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key='X', .mods=M_CTRL, .dkey='X', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_PASTE] = { .id="paste", .name="Paste",
-        .desc="Copy or move the clipboard contents into this folder.",
-        .how="Or right-click empty space -> Paste.",
+        .desc="Puts the copied or cut files in this folder",
+        .how="You can also right-click an empty place and choose Paste.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key='V', .mods=M_CTRL, .dkey='V', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_SELECT_ALL] = { .id="select_all", .name="Select all",
-        .desc="Highlight every row in the current listing.",
-        .how="Or click a row and drag over the list.",
+        .desc="Selects every file in this folder",
+        .how="",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key='A', .mods=M_CTRL, .dkey='A', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_PROPS] = { .id="properties", .name="Properties",
-        .desc="Open the Windows Properties dialog of the selection.",
-        .how="Or right-click -> Properties.",
+    [CMD_PROPS] = { .id="properties", .name="File details",
+        .desc="Shows size, date and more about the selected file",
+        .how="You can also right-click and choose Properties.",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key=VK_RETURN, .mods=M_ALT, .dkey=VK_RETURN, .dmods=M_ALT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_CTX_MENU] = { .id="context_menu", .name="Context menu",
-        .desc="Open the right-click menu of the selection (or of the folder).",
-        .how="The Menu key by default.",
+    [CMD_CTX_MENU] = { .id="context_menu", .name="Right-click menu",
+        .desc="Opens the same menu as a right-click",
+        .how="",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key=VK_APPS, .mods=0, .dkey=VK_APPS, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_CTX_MENU2] = { .id="context_menu2", .name="Context menu (2nd key)",
-        .desc="A second key for the right-click menu.",
-        .how="Shift+F10 by default.",
+    [CMD_CTX_MENU2] = { .id="context_menu2", .name="Right-click menu (second key)",
+        .desc="Opens the same menu as a right-click",
+        .how="",
         .cat=SCAT_FILEOPS, .kind=EK_ACTION,
         .key=VK_F10, .mods=M_SHIFT, .dkey=VK_F10, .dmods=M_SHIFT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
 
     // ---- Thumbnails and Previews ----
-    [CMD_THUMBS] = { .id="thumbnails", .name="Image thumbnails",
-        .desc="ON = pictures are drawn as real thumbnails; OFF = type icons only.",
-        .how="Custom folder previews (below) always draw, whatever this is set to.",
+    [CMD_THUMBS] = { .id="thumbnails", .name="Show pictures",
+        .desc="On shows a small photo. Off shows a plain icon",
+        .how="",
         .cat=SCAT_THUMBS, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_opt_thumbs, .dval=true },
-    [CMD_CTDOC] = { .id="custom_thumbs", .name="Custom folder thumbnails",
-        .desc="Give any folder its own picture, drawn inside the folder icon.",
-        .how="Right-click a folder -> Set Custom Thumbnail; stored per folder in the app data folder.",
+    [CMD_CTDOC] = { .id="custom_thumbs", .name="Picture on a folder",
+        .desc="You can put your own picture on any folder",
+        .how="Right-click a folder and choose Set Custom Thumbnail.",
         .cat=SCAT_THUMBS, .kind=EK_DOC },
 
     // ---- Mouse and Pointer Gestures ----
-    [CMD_ALTGEST] = { .id="alt_gesture", .name="Alt + mouse: Back / Forward / Up",
-        .desc="Hold Alt and move the mouse: left = Back, right = Forward, up = one folder up.",
-        .how="Up works from any folder, visited or not. Small moves (Alt+Tab) do nothing; releasing Alt cancels.",
+    [CMD_ALTGEST] = { .id="alt_gesture", .name="Alt + move the mouse",
+        .desc="Hold Alt, then move: left = back, right = forward, up = folder up",
+        .how="Let go of Alt to cancel.",
         .cat=SCAT_GESTURES, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_opt_alt_gest, .dval=true },
-    [CMD_GESTDOC] = { .id="gestures_doc", .name="Gesture safety",
-        .desc="The Alt gesture never starts during a selection, a drag or a resize.",
-        .how="It also stays out of every menu, panel and text field - nothing is stolen.",
+    [CMD_GESTDOC] = { .id="gestures_doc", .name="Alt + mouse is safe",
+        .desc="It never starts while you select, drag or type",
+        .how="",
         .cat=SCAT_GESTURES, .kind=EK_DOC },
 
     // ---- Split Panes and Layout ----
-    [CMD_SPLIT] = { .id="split", .name="Split right",
-        .desc="Split the current pane into two side-by-side folders.",
-        .how="Drag a divider to resize, drag the middle dots to move; or the pane context menu.",
+    [CMD_SPLIT] = { .id="split", .name="Split view",
+        .desc="Shows two folders side by side",
+        .how="Drag the line between them to change the size.",
         .cat=SCAT_PANES, .kind=EK_ACTION,
         .key='E', .mods=M_CTRL, .dkey='E', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_CLOSE_PANE] = { .id="close_pane", .name="Close pane",
-        .desc="Close the focused pane; the last remaining pane stays.",
-        .how="Or the pane context menu -> Close.",
+    [CMD_CLOSE_PANE] = { .id="close_pane", .name="Close one side",
+        .desc="Closes the side you are using",
+        .how="The last one always stays.",
         .cat=SCAT_PANES, .kind=EK_ACTION,
-        .key='W', .mods=M_CTRL, .dkey='W', .dmods=M_CTRL,
+        .key='W', .mods=M_CTRL | M_SHIFT, .dkey='W', .dmods=M_CTRL | M_SHIFT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_PANE_MAX] = { .id="pane_max", .name="Maximize / restore pane",
-        .desc="Show only the active pane, filling the whole pane area. Press again to bring the other panes back.",
-        .how="While maximized, the pane header shows a badge with a map of the hidden panes; click it to restore.",
+    [CMD_PANE_MAX] = { .id="pane_max", .name="Show one side only",
+        .desc="Hides the other side. Press again to bring it back",
+        .how="",
         .cat=SCAT_PANES, .kind=EK_ACTION,
         .key=VK_SPACE, .mods=M_CTRL, .dkey=VK_SPACE, .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_PANE_HOVER] = { .id="pane_hover", .name="Pane follows the mouse",
-        .desc="ON = moving the mouse into a pane makes it the active one - no click needed.",
-        .how="It waits while you type in a field, drag, or have a menu open. OFF = click a pane to activate it.",
+    [CMD_PANE_HOVER] = { .id="pane_hover", .name="Select a side by pointing",
+        .desc="Move the mouse over a side to use it. No click needed",
+        .how="Off means you click a side to use it.",
         .cat=SCAT_PANES, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_opt_pane_hover, .dval=true },
 
     // ---- Starred Items and Quick Access ----
-    [CMD_BOOKMARK] = { .id="bookmark", .name="Bookmark",
-        .desc="Add or remove the current folder from the sidebar bookmarks.",
-        .how="Starred rows feed the Quick Access wheel, bookmarks feed the sidebar.",
+    [CMD_BOOKMARK] = { .id="bookmark", .name="Pin to Quick access",
+        .desc="Adds this folder to the list on the left. Press again to remove it",
+        .how="",
         .cat=SCAT_STARRED, .kind=EK_ACTION,
         .key='B', .mods=M_CTRL, .dkey='B', .dmods=M_CTRL,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_WHEEL] = { .id="wheel", .name="Quick Access wheel",
-        .desc="Hold C to open the radial wheel of starred folders at the pointer.",
-        .how="Star a row with the star to add it; while open, arrows pick a slot and Enter jumps.",
+    [CMD_WHEEL] = { .id="wheel", .name="Star wheel",
+        .desc="Shows your starred folders in a circle around the mouse",
+        .how="Click the star next to a folder to add it.",
         .cat=SCAT_STARRED, .kind=EK_OPTION,
-        .key='C', .dkey='C',
+        .key=0, .dkey=0,           // off: Alt+S (below) opens it
         .rebindable=true, .has_sw=true, .key_gated=true,
         .var=&g_opt_wheel, .dval=true },
-    [CMD_WHEEL2] = { .id="wheel2", .name="Quick Access wheel (press key)",
-        .desc="Opens the wheel on a single press (no hold).",
-        .how="Alt+S by default. Works while the wheel switch above is ON.",
+    [CMD_WHEEL2] = { .id="wheel2", .name="Open the star wheel",
+        .desc="Shows your starred folders in a circle around the mouse",
+        .how="Click the star next to a folder to add it.",
         .cat=SCAT_STARRED, .kind=EK_ACTION,
         .key='S', .mods=M_ALT, .dkey='S', .dmods=M_ALT,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
-    [CMD_STARDOC] = { .id="starred_doc", .name="Starred items",
-        .desc="Every starred folder or file is remembered across restarts.",
-        .how="Click the star on a row, or right-click a folder in the sidebar.",
+    [CMD_STARDOC] = { .id="starred_doc", .name="Starred folders",
+        .desc="Your starred folders and files are always remembered",
+        .how="Click the star next to a file or folder.",
         .cat=SCAT_STARRED, .kind=EK_DOC },
 
     // ---- Performance ----
-    [CMD_BURST] = { .id="icon_preload", .name="Fast icon preloading",
-        .desc="After a navigation, shell icon lookups get a longer per-frame budget so a folder's icons appear within 2-3 frames.",
-        .how="OFF = a steady small budget every frame (slower first paint, gentler on slow folders).",
+    [CMD_BURST] = { .id="icon_preload", .name="Load icons faster",
+        .desc="Icons show up sooner in big folders",
+        .how="Turn it off on a slow PC.",
         .cat=SCAT_PERF, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_opt_burst, .dval=true },
 
     // ---- Search ----
-    [CMD_SEARCH_CASE] = { .id="search_case", .name="Case-sensitive search",
-        .desc="Match upper/lower case exactly. OFF = ignore case (photo matches Photo and PHOTO).",
-        .how="Applies as you type, to the current folder and to Enter deep-search.",
+    [CMD_SEARCH_CASE] = { .id="search_case", .name="Big and small letters matter",
+        .desc="On: Photo and photo are not the same (case-sensitive)",
+        .how="",
         .cat=SCAT_SEARCH, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_search_case, .dval=false },
-    [CMD_SEARCH_BROAD] = { .id="search_broad", .name="Broad (substring) match",
-        .desc="Also find names containing the query anywhere (dark-theme.png for 'theme'). OFF = only names that start with it.",
-        .how="Names that start with your query are always listed first.",
+    [CMD_SEARCH_BROAD] = { .id="search_broad", .name="Search the whole name",
+        .desc="On: finds your word anywhere. Off: only at the start of the name",
+        .how="",
         .cat=SCAT_SEARCH, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_search_broad, .dval=true },
-    [CMD_SEARCH_WORD] = { .id="search_word", .name="Word-start match",
-        .desc="With Broad OFF: also match a query that starts a word (theme matches dark-theme.png).",
-        .how="Turned off automatically while Broad is ON.",
+    [CMD_SEARCH_WORD] = { .id="search_word", .name="Search the start of each word",
+        .desc="Used only when the switch above is off",
+        .how="",
         .cat=SCAT_SEARCH, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_search_word, .dval=false },
-    [CMD_SEARCH_HL] = { .id="search_highlight", .name="Highlight matches",
-        .desc="Highlight every matching part of a name in the results.",
-        .how="Turn off for plain text. Does not change which items match.",
+    [CMD_SEARCH_HL] = { .id="search_highlight", .name="Color the found letters",
+        .desc="Shows where your word is in the name",
+        .how="",
         .cat=SCAT_SEARCH, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_search_hl, .dval=true },
 
     // ---- Advanced ----
     [CMD_STORE] = { .id="storage", .name="Settings file",
-        .desc="Your settings are saved here automatically.",
+        .desc="Your settings are saved here by themselves",
         .how=NULL,                       // drawn as the live store path
         .cat=SCAT_ADV, .kind=EK_DOC },
-    [CMD_USAGE] = { .id="usage_count", .name="Anonymous usage count",
-        .desc="Once a day, tell the NovaFile website that this copy is in use.",
-        .how="Sends only a random ID and the app version. Never names, files or folders.",
+    [CMD_USAGE] = { .id="usage_count", .name="Count me as a user",
+        .desc="Once a day sends a random number and the app version. Never your files or names",
+        .how="",
         .cat=SCAT_ADV, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_opt_usage, .dval=true },
 
@@ -2343,8 +2430,8 @@ static SetEnt g_ents[CMD_COUNT] = {
         .how="Not configured",           // swapped for the live URL text
         .cat=SCAT_UPDATE, .kind=EK_DOC,
         .hidden=true },
-    [CMD_UPD_VER] = { .id="update_version", .name="Current version",
-        .desc="The version installed right now.",
+    [CMD_UPD_VER] = { .id="update_version", .name="Your version",
+        .desc="The NovaFile version on this PC",
         .how=NOVA_VERSION,
         .cat=SCAT_UPDATE, .kind=EK_DOC },
     [CMD_UPD_AUTO] = { .id="update_auto", .name="Check for updates automatically",
@@ -2354,12 +2441,12 @@ static SetEnt g_ents[CMD_COUNT] = {
         .has_sw=true, .var=&g_update_auto, .dval=true,
         .hidden=true },
     [CMD_UPD_CHECK] = { .id="update_check", .name="Check for updates",
-        .desc="Check for a new version and install it when one is ready.",
-        .how="You'll see the result in the status line below.",
+        .desc="Looks for a newer NovaFile and installs it",
+        .how="",
         .cat=SCAT_UPDATE, .kind=EK_ACTION,
         .rebindable=false },             // button row: runs, never rebinds
     [CMD_UPD_STATUS] = { .id="update_status", .name="Update status",
-        .desc="What happened the last time we checked.",
+        .desc="What we found the last time we looked",
         .how="Not checked yet - click Check for updates.",
                                         // swapped for the live status text
         .cat=SCAT_UPDATE, .kind=EK_DOC },
@@ -2669,7 +2756,7 @@ static void settings_save(void) {
     if (w <= 0 || (size_t)w >= sizeof(tmp)) return;
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
-    fprintf(f, "# NovaFile settings v2\n");
+    fprintf(f, "# NovaFile settings v4\n");
     for (int i = 0; i < CMD_COUNT; i++) {
         const SetEnt* e = &g_ents[i];
         int val = (e->kind == EK_OPTION && e->var)
@@ -2691,6 +2778,8 @@ static void settings_save(void) {
     // Details column widths (Size, Modified, Type): own line.
     // The ACTIVE pane's widths: the next start begins with the layout the
     // user last set up.
+    fprintf(f, "side_w\t%d\t0\t1\n", g_side_w);
+    fprintf(f, "news_seen\t%s\n", g_seen_ver);
     fprintf(f, "cols\t%d\t%d\t%d\n", col_w_of(0), col_w_of(1), col_w_of(2));
     // Name language: no longer a setting.  Each pane keeps its own in
     // the session file; every new tab and pane starts in English.
@@ -2750,6 +2839,15 @@ static void settings_load(void) {
             continue;
         }
         // Details column widths: "cols<TAB>size<TAB>modified<TAB>type".
+        if (strncmp(line, "news_seen\t", 10) == 0) {
+            snprintf(g_seen_ver, sizeof g_seen_ver, "%.15s", line + 10);
+            continue;
+        }
+        if (strncmp(line, "side_w\t", 7) == 0) {
+            int v = atoi(line + 7);
+            if (v >= SIDE_W_MIN && v <= SIDE_W_MAX) g_side_w = v;
+            continue;
+        }
         if (strncmp(line, "cols\t", 5) == 0) {
             int a = 0, b = 0, c = 0;
             if (sscanf(line + 5, "%d\t%d\t%d", &a, &b, &c) == 3) {
@@ -2819,6 +2917,14 @@ static void settings_load(void) {
             e->on = true;
             continue;
         }
+        // v3 switched these defaults off: holding C (Alt+S opens the wheel)
+        // and Alt+2..5 (Alt+1 walks through every view).  Older files still
+        // carry them; a key the user picked themselves is kept.
+        if (g_set_ver < 3 &&
+            ((id == CMD_WHEEL && key == 'C' && mods == 0) ||
+             (id >= CMD_VIEW_2 && id <= CMD_VIEW_5 && mods == (long)M_ALT &&
+              key == '1' + (id - CMD_VIEW_1))))
+            key = mods = 0;
         e->key = (int)key;
         e->mods = (int)mods;
         from_file[id] = true;
@@ -2826,6 +2932,21 @@ static void settings_load(void) {
         else e->on = val != 0;
     }
     fclose(f);
+    // v4: Ctrl+T opens a tab and Ctrl+W closes one (one side of a split view:
+    // Ctrl+Shift+W).  Only keys still on the old default move.
+    if (g_set_ver < 4) {
+        SetEnt *nt = &g_ents[CMD_NEW_TAB], *cp = &g_ents[CMD_CLOSE_PANE];
+        if (nt->key == 'N' && nt->mods == M_CTRL && set_conflict(CMD_NEW_TAB, 'T', M_CTRL) < 0)
+            nt->key = 'T';
+        if (cp->key == 'W' && cp->mods == M_CTRL) {
+            cp->key = 0;
+            cp->mods = 0;
+            if (set_conflict(CMD_CLOSE_PANE, 'W', M_CTRL | M_SHIFT) < 0) {
+                cp->key = 'W';
+                cp->mods = M_CTRL | M_SHIFT;
+            }
+        }
+    }
     pal_apply();                        // the parsed index (or default)
     // A hand-edited file can carry two entries on one binding: the FIRST
     // one wins, the later one falls back to its default.
@@ -2931,7 +3052,12 @@ static void settings_init(void) {
 // ---- panel state ----
 static bool g_set_open = false;
 static int  g_set_cat = SCAT_GENERAL;
+static int  g_sp_page = 0;          // settings_ui.c: the page shown
+static bool g_sp_list = false;      // ...Shortcuts as a list
+static bool sp_key_input(const InputState* in);
+static bool sp_text_hover(const InputState* in);
 static char g_set_filter[64];
+static bool g_sp_find_on = false;      // the settings search field was clicked
 // The filter field uses the SAME caret/selection model as the main text
 // fields (address bar / search box): a caret index plus an anchor for
 // Shift-selection, both kept inside the buffer.
@@ -2971,10 +3097,8 @@ static bool  g_scale_drag = false;  // mouse held on the slider track
 // Three preview cards - one per REAL palette - so the theme is picked
 // visually and explicitly.  Rects are rebuilt every frame like the ones
 // above, so the draw pass and the click pass always agree.
-static RectI s_theme_card[PAL_COUNT_N] = {{0}};  // the three click targets
 // rects rebuilt by draw_settings every frame (mouse + draw agree)
-static RectI s_set_panel, s_set_filter, s_set_close, s_set_resetall;
-static RectI s_set_cat[SCAT_COUNT];
+static RectI s_set_panel, s_set_filter, s_set_close;
 static RectI s_set_row[CMD_COUNT], s_set_chip[CMD_COUNT];
 static RectI s_set_sw[CMD_COUNT], s_set_rst[CMD_COUNT];
 // Redesign additions: the search field gained a magnifier inset and a
@@ -3006,15 +3130,14 @@ static const struct {
     const char* desc;
     const char* keys;          // extra search words
 } SROWS[] = {
-    {SROW_THEME, "Color Scheme",
-     "Applies a color palette to the whole interface.",
+    {SROW_THEME, "Colors",
+     "The color scheme of the whole window.",
      "theme midnight dark light palette appearance"},
-    {SROW_SCALE, "Interface Size",
-     "Scales text, icons and buttons. Shortcut: Alt + mouse wheel, or hold V and press + / -.",
-     "ui scale scaling zoom font size appearance"},
-    {SROW_LANG, "File Name Language",
-     "Shows file and folder names in this language (translated online, then cached). "
-     "Original Names keeps them exactly as on disk.",
+    {SROW_SCALE, "Size of everything",
+     "Text, icons and buttons. Also Alt + mouse wheel, or hold V and press + / -",
+     "ui interface scale scaling zoom font size appearance"},
+    {SROW_LANG, "File name language",
+     "Shows names translated (online, then cached). The real names on disk never change",
      "translate translation english urdu chinese names"},
 };
 #define SROW_N ((int)(sizeof(SROWS) / sizeof(SROWS[0])))
@@ -3025,10 +3148,16 @@ static int srow_index(int id) {
 
 // Which entries the panel lists: a category, the collected shortcut
 // view, or - once a filter is typed - every match across ALL categories.
+// A command that ships without a key and has none now: no key button is
+// shown for it (a shortcut whose key the user removed keeps its button).
+static bool set_keyless(const SetEnt* e) {
+    return e->rebindable && !e->key && !e->dkey;
+}
 static void set_build_rows(void) {
     g_set_row_n = 0;
     const char* q = g_set_filter;
-    for (int k = 0; k < SROW_N; k++) {
+    bool keys = !q[0] && g_sp_list && g_sp_page == 3;   // Shortcuts > List
+    for (int k = 0; k < SROW_N && !keys; k++) {
         if (g_exm && SROWS[k].id == SROW_LANG) continue;   // NovaFile style only
         if (q[0] && !set_has_ci(SROWS[k].name, q) &&
             !set_has_ci(SROWS[k].desc, q) && !set_has_ci(SROWS[k].keys, q))
@@ -3038,6 +3167,7 @@ static void set_build_rows(void) {
     for (int i = 0; i < CMD_COUNT && g_set_row_n < CMD_COUNT + 8; i++) {
         const SetEnt* e = &g_ents[i];
         if (e->hidden) continue;     // kept for persistence, never listed
+        if ((q[0] || keys) && e->kind == EK_ACTION && set_keyless(e)) continue;
         if (q[0]) {
             char b[40];
             set_binding_of(e, b, sizeof b);
@@ -3047,6 +3177,7 @@ static void set_build_rows(void) {
                 g_set_rows[g_set_row_n++] = i;
             continue;
         }
+        if (keys && (!e->rebindable || set_keyless(e))) continue;   // shortcuts only
         g_set_rows[g_set_row_n++] = i;          // one flat list
     }
     if (g_set_focus >= g_set_row_n)
@@ -3093,15 +3224,7 @@ static void rec_reset(void) {
     g_rec_status[0] = '\0';
 }
 
-// The dedicated shortcut-recording dialog opens for one entry and
-// starts in recording mode.  NOTHING is written until Save.
-static void set_start_capture(void) {
-    if (g_set_row_n <= 0) return;
-    int id = g_set_rows[g_set_focus];
-    if (id < 0) {
-        snprintf(g_set_msg, sizeof(g_set_msg), "This setting has no shortcut.");
-        return;
-    }
+static void set_capture_id(int id) {
     if (!g_ents[id].rebindable) {
         snprintf(g_set_msg, sizeof(g_set_msg), "That shortcut is fixed.");
         return;
@@ -3110,6 +3233,32 @@ static void set_start_capture(void) {
     rec_reset();
     g_rec_live = true;
     g_set_msg[0] = '\0';
+}
+
+// "Reset all": the first click arms it, the second one does it.
+static void set_reset_all_click(void) {
+    if (tick_before(g_set_reset_arm)) {
+        g_side_w = SIDEBAR_W;
+        settings_defaults();
+        g_set_reset_arm = 0;
+        snprintf(g_set_msg, sizeof(g_set_msg), "All settings are back to their defaults.");
+    } else {
+        g_set_reset_arm = (unsigned)tick_in(4000);
+        snprintf(g_set_msg, sizeof(g_set_msg),
+                 "This resets every setting - press the button again to confirm.");
+    }
+}
+
+// The dedicated shortcut-recording dialog opens for one entry and
+// starts in recording mode.  NOTHING is written until Save.
+static void set_start_capture(void) {
+    if (g_set_row_n <= 0) return;
+    int id = g_set_rows[g_set_focus];
+    if (id < 0 || set_keyless(&g_ents[id])) {
+        snprintf(g_set_msg, sizeof(g_set_msg), "This setting has no shortcut.");
+        return;
+    }
+    set_capture_id(id);
 }
 
 // Cancel: close the dialog and discard the pending combo (explicit
@@ -3158,15 +3307,15 @@ static void rec_save(void) {
             return;
         }
         snprintf(g_rec_status, sizeof g_rec_status,
-                 "Removed - %s now has no shortcut.", g_ents[g_set_cap].name);
+                 "Removed. %s has no key now.", g_ents[g_set_cap].name);
         g_rec_ok = true;
         g_rec_live = false;
         return;
     }
     if (g_rec_key == 0) {
         snprintf(g_rec_status, sizeof g_rec_status,
-                 "Add a regular key - modifiers on their own are not a "
-                 "shortcut.");
+                 "Add a regular key, like a letter. Ctrl, Alt or Shift alone "
+                 "is not enough.");
         g_rec_ok = false;
         return;                          // stays recording: fix it or Cancel
     }
@@ -3285,6 +3434,7 @@ static void settings_keys(InputState* in) {
         if (g_rec_status[0]) { g_rec_status[0] = '\0'; g_rec_ok = false; }
         return;
     }
+    if (!k && in->key_repeat && sp_key_input(in)) return;   // the example field
     // Held-key repeat for the FILTER field only: Backspace/Delete with a
     // selection and the caret keys repeat at the OS rate. Everything
     // else (Enter, Tab, bare Del = rebind) must never fire twice.
@@ -3328,6 +3478,7 @@ static void settings_keys(InputState* in) {
         }
         if (k) return;                       // nothing leaks while it is open
     }
+    if (sp_key_input(in)) return;            // a drawn page (settings_ui.c)
     if (k == VK_ESCAPE) { g_set_open = false; return; }
     if (k == VK_UP)    { set_focus_move(-1); return; }
     if (k == VK_DOWN)  { set_focus_move(1); return; }
@@ -3444,6 +3595,9 @@ static void settings_open(void) {
     g_set_sb_drag = false;
     g_set_reset_arm = 0;
     g_set_dd_open = false;
+    g_sp_page = 0;                     // Look, the first page
+    g_sp_list = false;
+    g_sp_find_on = false;
     set_build_rows();
 }
 
@@ -3980,6 +4134,137 @@ static bool fs_rename(const char* old_path, const char* new_name_in,
     return true;
 }
 
+// ---- paste progress (shared with the copy engine below) ------------------
+// Every pasted top-level item gets a slot: where it goes, how many bytes
+// it has and how many are written.  The list draws a green fill on the
+// item from these numbers, the hover card shows speed and time left, a
+// failed item turns red.  Written by the paste worker (and the copy
+// threads, through CopyFileEx's progress callback), read by the UI.
+enum { PI_WAIT = 0, PI_SIZE, PI_COPY, PI_DONE, PI_ERR, PI_CANCEL };
+typedef struct {
+    char src[1024], dst[1024];
+    volatile LONG64 total, done;   // bytes
+    volatile LONG state;           // PI_*
+    LONG files;                    // files inside (folders)
+    bool stub;                     // an empty stand-in left to show red
+    bool dir;                      // a folder
+    bool counted;                  // its size is in the job's totals
+    volatile LONG skip;            // the user cancelled THIS item only
+    volatile LONG left;            // its files still to copy
+    char err[256];
+} PasteItem;
+// One paste = one job; several run side by side (Explorer does too), each
+// on its own worker.  A finished job with failures stays (PJ_RED) so its
+// red rows can be clicked for the reason, until the user dismisses it.
+#define PS_HIST 60
+#define PJ_MAX 6
+enum { PJ_FREE = 0, PJ_RUN, PJ_END, PJ_RED };
+typedef struct PJob {
+    char** paths;
+    int count;
+    bool move;
+    char dst[1024];
+    PasteItem* pi;                 // one per pasted item
+    int pi_n;
+    int* ord;                      // pi sorted by dst (row lookup)
+    volatile LONG state;           // PJ_*
+    volatile LONG done, cur, pi_cur, shown, files_left, cancel;
+    volatile LONG n_skip, redo;    // items cancelled alone; re-read the list now
+    volatile LONG64 bytes, total;
+    CRITICAL_SECTION cs;           // guards `file`
+    bool cs_ok;
+    char file[260];                // file being written now
+    char err[256];                 // last error
+    HANDLE thread;
+    int undo_id;
+    LONG seen;                     // last `shown` the list re-read for
+    DWORD last_rd;
+    double speed;                  // bytes / s, smoothed (UI)
+    float hist[PS_HIST];           // speed history for the graph
+    int hn;
+    DWORD last_t, hist_t;
+    LONG64 last_b;
+    int n_err;
+} PJob;
+static PJob g_pj[PJ_MAX];
+static __thread PJob* t_pj;                    // the job this thread serves
+static __thread PasteItem* t_pi;               // ...and the item it works on
+static volatile LONG g_paste_nocancel = 0;     // copies outside any job
+
+// Plain words for the errors a copy meets most (Explorer's wording).
+static const char* copy_err_word(DWORD e) {
+    switch (e) {
+    case ERROR_DISK_FULL: case ERROR_HANDLE_DISK_FULL:
+        return "there is not enough space on the disk";
+    case ERROR_ACCESS_DENIED:     return "access is denied";
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:    return "the file is open in another program";
+    case ERROR_FILENAME_EXCED_RANGE: return "the path is too long";
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_FILE_NOT_FOUND:    return "it was not found";
+    case ERROR_WRITE_PROTECT:     return "the disk is write-protected";
+    case ERROR_NOT_READY:         return "the drive is not ready";
+    case ERROR_CRC:               return "the data could not be read (bad sector)";
+    case 223 /* ERROR_FILE_TOO_LARGE */: return "the file is too large for this drive";
+    case ERROR_NETNAME_DELETED:
+    case ERROR_BAD_NETPATH:       return "the network location went away";
+    }
+    return NULL;
+}
+static void copy_err_msg(char* out, size_t n, const char* verb,
+                         const char* name, DWORD e) {
+    const char* w = copy_err_word(e);
+    if (e == ERROR_REQUEST_ABORTED) snprintf(out, n, "Cancelled");
+    else if (w) snprintf(out, n, "%s of \"%s\" failed: %s", verb, name, w);
+    else snprintf(out, n, "%s of \"%s\" failed (error %lu)", verb, name, e);
+}
+
+typedef struct { LONGLONG last; const char* name; PJob* job; } CopyTick;
+static DWORD CALLBACK paste_progress(LARGE_INTEGER total, LARGE_INTEGER moved,
+                                     LARGE_INTEGER ss, LARGE_INTEGER sm,
+                                     DWORD stream, DWORD reason, HANDLE a,
+                                     HANDLE b, LPVOID data) {
+    (void)total; (void)ss; (void)sm; (void)a; (void)b;
+    CopyTick* t = (CopyTick*)data;
+    PJob* j = t ? t->job : NULL;
+    if (!j) return PROGRESS_CONTINUE;
+    LONG cur = j->pi_cur;
+    if (reason == CALLBACK_STREAM_SWITCH && stream == 1 && t->name &&
+        j->cs_ok) {
+        EnterCriticalSection(&j->cs);
+        snprintf(j->file, sizeof j->file, "%s", t->name);
+        LeaveCriticalSection(&j->cs);
+    }
+    LONGLONG d = moved.QuadPart - t->last;
+    t->last = moved.QuadPart;
+    if (d > 0 && cur >= 0 && cur < j->pi_n) {
+        InterlockedExchangeAdd64(&j->pi[cur].done, d);
+        InterlockedExchangeAdd64(&j->bytes, d);
+    }
+    return InterlockedCompareExchange(&j->cancel, 0, 0) || (t_pi && t_pi->skip)
+               ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+}
+// CopyFile with progress (fail_if_exists: never overwrite).  A big file
+// goes UNBUFFERED (as Explorer does): a buffered multi-GB copy floods the
+// Windows file cache and pushes everything else out of memory - NovaFile
+// itself, its caches, other apps - so the whole PC (and the next start
+// of NovaFile) crawled until the copy was over.
+#ifndef COPY_FILE_NO_BUFFERING
+#define COPY_FILE_NO_BUFFERING 0x00001000
+#endif
+static BOOL copy_file_prog(const char* src, const char* dst, bool fail_if_exists) {
+    CopyTick t = {0, file_name_of(src), t_pj};
+    DWORD fl = fail_if_exists ? COPY_FILE_FAIL_IF_EXISTS : 0;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (t_pj && GetFileAttributesExA(src, GetFileExInfoStandard, &fa) &&
+        (fa.nFileSizeHigh || fa.nFileSizeLow >= 32u * 1024 * 1024))
+        fl |= COPY_FILE_NO_BUFFERING;
+    BOOL ok = CopyFileExA(src, dst, paste_progress, &t, NULL, fl);
+    if (ok && t_pj) InterlockedDecrement(&t_pj->files_left);
+    if (ok && t_pi) InterlockedDecrement(&t_pi->left);
+    return ok;
+}
+
 // ---- parallel file engine: permanent delete + folder copy ----------------
 // One file at a time on one thread left the disk idle most of the time:
 // 5000 small files took ~3.4 s to copy.  The walk (folder creation, listing)
@@ -3996,12 +4281,14 @@ typedef struct {
     volatile LONG next;
     volatile LONG failed;
     volatile LONG* cancel;       // NULL = not cancellable
+    void* job;                   // the paste it serves (progress), or NULL
+    PasteItem* item;             // ...and the pasted item, or NULL
     bool copy;
     char err[256];
 } FsQueue;
 
 static bool fsq_stop(FsQueue* q) {
-    return q->failed ||
+    return q->failed || (q->item && q->item->skip) ||
            (q->cancel && InterlockedCompareExchange(q->cancel, 0, 0));
 }
 static void fsq_fail(FsQueue* q, const char* msg) {
@@ -4021,15 +4308,20 @@ static bool fsq_delete_file(const char* p) {
 }
 static DWORD WINAPI fsq_worker(LPVOID arg) {
     FsQueue* q = (FsQueue*)arg;
+    t_pj = (PJob*)q->job;        // progress goes to the paste's rows
+    t_pi = q->item;
+    // A paste's disk work yields to everything else (Explorer-like): the
+    // list, thumbnails and a NovaFile being opened stay instant.
+    if (t_pj) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
     for (;;) {
         if (fsq_stop(q)) break;
         LONG i = InterlockedIncrement(&q->next) - 1;
         if (i >= q->n) break;
         char m[256];
         if (q->copy) {
-            if (!CopyFileA(q->a[i], q->b[i], TRUE)) {   // TRUE: never overwrite
-                snprintf(m, sizeof m, "Copy of \"%s\" failed (error %lu)",
-                         file_name_of(q->a[i]), GetLastError());
+            if (!copy_file_prog(q->a[i], q->b[i], true)) {   // never overwrite
+                copy_err_msg(m, sizeof m, "Copy", file_name_of(q->a[i]),
+                             GetLastError());
                 fsq_fail(q, m);
             }
         } else if (!fsq_delete_file(q->a[i])) {
@@ -4047,11 +4339,19 @@ static void fsq_flush(FsQueue* q) {
         GetSystemInfo(&si);
         int want = (int)si.dwNumberOfProcessors;
         if (want > 8) want = 8;
+        if (q->job) {            // pastes share 4 copy threads in all: more
+            int run = 0;         // only made the disk seek back and forth
+            for (int k = 0; k < PJ_MAX; k++)
+                if (g_pj[k].state == PJ_RUN) run++;
+            int cap = 4 / (run > 0 ? run : 1);
+            if (want > cap) want = cap;
+        }
         if (want > q->n / 8) want = q->n / 8;   // tiny batch: fewer threads
         if (want < 1) want = 1;
         HANDLE th[8];
         int nt = 0;
-        for (int t = 1; t < want; t++) {
+        for (int t = (q->job ? 0 : 1); t < want; t++) {
+            // (a paste's own thread never copies: its priority stays as is)
             // 256 KB RESERVED (only touched pages cost memory): CopyFile
             // runs inside other software's hooks too (antivirus, cloud
             // sync), and 64 KB could overflow there under a big paste.
@@ -4059,7 +4359,13 @@ static void fsq_flush(FsQueue* q) {
                                   STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
             if (th[nt]) nt++;
         }
-        fsq_worker(q);                          // this thread works too
+        if (!q->job || !nt) {                    // this thread works too
+            PJob* oj = t_pj;                     // (and stays its own job's)
+            PasteItem* oi = t_pi;
+            fsq_worker(q);
+            t_pj = oj;
+            t_pi = oi;
+        }
         if (nt) WaitForMultipleObjects((DWORD)nt, th, TRUE, INFINITE);
         for (int t = 0; t < nt; t++) CloseHandle(th[t]);
     }
@@ -4273,7 +4579,6 @@ static bool fs_unique_dst(const char* dst_dir, const char* name, bool is_dir,
 }
 
 // Recursive copy to an exact NEW path (never overwrites anything).
-static volatile LONG g_paste_cancel = 0;
 // Copy walk: makes each folder, queues its files, recurses into its
 // sub-folders (same order and same rules as the old serial copy).
 static void fs_copy_walk(const char* src, const char* dst, FsQueue* q) {
@@ -4301,7 +4606,8 @@ static void fs_copy_walk(const char* src, const char* dst, FsQueue* q) {
     FindClose(h);
 }
 static bool fs_copy_to(const char* src, const char* dst, char* err, size_t en) {
-    if (InterlockedCompareExchange(&g_paste_cancel, 0, 0)) {
+    volatile LONG* cancel = t_pj ? &t_pj->cancel : &g_paste_nocancel;
+    if (InterlockedCompareExchange(cancel, 0, 0) || (t_pi && t_pi->skip)) {
         snprintf(err, en, "Cancelled");
         return false;
     }
@@ -4316,21 +4622,22 @@ static bool fs_copy_to(const char* src, const char* dst, char* err, size_t en) {
         FsQueue* q = (FsQueue*)calloc(1, sizeof *q);
         if (!q) { snprintf(err, en, "Out of memory"); return false; }
         q->copy = true;
-        q->cancel = &g_paste_cancel;
+        q->cancel = cancel;
+        q->job = t_pj;
+        q->item = t_pi;
         fs_copy_walk(src, dst, q);
         fsq_flush(q);
         bool ok = !q->failed;
         if (!ok) snprintf(err, en, "%s", q->err);
-        else if (InterlockedCompareExchange(&g_paste_cancel, 0, 0)) {
+        else if (InterlockedCompareExchange(cancel, 0, 0) || (t_pi && t_pi->skip)) {
             snprintf(err, en, "Cancelled");
             ok = false;
         }
         free(q);
         return ok;
     }
-    if (!CopyFileA(src, dst, TRUE)) {           // TRUE: fail if it exists
-        snprintf(err, en, "Copy of \"%s\" failed (error %lu)",
-                 file_name_of(src), GetLastError());
+    if (!copy_file_prog(src, dst, true)) {      // fail if it exists
+        copy_err_msg(err, en, "Copy", file_name_of(src), GetLastError());
         return false;
     }
     return true;
@@ -4379,140 +4686,639 @@ static void select_paths_in_view(char** paths, int n);
 static void sel_paths_free(char** paths, int n);
 // ---- background paste ---------------------------------------------------
 // A big copy used to run on the UI thread: the window froze until the
-// last byte was written.  The job now runs on a worker; the status bar
-// shows "Copying 3 of 10..." and Esc cancels.  (The selftest runs it
-// inline so its checks see the result immediately.)
-typedef struct {
-    char** paths;
-    int count;
-    bool move;
-    char dst[1024];
-} PasteJob;
-static PasteJob g_paste;
-static volatile LONG g_paste_running = 0;      // 0 idle, 1 running, 2 finished
-static volatile LONG g_paste_done = 0, g_paste_cur = 0;
-static char g_paste_err[256];
-static HANDLE g_paste_thread = NULL;
+// last byte was written.  Each paste now runs on its own worker (several
+// at once); the rows show the progress and Esc cancels.  (The selftest
+// runs it inline so its checks see the result immediately.)
 
-static void paste_run_all(void) {
-    g_paste_err[0] = '\0';
-    for (int i = 0; i < g_paste.count; i++) {
-        InterlockedExchange(&g_paste_cur, i + 1);
+// Remove the empty stand-ins of failed files (still 0 bytes = ours).
+static void pj_drop_stubs(PJob* j) {
+    for (int i = 0; i < j->pi_n; i++) {
+        PasteItem* x = &j->pi[i];
+        if (!x->stub) continue;
+        x->stub = false;
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (GetFileAttributesExA(x->dst, GetFileExInfoStandard, &fa) &&
+            !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !fa.nFileSizeHigh && !fa.nFileSizeLow)
+            DeleteFileA(x->dst);
+    }
+}
+// Give a finished job's slot back (UI thread; never for a running job).
+static void pj_free(PJob* j) {
+    if (j->state == PJ_RUN) return;
+    if (j->thread) {
+        WaitForSingleObject(j->thread, INFINITE);
+        CloseHandle(j->thread);
+    }
+    pj_drop_stubs(j);
+    for (int i = 0; i < j->count; i++) free(j->paths[i]);
+    free(j->paths);
+    free(j->pi);
+    free(j->ord);
+    if (j->cs_ok) DeleteCriticalSection(&j->cs);
+    memset(j, 0, sizeof *j);
+}
+static int g_pj_live = 0;          // jobs not free (rows to look up)
+static bool g_bg_hidden;           // (defined with the close card)
+static void pj_count(void) {
+    g_pj_live = 0;
+    for (int k = 0; k < PJ_MAX; k++) if (g_pj[k].state != PJ_FREE) g_pj_live++;
+}
+
+// Bytes and files under a folder (stops early when cancel is set).
+static void fs_size_walk(const char* dir, LONG64* bytes, LONG* files,
+                         LONG* dirs, volatile LONG* cancel, DWORD until) {
+    WIN32_FIND_DATAA fd;
+    HANDLE h = fsq_find(dir, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fsq_dot(fd.cFileName)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (dirs) (*dirs)++;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            char child[2048];
+            snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
+            fs_size_walk(child, bytes, files, dirs, cancel, until);
+        } else {
+            *bytes += ((LONG64)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            (*files)++;
+        }
+    } while (!(cancel && *cancel) && !(t_pi && t_pi->skip) && !(until && (LONG)(GetTickCount() - until) > 0) &&
+             FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+// ---- one item of a paste cancelled, the others go on ----
+// A waiting item is taken by whoever moves it out of PI_WAIT first: the
+// worker (to copy it) or the UI (to cancel it) - never both.
+// Its empty stand-in goes; anything that is not empty stays.
+static void pi_drop_standin(const PJob* j, const PasteItem* x) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (j->move || !x->dst[0] || !GetFileAttributesExA(x->dst, GetFileExInfoStandard, &fa))
+        return;
+    if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        RemoveDirectoryA(x->dst);       // only if still empty
+    else if (!fa.nFileSizeHigh && !fa.nFileSizeLow)
+        DeleteFileA(x->dst);            // an untouched stand-in
+}
+// A folder cancelled half way: take back what was copied.  Walks the
+// SOURCE and removes only the same names in the copy, so a file somebody
+// put there meanwhile stays (and keeps its folder).
+static void pi_uncopy(const char* src, const char* dst) {
+    WIN32_FIND_DATAA fd;
+    HANDLE h = fsq_find(src, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fsq_dot(fd.cFileName)) continue;
+        char cs[2048], cd[2048];
+        snprintf(cs, sizeof cs, "%s\\%s", src, fd.cFileName);
+        snprintf(cd, sizeof cd, "%s\\%s", dst, fd.cFileName);
+        DWORD a = GetFileAttributesA(cd);
+        if (a == INVALID_FILE_ATTRIBUTES) continue;      // never got there
+        if (a & FILE_ATTRIBUTE_DIRECTORY) pi_uncopy(cs, cd);
+        else fsq_delete_file(cd);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    RemoveDirectoryA(dst);                               // only if empty now
+}
+// Out of the job's numbers: percentage and time left are the others'.
+static void pi_forget(PJob* j, PasteItem* x) {
+    InterlockedIncrement(&j->n_skip);
+    if (x->counted) {
+        InterlockedExchangeAdd64(&j->total, -x->total);
+        InterlockedExchangeAdd64(&j->bytes, -x->done);
+        InterlockedExchangeAdd(&j->files_left, -x->left);
+    }
+    InterlockedExchange(&j->redo, 1);
+    InterlockedIncrement(&j->shown);
+    platform_wake();
+}
+// UI thread: cancel this item.  False = nothing to cancel (done, failed).
+static bool pi_skip(PJob* j, PasteItem* x) {
+    if (InterlockedCompareExchange(&j->state, 0, 0) != PJ_RUN) return false;
+    LONG st = InterlockedCompareExchange(&x->state, PI_CANCEL, PI_WAIT);
+    if (st == PI_WAIT) {                                 // not started: ours
+        pi_drop_standin(j, x);
+        pi_forget(j, x);
+        return true;
+    }
+    if (st != PI_SIZE && st != PI_COPY) return false;
+    InterlockedExchange(&x->skip, 1);                    // the worker stops it
+    platform_wake();
+    return true;
+}
+
+// The paste in three steps, so the user SEES it at once:
+//  1) every item gets its final name and appears in the folder right away
+//     (an empty folder / file stands in until its copy lands);
+//  2) the sizes are counted (for the percentage, speed and time left);
+//  3) the items are copied, byte progress going to j->pi.
+// The rules are fs_paste_one's: never overwrite, " - Copy" in the same
+// folder, a folder never into itself, cut + paste in place = nothing.
+static void paste_run(PJob* j) {
+    j->err[0] = '\0';
+    PasteItem* it = j->pi;
+    int n = j->pi_n;
+    // 1) names + stand-ins
+    for (int i = 0; i < n; i++) {
+        PasteItem* x = &it[i];
+        DWORD a = GetFileAttributesA(x->src);
+        if (a == INVALID_FILE_ATTRIBUTES) {
+            snprintf(x->err, sizeof x->err, "Not found: %s", file_name_of(x->src));
+            InterlockedExchange(&x->state, PI_ERR);
+            continue;
+        }
+        bool is_dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (is_dir && path_is_within(j->dst, x->src)) {
+            snprintf(x->err, sizeof x->err, "\"%s\" cannot go inside itself",
+                     file_name_of(x->src));
+            InterlockedExchange(&x->state, PI_ERR);
+            continue;
+        }
+        char sp[1024];
+        bool same = parent_path(x->src, sp, sizeof sp) &&
+                    _stricmp(sp, j->dst) == 0;
+        if (j->move && same) { InterlockedExchange(&x->state, PI_DONE); continue; }
+        // Another paste may claim the same free name a moment earlier:
+        // the stand-in is created with "must be new", and a lost race
+        // simply picks the next free name.
+        bool ok = false;
+        DWORD e = 0;
+        for (int tries = 0; tries < 8 && !ok; tries++) {
+            if (!fs_unique_dst(j->dst, file_name_of(x->src), is_dir,
+                               same && !j->move, x->dst, sizeof x->dst)) {
+                e = ERROR_FILE_EXISTS;
+                break;
+            }
+            if (j->move) { ok = true; break; }      // moves claim no stand-in
+            if (is_dir) ok = CreateDirectoryA(x->dst, NULL) != 0;
+            else {
+                HANDLE f = CreateFileA(x->dst, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                       FILE_ATTRIBUTE_NORMAL, NULL);
+                ok = f != INVALID_HANDLE_VALUE;
+                if (ok) CloseHandle(f);
+            }
+            if (!ok) {
+                e = GetLastError();
+                if (e != ERROR_ALREADY_EXISTS && e != ERROR_FILE_EXISTS) break;
+            }
+        }
+        if (!ok) {
+            if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)
+                snprintf(x->err, sizeof x->err, "No free name for \"%s\"",
+                         file_name_of(x->src));
+            else
+                copy_err_msg(x->err, sizeof x->err, "Copy", file_name_of(x->src), e);
+            x->dst[0] = '\0';
+            InterlockedExchange(&x->state, PI_ERR);
+            continue;
+        }
+        x->files = is_dir ? -1 : 1;    // -1: a folder (counted below)
+        x->dir = is_dir;
+    }
+    InterlockedIncrement(&j->shown);           // the list shows them now
+    platform_wake();
+    // 2) sizes
+    for (int i = 0; i < n; i++) {
+        PasteItem* x = &it[i];
+        if (InterlockedCompareExchange(&x->state, PI_SIZE, PI_WAIT) != PI_WAIT) continue;
+        t_pi = x;
+        LONG64 b = 0;
+        LONG f = 0;
+        if (x->files < 0) fs_size_walk(x->src, &b, &f, NULL, &j->cancel, 0);
+        else {
+            WIN32_FILE_ATTRIBUTE_DATA fa;
+            if (GetFileAttributesExA(x->src, GetFileExInfoStandard, &fa))
+                b = ((LONG64)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+            f = 1;
+        }
+        t_pi = NULL;
+        x->files = f;
+        x->left = f;
+        InterlockedExchange64(&x->total, b);
+        InterlockedExchangeAdd64(&j->total, b);
+        InterlockedExchangeAdd(&j->files_left, f);
+        x->counted = true;
+        if (x->skip) {                            // cancelled while counting
+            InterlockedExchange(&x->state, PI_CANCEL);
+            pi_drop_standin(j, x);
+            pi_forget(j, x);
+        } else InterlockedExchange(&x->state, PI_WAIT);
+    }
+    // 3) copy / move
+    for (int i = 0; i < n; i++) {
+        PasteItem* x = &it[i];
+        InterlockedExchange(&j->cur, i + 1);
+        if (InterlockedCompareExchange(&j->cancel, 0, 0)) break;
+        if (x->state == PI_DONE) { InterlockedIncrement(&j->done); continue; }
+        if (x->state != PI_WAIT) {
+            if (x->err[0]) snprintf(j->err, sizeof j->err, "%s", x->err);
+            continue;
+        }
+        if (InterlockedCompareExchange(&x->state, PI_COPY, PI_WAIT) != PI_WAIT)
+            continue;                             // cancelled this very moment
+        InterlockedExchange(&j->pi_cur, i);
+        t_pi = x;
         char err[256] = {0};
-        if (fs_paste_one(g_paste.paths[i], g_paste.dst, g_paste.move, err,
-                         sizeof err))
-            InterlockedIncrement(&g_paste_done);
-        else if (err[0])
-            snprintf(g_paste_err, sizeof g_paste_err, "%s", err);
-        if (InterlockedCompareExchange(&g_paste_cancel, 0, 0)) break;
+        bool ok = false, whole = false;           // whole: a moved folder is complete
+        bool is_dir = (GetFileAttributesA(x->src) & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (j->move) {
+            CopyTick t = {0, file_name_of(x->src), j};
+            if (MoveFileWithProgressA(x->src, x->dst, paste_progress, &t,
+                                      MOVEFILE_COPY_ALLOWED)) {
+                ok = true;
+            } else if (is_dir) {       // a folder across drives: copy + delete
+                InterlockedIncrement(&j->shown);
+                platform_wake();
+                ok = (whole = fs_copy_to(x->src, x->dst, err, sizeof err)) &&
+                     (undo_add_id(j->undo_id, x->src, x->dst), true) &&
+                     fs_delete_one(x->src, err, sizeof err);
+                if (ok) { InterlockedExchange(&x->state, PI_DONE); InterlockedIncrement(&j->done); }
+                goto landed;
+            } else {
+                copy_err_msg(err, sizeof err, "Move", file_name_of(x->src),
+                             GetLastError());
+            }
+        } else if (is_dir) {
+            ok = fs_copy_to(x->src, x->dst, err, sizeof err);
+        } else {
+            ok = copy_file_prog(x->src, x->dst, false);   // over its stand-in
+            if (!ok)
+                copy_err_msg(err, sizeof err, "Copy", file_name_of(x->src),
+                             GetLastError());
+        }
+        if (ok && x->skip && !j->move && !is_dir) ok = false;   // a moment too late
+        if (ok) {
+            undo_add_id(j->undo_id, x->src, x->dst);
+            InterlockedExchange(&x->state, PI_DONE);
+            InterlockedIncrement(&j->done);
+        }
+    landed:
+        if (!ok) {
+            bool cancel = InterlockedCompareExchange(&j->cancel, 0, 0) != 0;
+            bool skip = x->skip && !whole;        // (never undo a finished move:
+            snprintf(x->err, sizeof x->err, "%s", err);   // it is the only copy)
+            if (skip) {
+                // the name in the target is this paste's own (it created it)
+                if (is_dir) pi_uncopy(x->src, x->dst);
+                else if (!j->move) fsq_delete_file(x->dst);
+                InterlockedExchange(&x->state, PI_CANCEL);
+                pi_forget(j, x);
+            } else {
+                InterlockedExchange(&x->state, cancel ? PI_CANCEL : PI_ERR);
+                if (!cancel && err[0]) snprintf(j->err, sizeof j->err, "%s", err);
+                // the empty stand-in stays (red) until the user dismisses it
+                if (!j->move && !is_dir) x->stub = true;
+            }
+        }
+        t_pi = NULL;
+        InterlockedExchange(&j->pi_cur, -1);
+        InterlockedIncrement(&j->shown);       // its size changed
+        platform_wake();
+    }
+    InterlockedExchange(&j->pi_cur, -1);
+    // cancelled: the stand-ins that were never started go away again
+    for (int i = 0; i < n; i++) {
+        PasteItem* x = &it[i];
+        if (InterlockedCompareExchange(&x->state, PI_CANCEL, PI_WAIT) == PI_WAIT)
+            pi_drop_standin(j, x);
     }
 }
 
 static DWORD WINAPI paste_worker(LPVOID arg) {
-    (void)arg;
-    paste_run_all();
-    InterlockedExchange(&g_paste_running, 2);
+    PJob* j = (PJob*)arg;
+    t_pj = j;
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    paste_run(j);
+    t_pj = NULL;
+    InterlockedExchange(&j->state, PJ_END);
     platform_wake();
     return 0;
 }
 
-static void paste_free_job(void) {
-    for (int i = 0; i < g_paste.count; i++) free(g_paste.paths[i]);
-    free(g_paste.paths);
-    g_paste.paths = NULL;
-    g_paste.count = 0;
+// "45 seconds", "3 minutes" - Explorer's rough time-left wording.
+static void secs_text(double s, char* out, size_t n) {
+    if (s < 1) s = 1;
+    if (s < 60) snprintf(out, n, "%d second%s", (int)s, (int)s == 1 ? "" : "s");
+    else if (s < 3600) snprintf(out, n, "%d minute%s", (int)(s / 60 + 0.5),
+                                (int)(s / 60 + 0.5) == 1 ? "" : "s");
+    else snprintf(out, n, "%.1f hours", s / 3600);
+}
+static PJob* g_sort_pj;            // qsort has no context argument
+static int pi_cmp(const void* a, const void* b) {
+    return _stricmp(g_sort_pj->pi[*(const int*)a].dst,
+                    g_sort_pj->pi[*(const int*)b].dst);
+}
+// The items have their names: sort them for pi_find (once per job).
+static void pj_index(PJob* j) {
+    if (j->ord || !InterlockedCompareExchange(&j->shown, 0, 0)) return;
+    int* o = (int*)malloc(sizeof(int) * (size_t)(j->pi_n ? j->pi_n : 1));
+    if (!o) return;
+    for (int i = 0; i < j->pi_n; i++) o[i] = i;
+    g_sort_pj = j;
+    qsort(o, (size_t)j->pi_n, sizeof(int), pi_cmp);
+    j->ord = o;
+}
+// The pasted item drawn on this row (NULL: none), and its job.  Binary
+// search: a paste of thousands of items must not cost thousands of
+// compares per row.
+static PasteItem* pi_find(const char* path, PJob** jo) {
+    if (!g_pj_live || !path) return NULL;
+    for (int k = 0; k < PJ_MAX; k++) {
+        PJob* j = &g_pj[k];
+        if (j->state == PJ_FREE || !j->ord) continue;
+        int lo = 0, hi = j->pi_n - 1;
+        while (lo <= hi) {
+            int m = (lo + hi) / 2;
+            int c = _stricmp(path, j->pi[j->ord[m]].dst);
+            if (!c) {
+                PasteItem* x = &j->pi[j->ord[m]];
+                if (x->state == PI_CANCEL) break;     // gone; maybe pasted again
+                *jo = j;
+                return x;
+            }
+            if (c < 0) hi = m - 1; else lo = m + 1;
+        }
+    }
+    return NULL;
+}
+// Is this file still being written by a paste?  Its thumbnail / preview
+// must wait: reading a half-copied video or picture again and again (its
+// size changes every frame, so every cache key misses) fought the copy
+// for the disk and kept the thumbnail workers busy for nothing.
+static bool pj_path_busy(const char* path) {
+    if (!g_pj_live || !path) return false;
+    PJob* j = NULL;
+    PasteItem* it = pi_find(path, &j);
+    if (it) return it->state != PI_DONE && it->state != PI_ERR &&
+                   it->state != PI_CANCEL;
+    for (int k = 0; k < PJ_MAX; k++) {         // inside a folder being copied
+        PJob* q = &g_pj[k];
+        if (q->state != PJ_RUN) continue;
+        LONG c = q->pi_cur;
+        if (c >= 0 && c < q->pi_n && q->pi[c].dir &&
+            path_is_within(path, q->pi[c].dst))
+            return true;
+    }
+    return false;
+}
+// A running job pasting INTO this folder (its row shows the whole job).
+static PJob* pj_into(const char* path) {
+    if (!g_pj_live || !path) return NULL;
+    for (int k = 0; k < PJ_MAX; k++)
+        if (g_pj[k].state == PJ_RUN && _stricmp(path, g_pj[k].dst) == 0)
+            return &g_pj[k];
+    return NULL;
+}
+static bool paste_view_quiet(void);     // (defined with the folder watch)
+static bool g_keep_tree_exp = false;           // load_dir keeps open branches
+static void paste_refresh_view(void) {
+    g_keep_tree_exp = true;
+    folder_refresh_keep();
+    g_keep_tree_exp = false;
+}
+// Does the list on screen show this job's folder (or a branch of it)?
+static bool pj_here(const PJob* j) {
+    return path_is_within(g_app.current_path, j->dst) ||
+           (g_app.view_mode == MODE_TREE &&
+            path_is_within(j->dst, g_app.current_path));
+}
+static int g_pb_job = -1;          // the bottom card shows this job (click)
+static PasteItem* g_pb_item;       // ...and this item (NULL: the whole job)
+
+// One running job: speed sample, row index, list re-read.
+static void pj_tick(PJob* j, DWORD now) {
+    if (!j->last_t) { j->last_t = j->hist_t = now; j->last_b = 0; }
+    if (now - j->last_t >= 250) {
+        LONG64 b = InterlockedCompareExchange64(&j->bytes, 0, 0);
+        double sp = (double)(b - j->last_b) * 1000.0 / (double)(now - j->last_t);
+        if (sp < 0) sp = j->speed;         // an item was cancelled: its bytes left
+        j->speed = j->speed <= 0 ? sp : j->speed * 0.75 + sp * 0.25;
+        j->last_b = b;
+        j->last_t = now;
+    }
+    if (now - j->hist_t >= 500) {
+        j->hist_t = now;
+        if (j->hn == PS_HIST) {
+            memmove(j->hist, j->hist + 1, sizeof(float) * (PS_HIST - 1));
+            j->hn--;
+        }
+        j->hist[j->hn++] = (float)j->speed;
+    }
+    pj_index(j);
+    LONG shown = InterlockedCompareExchange(&j->shown, 0, 0);
+    bool here = pj_here(j) && !g_bg_hidden;   // hidden: nothing to show
+    // re-read: when items land, and every 2 s while a folder fills (an
+    // open tree branch / the folder being filled shows its files) - never
+    // faster than every 1.5 s: each re-read lists the folder on a disk
+    // the copy keeps busy.
+    if (InterlockedExchange(&j->redo, 0)) j->last_rd = now - 60000;   // one went away
+    if (j->seen && now - j->last_rd < 1500) return;
+    bool fill = here && now - j->last_rd > 2000 &&
+                (g_app.view_mode == MODE_TREE ||
+                 _stricmp(g_app.current_path, j->dst) != 0);
+    if (here && (shown != j->seen || fill) && paste_view_quiet()) {
+        j->seen = shown;
+        j->last_rd = now;
+        paste_refresh_view();
+    }
 }
 
-// Land a finished job / publish progress (UI thread, every frame).
-static void paste_pump(void) {
-    LONG st = InterlockedCompareExchange(&g_paste_running, 0, 0);
-    if (st == 1) {
-        static DWORD last = 0;
-        if (GetTickCount() - last > 200) {
-            last = GetTickCount();
-            set_status("%s %ld of %d...  (Esc cancels)",
-                       g_paste.move ? "Moving" : "Copying",
-                       (long)g_paste_cur, g_paste.count);
-        }
-        return;
+// A finished job: show the result, keep it only when something failed.
+static void pj_land(PJob* j) {
+    if (j->thread) {
+        WaitForSingleObject(j->thread, INFINITE);
+        CloseHandle(j->thread);
+        j->thread = NULL;
     }
-    if (st != 2) return;
-    if (g_paste_thread) {
-        WaitForSingleObject(g_paste_thread, INFINITE);
-        CloseHandle(g_paste_thread);
-        g_paste_thread = NULL;
-    }
-    InterlockedExchange(&g_paste_running, 0);
-    int done = (int)g_paste_done;
-    bool cancelled = InterlockedCompareExchange(&g_paste_cancel, 0, 0) != 0;
-    if (done > 0) {
+    int done = (int)j->done;
+    bool cancelled = InterlockedCompareExchange(&j->cancel, 0, 0) != 0;
+    pj_index(j);
+    if ((done > 0 || j->ord) && pj_here(j)) {
+        g_keep_tree_exp = true;
         load_dir(g_app.current_path);
+        g_keep_tree_exp = false;
         // Explorer selects what was just pasted - never the top row.
-        int pn = 0;
-        char** pp = undo_rec_paths(g_paste_undo_id, true, &pn);
-        if (pp) {
-            select_paths_in_view(pp, pn);
-            sel_paths_free(pp, pn);
+        if (_stricmp(g_app.current_path, j->dst) == 0) {
+            int pn = 0;
+            char** pp = undo_rec_paths(j->undo_id, true, &pn);
+            if (pp) {
+                select_paths_in_view(pp, pn);
+                sel_paths_free(pp, pn);
+            }
         }
     }
+    j->n_err = 0;
+    for (int i = 0; i < j->pi_n; i++) if (j->pi[i].state == PI_ERR) j->n_err++;
     if (cancelled)
         set_status("Cancelled after %d item%s", done, done == 1 ? "" : "s");
-    else if (g_paste_err[0] && done < g_paste.count)
-        set_status("%s", g_paste_err);
+    else if (j->n_err)
+        set_status("Could not %s %d item%s - click the red item to see why",
+                   j->move ? "move" : "copy", j->n_err, j->n_err == 1 ? "" : "s");
+    else if (j->n_skip)
+        set_status("%s %d item%s, %ld cancelled", j->move ? "Moved" : "Pasted", done,
+                   done == 1 ? "" : "s", (long)j->n_skip);
     else
-        set_status("%s %d item%s", g_paste.move ? "Moved" : "Pasted", done,
+        set_status("%s %d item%s", j->move ? "Moved" : "Pasted", done,
                    done == 1 ? "" : "s");
-    paste_free_job();
+    if (j->n_err && !g_st_running) {
+        InterlockedExchange(&j->state, PJ_RED);   // red rows stay, clickable
+        return;
+    }
+    if (g_pb_job == (int)(j - g_pj)) g_pb_job = -1;
+    pj_free(j);
+}
+
+// The pasted item that is the selected row right now (NULL: none).
+static PasteItem* pj_sel_item(PJob** jo) {
+    *jo = NULL;
+    if (!g_pj_live || g_sel_n <= 0 || g_app.selected < 0 ||
+        (size_t)g_app.selected >= g_app.view_count ||
+        !sel_contains(g_app.selected))
+        return NULL;
+    int ei = g_app.view[g_app.selected];
+    if (ei < 0 || (size_t)ei >= g_app.count) return NULL;
+    return pi_find(g_app.entries[ei].path, jo);
+}
+
+// Land finished jobs / publish progress (UI thread, every frame).
+static void paste_pump(void) {
+    DWORD now = GetTickCount();
+    for (int k = 0; k < PJ_MAX; k++) {
+        PJob* j = &g_pj[k];
+        LONG st = InterlockedCompareExchange(&j->state, 0, 0);
+        if (st == PJ_END) { pj_land(j); continue; }
+        if (st == PJ_RUN) pj_tick(j, now);
+    }
+    pj_count();
+    // The status line shows a paste ONLY while one of its items is the
+    // selected row; deselect it and the line is gone at once.
+    static bool on = false;
+    PJob* j = NULL;
+    PasteItem* it = pj_sel_item(&j);
+    if (!it || !j || j->state != PJ_RUN) {
+        if (on) { g_status_until = 0; on = false; }
+        return;
+    }
+    static DWORD last = 0;
+    if (on && now - last <= 200) return;
+    last = now;
+    on = true;
+    char msg[160], sps[32];
+    LONG64 tot = InterlockedCompareExchange64(&j->total, 0, 0);
+    LONG64 b = InterlockedCompareExchange64(&j->bytes, 0, 0);
+    int k = snprintf(msg, sizeof msg, "%s", j->move ? "Moving" : "Copying");
+    if (tot > 0 && k > 0 && k < (int)sizeof msg) {
+        int pct = (int)(b * 100 / tot);
+        if (pct > 100) pct = 100;
+        k += snprintf(msg + k, sizeof msg - (size_t)k, " %d%%", pct);
+        if (j->speed > 1 && k > 0 && k < (int)sizeof msg) {
+            char t[32];
+            format_size((uint64_t)j->speed, sps, sizeof sps);
+            secs_text((double)(tot - b) / j->speed, t, sizeof t);
+            snprintf(msg + k, sizeof msg - (size_t)k,
+                     "  -  %s/s, about %s left", sps, t);
+        }
+    } else if (k > 0 && k < (int)sizeof msg)
+        snprintf(msg + k, sizeof msg - (size_t)k, " %ld of %d...",
+                 (long)j->cur, j->count);
+    set_status(it->skip ? "Cancelling this item..." : "%s  (Esc cancels this item)", msg);
 }
 
 static bool paste_busy(void) {
-    return InterlockedCompareExchange(&g_paste_running, 0, 0) != 0;
+    for (int k = 0; k < PJ_MAX; k++) {
+        LONG st = InterlockedCompareExchange(&g_pj[k].state, 0, 0);
+        if (st == PJ_RUN || st == PJ_END) return true;
+    }
+    return false;
 }
 
-// Esc while a copy runs: stop after the file in progress.
+// Esc / Delete on selected rows that are still being copied: only THOSE
+// are cancelled, every other copy goes on.  Returns how many.
+static int paste_skip_selected(void) {
+    if (!g_pj_live) return 0;
+    int n = 0;
+    char name[260] = "";
+    for (int i = 0; i < g_sel_n; i++) {
+        int vi = g_sel[i];
+        if (vi < 0 || (size_t)vi >= g_app.view_count) continue;
+        int ei = g_app.view[vi];
+        if (ei < 0 || (size_t)ei >= g_app.count) continue;
+        PJob* j = NULL;
+        PasteItem* x = pi_find(g_app.entries[ei].path, &j);
+        if (!x || !pi_skip(j, x)) continue;
+        snprintf(name, sizeof name, "%s", file_name_of(x->src));
+        n++;
+    }
+    if (n == 1) set_status("Cancelled \"%s\" - the other copies go on", name);
+    else if (n) set_status("Cancelled %d items - the other copies go on", n);
+    return n;
+}
+// Every running copy stops (closing NovaFile and choosing "stop").
 static bool paste_cancel_request(void) {
-    if (InterlockedCompareExchange(&g_paste_running, 0, 0) != 1) return false;
-    InterlockedExchange(&g_paste_cancel, 1);
-    set_status("Cancelling...");
-    return true;
+    bool any = false;
+    for (int k = 0; k < PJ_MAX; k++)
+        if (InterlockedCompareExchange(&g_pj[k].state, 0, 0) == PJ_RUN) {
+            InterlockedExchange(&g_pj[k].cancel, 1);
+            any = true;
+        }
+    if (any) set_status("Cancelling...");
+    return any;
 }
 
 // Start a paste of `paths` into dst (the list is copied).
 static bool paste_start(char** paths, int count, bool move, const char* dst) {
     if (count <= 0 || !dst || !dst[0]) return false;
-    if (is_this_pc(dst)) {
+    if (no_create(dst)) {
         set_status("Open a drive or folder first to paste into it");
         return false;
     }
     for (int i = 0; move && i < count; i++) {
-        int lock = path_lock(paths[i]);
+        int lock = in_bin(paths[i]) ? 3 : path_lock(paths[i]);
         if (!lock) continue;
         set_status("%s", lock_text(lock));
         return false;
     }
-    if (paste_busy()) {
-        set_status("Another copy is still running");
+    // a free slot; else the oldest finished job with red rows makes room
+    PJob* j = NULL;
+    for (int k = 0; k < PJ_MAX && !j; k++)
+        if (g_pj[k].state == PJ_FREE) j = &g_pj[k];
+    for (int k = 0; k < PJ_MAX && !j; k++)
+        if (g_pj[k].state == PJ_RED) {
+            if (g_pb_job == k) g_pb_job = -1;
+            pj_free(&g_pj[k]);
+            j = &g_pj[k];
+        }
+    if (!j) {
+        set_status("%d copies are already running - wait for one to finish",
+                   PJ_MAX);
         return false;
     }
-    paste_free_job();
-    g_paste.paths = (char**)calloc((size_t)count, sizeof(char*));
-    if (!g_paste.paths) return false;
+    j->paths = (char**)calloc((size_t)count, sizeof(char*));
+    j->pi = (PasteItem*)calloc((size_t)count, sizeof(PasteItem));
+    if (!j->paths || !j->pi) { pj_free(j); return false; }
     for (int i = 0; i < count; i++) {
-        g_paste.paths[g_paste.count] = _strdup(paths[i]);
-        if (g_paste.paths[g_paste.count]) g_paste.count++;
+        j->paths[j->count] = _strdup(paths[i]);
+        if (j->paths[j->count]) j->count++;
     }
-    g_paste.move = move;
-    snprintf(g_paste.dst, sizeof g_paste.dst, "%s", dst);
-    InterlockedExchange(&g_paste_cancel, 0);
-    InterlockedExchange(&g_paste_done, 0);
-    InterlockedExchange(&g_paste_cur, 0);
-    InterlockedExchange(&g_paste_running, 1);
-    g_paste_undo_id = undo_begin(move ? UNDO_MOVE : UNDO_COPY);
+    j->pi_n = j->count;
+    for (int i = 0; i < j->pi_n; i++)
+        snprintf(j->pi[i].src, sizeof j->pi[i].src, "%s", j->paths[i]);
+    j->move = move;
+    snprintf(j->dst, sizeof j->dst, "%s", dst);
+    InitializeCriticalSection(&j->cs);
+    j->cs_ok = true;
+    j->pi_cur = -1;
+    j->undo_id = undo_begin(move ? UNDO_MOVE : UNDO_COPY);
+    InterlockedExchange(&j->state, PJ_RUN);
+    pj_count();
     if (!g_st_running)
-        g_paste_thread = CreateThread(NULL, 0, paste_worker, NULL, 0, NULL);
-    if (!g_paste_thread) {                  // selftest, or no thread: inline
-        paste_run_all();
-        InterlockedExchange(&g_paste_running, 2);
+        j->thread = CreateThread(NULL, 0, paste_worker, j, 0, NULL);
+    if (!j->thread) {                       // selftest, or no thread: inline
+        t_pj = j;
+        paste_run(j);
+        t_pj = NULL;
+        InterlockedExchange(&j->state, PJ_END);
         paste_pump();
     }
     return true;
@@ -4554,7 +5360,7 @@ static bool fs_copy_path(char** paths, int count) {
 // ---- in-app panels: confirmation & properties -------------------------
 // The app never opens a system dialog; a delete confirmation and the
 // properties sheet are small panels drawn in the app's own style.
-typedef enum { CONFIRM_NONE = 0, CONFIRM_DELETE, CONFIRM_PROPS } ConfirmKind;
+typedef enum { CONFIRM_NONE = 0, CONFIRM_DELETE } ConfirmKind;
 static ConfirmKind g_confirm_kind = CONFIRM_NONE;
 
 // ---- create a shortcut (.lnk) next to the target ----------------------
@@ -4629,7 +5435,8 @@ static int g_group = 0;
 
 static void set_group(int g) {
     if (g < 0 || g > 4) return;
-    if (g_exm && ex_set_group(g)) return;      // real headings
+    if ((g_exm || ex_is_downloads(g_app.current_path)) && ex_set_group(g))
+        return;                                // real headings
     g_group = g;
     if (g > 0) {
         // Grouping implies sorting by the group's own key.
@@ -4709,7 +5516,7 @@ static void ren_redo(void) {
 
 static void rename_begin(DirEntry* e) {
     if (!e) return;
-    int lock = path_lock(e->path);
+    int lock = in_bin(e->path) ? 3 : path_lock(e->path);
     if (lock) { set_status("%s", lock_text(lock)); return; }
     int vi = -1;
     for (int i = 0; i < (int)g_app.view_count; i++)
@@ -4842,6 +5649,7 @@ static bool g_del_confirmed = false;
 // captured when the confirmation opens so the panel can say which one
 // is about to happen.
 static bool g_del_permanent = false;
+static bool g_del_empty = false;       // the whole Recycle Bin
 
 #include <sddl.h>       // ConvertSidToStringSidW: the user's bin folder
 // SHChangeNotify lives in shlobj.h, which clashes with this file's own
@@ -5042,9 +5850,12 @@ static void delete_confirm(void) {
 }
 
 static void delete_confirm_mode(bool permanent) {
-    int lock = sel_lock();
+    if (paste_skip_selected()) return;   // still being copied: just cancel it
+    bool bin = is_bin(g_app.current_path) && !g_ctx_onside;
+    int lock = bin ? 0 : sel_lock();
     if (lock) { set_status("%s", lock_text(lock)); return; }
-    g_del_permanent = permanent;
+    g_del_permanent = permanent || bin;          // out of the bin = forever
+    g_del_empty = false;
     int n = 0;
     char** paths = sel_paths(&n);
     if (n <= 0) { sel_paths_free(paths, n); return; }
@@ -5068,6 +5879,7 @@ typedef struct {
     char** paths;
     int n;
     bool recycle;
+    bool empty;                  // empty the whole Recycle Bin
     bool* gone;                  // recycle: which items reached the bin
     int done;
     char err[256];
@@ -5081,14 +5893,23 @@ static void del_run(void) {
     DelJob* j = &g_dj;
     j->done = 0;
     j->err[0] = '\0';
-    if (j->recycle) {
+    if (j->empty) {
+        HRESULT hr = SHEmptyRecycleBinW(NULL, NULL, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI |
+                                                        SHERB_NOSOUND);
+        if (SUCCEEDED(hr)) j->done = 1;
+        else snprintf(j->err, sizeof j->err, "Could not empty the Recycle Bin completely");
+    } else if (j->recycle) {
         if (j->gone)
             j->done = fs_recycle_many(j->paths, j->n, j->gone, j->err,
                                       sizeof j->err);
     } else {
         for (int i = 0; i < j->n; i++) {
             char e[256] = {0};
-            if (fs_delete_one(j->paths[i], e, sizeof e)) j->done++;
+            if (fs_delete_one(j->paths[i], e, sizeof e)) {
+                char rec[1100];
+                j->done++;                       // its record goes with it
+                if (bin_record_path(j->paths[i], rec, sizeof rec)) DeleteFileA(rec);
+            }
             else snprintf(j->err, sizeof j->err, "%s", e);
         }
     }
@@ -5126,12 +5947,26 @@ static void del_pump(void) {
         }
     }
     if (j->err[0]) set_status("%s", j->err);
-    for (int i = 0; i < j->n; i++) free(j->paths[i]);
+    bool empty = j->empty, bin = empty;
+    if (empty) bin_all_gone();
+    for (int i = 0; i < j->n; i++) {
+        if (in_bin(j->paths[i])) { bin = true; bin_mark_gone(j->paths[i]); }
+        free(j->paths[i]);
+    }
     free(j->paths);
     free(j->gone);
     bool recycle = j->recycle;
     memset(j, 0, sizeof *j);
     InterlockedExchange(&g_del_running, 0);
+    if (recycle && !g_st_running) bin_relist();   // open or not: ready for the next look
+    if (bin) {
+        bin_relist();
+        if (empty && done) { set_status("The Recycle Bin is empty now"); return; }
+        if (is_bin(g_app.current_path)) {
+            if (done) set_status("Deleted %d item%s forever", done, done == 1 ? "" : "s");
+            return;
+        }
+    }
     if (done > 0) {
         load_dir(g_app.current_path);
         folder_watch_quiet();
@@ -5152,6 +5987,9 @@ static void delete_do(void) {
     }
     DelJob* j = &g_dj;
     memset(j, 0, sizeof *j);
+    j->empty = g_del_empty;
+    g_del_empty = false;
+    if (j->empty && g_st_running) return;        // a test never empties the real bin
     j->recycle = !g_del_permanent && !g_st_running;
     if (j->recycle) {
         // stamp first: the undo only reads bin records from here on
@@ -5178,158 +6016,52 @@ static void delete_do(void) {
 }
 
 // ---- properties ---------------------------------------------------------
-// A small in-app panel with the item's real metadata. Folder size is
-// computed on a worker thread so a big folder never freezes the UI.
-static int g_props_ei = -1;      // entry index, -1 = the folder itself
-static bool g_props_folder = false;
-static unsigned long long g_props_size = 0;
-static bool g_props_size_done = false;
-
-static void props_show_one(DirEntry* e) {
-    if (!e) return;
-    g_props_ei = (int)(e - g_app.entries);
-    g_props_folder = e->is_directory;
-    g_props_size = e->size;
-    g_props_size_done = !e->is_directory;
-    g_app.menu_open = false;
-    g_confirm_kind = CONFIRM_PROPS;
-    g_modal_click_latch = true;        // ctx/menu click: not the panel's
-    if (e->is_directory && !g_props_size_done) props_size_worker(e->path);
-}
-
-static void props_show(void) {
-    if (g_sel_n > 0) {
-        int vi = g_sel[0];
-        if (vi >= 0 && (size_t)vi < g_app.view_count) {
-            int ei = g_app.view[vi];
-            if (ei >= 0 && (size_t)ei < g_app.count) {
-                props_show_one(&g_app.entries[ei]);
-                return;
-            }
-        }
-    }
-    // No selection: the folder itself.
-    g_props_ei = -1;
-    g_props_folder = true;
-    g_props_size = 0;
-    g_props_size_done = false;
-    g_app.menu_open = false;
-    g_confirm_kind = CONFIRM_PROPS;
-    g_modal_click_latch = true;        // ctx/menu click: not the panel's
-    props_size_worker(g_app.current_path);
-}
-
-// Alt+Enter / "Properties": the REAL Windows Properties dialog - exactly
-// what Explorer shows (size on disk, attributes, Security, Details,
-// Previous Versions..., and the combined totals of a multi-selection).
-// Nothing selected = the folder itself.  The in-app panel is only the
-// fallback (the shell refused, This PC, or a test run, which must never
-// open a system window).
+// Alt+Enter / "Properties": always the REAL Windows window - exactly what
+// Explorer opens (Security, Details, Previous Versions..., the totals of a
+// selection, a drive's own page, the Recycle Bin's settings, About this PC).
+// Nothing selected = the open folder itself.
+static const char* shell_name(const char* path);
+static int  g_props_opens = 0;               // selftest: asked for, not opened
+static char g_props_last[1024];
 static void props_real_paths(char** paths, int n) {
-    if (!g_st_running && n > 0 &&
-        shell_properties(g_app.hwnd, paths, n)) {
-        g_app.menu_open = false;
-        set_status("Properties");
+    g_app.menu_open = false;
+    if (!paths || n <= 0 || !paths[0][0]) return;
+    if (is_server(paths[0])) {               // Windows has none for a computer
+        set_status("Windows has no Properties for a computer");
         return;
     }
-    props_show();
+    char* one[1] = {paths[0]};
+    if (is_this_pc(paths[0]) || is_bin(paths[0]) || is_net(paths[0])) {
+        one[0] = (char*)shell_name(paths[0]);
+        paths = one;
+        n = 1;
+    }
+    g_props_opens++;
+    snprintf(g_props_last, sizeof g_props_last, "%s", paths[0]);
+    if (g_st_running) return;                // a test never opens a window
+    bool ok = in_bin(paths[0]) && bin_orig(paths[0])
+                  ? shell_bin_properties(paths, n)
+                  : shell_properties(g_app.hwnd, paths, n);
+    set_status(ok ? "Properties" : "Windows could not open Properties for this");
 }
 static void props_real(void) {
     int n = 0;
     char** ps = sel_paths(&n);
-    if (n > 0) {
-        props_real_paths(ps, n);
-    } else if (g_app.current_path[0] && !is_this_pc(g_app.current_path)) {
+    if (n <= 0) {
         char* one[1] = {g_app.current_path};
         props_real_paths(one, 1);
     } else {
-        props_show();
+        props_real_paths(ps, n);
     }
     sel_paths_free(ps, n);
 }
 
-// ---- async folder size (properties) ------------------------------------
-// A folder's size can mean walking millions of entries; on the UI thread
-// that would freeze the window, so it runs on a worker and the panel
-// shows a spinner until the number lands.
-static unsigned long long fs_dir_size(const char* path) {
-    unsigned long long total = 0;
-    char search[2048];
-    snprintf(search, sizeof(search), "%s\\*", path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(search, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    do {
-        if (strcmp(fd.cFileName, ".") == 0 ||
-            strcmp(fd.cFileName, "..") == 0)
-            continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            char child[2048];
-            snprintf(child, sizeof(child), "%s\\%s", path, fd.cFileName);
-            total += fs_dir_size(child);
-        } else {
-            total += ((unsigned long long)fd.nFileSizeHigh << 32) |
-                     fd.nFileSizeLow;
-        }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    return total;
-}
-
-typedef struct {
-    char path[1024];
-    unsigned long long size;
-    volatile bool done;
-} PropsSizeJob;
-
-static PropsSizeJob g_props_job;
-static char g_props_want[1024];           // folder the OPEN panel waits on
-static volatile LONG g_props_running = 0; // one size walk at a time
-
-static DWORD WINAPI props_size_thread(void* arg) {
-    PropsSizeJob* j = (PropsSizeJob*)arg;
-    j->size = fs_dir_size(j->path);
-    j->done = true;
-    InterlockedExchange(&g_props_running, 0);
-    return 0;
-}
-
-static void props_size_worker(const char* path) {
-    snprintf(g_props_want, sizeof g_props_want, "%s", path);
-    // Never re-arm while a walk is live: a second spawn would overwrite the
-    // LIVE job's path/size mid-read (torn path, the stale thread possibly
-    // writing last).  The panel's pump re-arms once the current walk lands.
-    if (InterlockedCompareExchange(&g_props_running, 1, 0) != 0) return;
-    snprintf(g_props_job.path, sizeof(g_props_job.path), "%s", path);
-    g_props_job.size = 0;
-    g_props_job.done = false;
-    HANDLE h = CreateThread(NULL, 0, props_size_thread, &g_props_job, 0, NULL);
-    if (h) CloseHandle(h);   // detached: props_size_pump() reads the result
-    else {                   // spawn failed: never leave a stuck spinner
-        g_props_job.done = true;
-        InterlockedExchange(&g_props_running, 0);
-    }
-}
-
-// Consumed once per frame by draw_props_panel(): a finished walk for the
-// folder this panel SHOWS lands in g_props_size; a result left over from an
-// EARLIER folder is discarded and the wanted walk re-armed.  Without this
-// poll g_props_size_done never became true for a folder and the Size row
-// said "Calculating..." forever, no matter how fast the worker finished.
-static void props_size_pump(void) {
-    if (g_props_size_done || !g_props_folder) return;
-    if (!g_props_job.done) return;
-    if (strcmp(g_props_job.path, g_props_want) == 0) {
-        g_props_size = g_props_job.size;
-        g_props_size_done = true;
-    } else {
-        props_size_worker(g_props_want);   // stale result: re-arm ours
-    }
-}
-
 // The shell answers to the My Computer CLSID, never to the display name.
 static const char* shell_name(const char* path) {
-    if (is_this_pc(path)) return "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+    if (is_this_pc(path) || is_server(path))       // a computer: never asked itself
+        return "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+    if (is_bin(path)) return "::{645FF040-5081-101B-9F08-00AA002F954E}";
+    if (is_net(path)) return "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
     return path;
 }
 
@@ -5507,6 +6239,7 @@ static void ws_auto_title(int i, char* out, size_t cap) {
     const char* p = ws_path(i);
     if (!p || !p[0]) { snprintf(out, cap, "Home"); return; }
     if (is_this_pc(p)) { snprintf(out, cap, "%s", THIS_PC); return; }
+    if (in_bin(p) && bin_orig(p)) { snprintf(out, cap, "%s", path_name(bin_orig(p))); return; }
     const char* home = platform_get_home_directory();
     if (home && home[0] && _stricmp(p, home) == 0) {
         snprintf(out, cap, "Home");
@@ -5779,7 +6512,7 @@ static bool previewable(const char* name) {
 // Recents / bookmarks (sidebar data)
 // ------------------------------------------------------------
 static void remember_path(const char* path) {
-    if (!path || !path[0]) return;
+    if (!path || !path[0] || is_bin(path) || is_net(path) || in_bin(path)) return;
 
     int found = -1;
     for (int i = 0; i < g_recent_n; i++) {
@@ -5839,22 +6572,32 @@ static void bookmark_toggle(const char* path, const char* label) {
     int i = bookmark_find(path);
     if (i >= 0) {
         remove_bookmark_at(i);
-        set_status("Removed bookmark: %s",
+        set_status("Unpinned from Quick access: %s",
                    label && label[0] ? label : path_name(path));
     } else if (g_bookmark_n >= BOOKMARK_MAX) {
-        set_status("Bookmark list is full");
+        set_status("Quick access is full");
         return;
     } else {
         add_bookmark(path);
-        set_status("Bookmarked: %s",
+        set_status("Pinned to Quick access: %s",
                    label && label[0] ? label : path_name(path));
     }
     build_sidebar();
     settings_save();
 }
 
+static void quick_toggle(const char* path, const char* label);
 static void bookmark_current(void) {
-    bookmark_toggle(g_app.current_path, NULL);
+    quick_toggle(g_app.current_path, NULL);
+}
+
+// One list for both styles: Windows' own Quick access.  A place Windows
+// cannot pin (This PC...) stays in NovaFile's own list.
+static void quick_toggle(const char* path, const char* label) {
+    if (!path || !path[0]) return;
+    if (g_st_running || is_this_pc(path) || is_virt(path) || !dir_exists(path))
+        bookmark_toggle(path, label);
+    else ex_pin(path);
 }
 
 static void side_add(int kind, const char* label, const char* path, bool is_file) {
@@ -5868,7 +6611,13 @@ static void side_add(int kind, const char* label, const char* path, bool is_file
     g_side_n++;
 }
 
-// Rebuilds the whole left pane: Recents, Bookmarks, Storage, Places.
+static bool side_has(int from, int to, const char* path) {   // no row twice
+    for (int k = from; k < to; k++)
+        if (_stricmp(g_side[k].path, path) == 0) return true;
+    return false;
+}
+
+// Rebuilds the whole left pane: Recents, Quick access, Storage, Places.
 static void build_sidebar(void) {
     g_side_n = 0;
     if (g_exm) { ex_build_sidebar(); return; }
@@ -5878,19 +6627,26 @@ static void build_sidebar(void) {
     for (int i = 0; i < g_recent_n && shown < RECENT_MAX; i++) {
         if (!g_recents[i][0]) continue;          // never show empty slots
         side_add(SIDE_ITEM, path_name(g_recents[i]), g_recents[i],
-                 !dir_exists(g_recents[i]) && !is_this_pc(g_recents[i]));
+                 !place_ok(g_recents[i]));
         shown++;
     }
-    // Always reserve RECENT_MAX slots: rows below (Bookmarks, Storage,
+    // Always reserve RECENT_MAX slots: rows below (Quick access, Storage,
     // Places) stay exactly where they are as recents come and go.
     for (int i = shown; i < RECENT_MAX; i++)
         side_add(SIDE_SPACER, "", NULL, false);
 
-    side_add(SIDE_HEAD, "Bookmarks", NULL, false);
-    for (int i = 0; i < g_bookmark_n; i++) {
-        side_add(SIDE_ITEM, g_bookmark_labels[i], g_bookmarks[i],
-                 !dir_exists(g_bookmarks[i]) && !is_this_pc(g_bookmarks[i]));
-    }
+    const char* home = platform_get_home_directory();
+    bool demo = false;
+#ifdef NOVA_DEMO
+    // DEMO BUILD ONLY: NOVA_DEMO_HOME stands in for the user's profile
+    // folder (its name and its Desktop / Documents / ... children).
+    if (getenv("NOVA_DEMO_HOME")) { home = getenv("NOVA_DEMO_HOME"); demo = true; }
+#endif
+    side_add(SIDE_HEAD, "Quick access", NULL, false);
+    int q0 = g_side_n;
+    if (!demo && !g_st_running) ex_qa_ask();
+    ex_quick_rows(home, demo);                   // the same rows in both styles
+    int q1 = g_side_n;
 
     side_add(SIDE_HEAD, "Storage", NULL, false);
 #ifdef NOVA_DEMO
@@ -5934,27 +6690,19 @@ static void build_sidebar(void) {
 demo_places:
 #endif
     side_add(SIDE_HEAD, "Places", NULL, false);
-    side_add(SIDE_ITEM, "This PC", THIS_PC, false);
-    const char* home = platform_get_home_directory();
-#ifdef NOVA_DEMO
-    // DEMO BUILD ONLY: NOVA_DEMO_HOME stands in for the user's profile
-    // folder (its name and its Desktop / Documents / ... children).
-    if (getenv("NOVA_DEMO_HOME")) home = getenv("NOVA_DEMO_HOME");
-#endif
-    side_add(SIDE_ITEM, path_name(home), home, false);
+    if (!side_has(q0, q1, THIS_PC)) side_add(SIDE_ITEM, "This PC", THIS_PC, false);
+    if (!side_has(q0, q1, home)) side_add(SIDE_ITEM, path_name(home), home, false);
 
     static const char* sub[] = {"Desktop", "Downloads", "Documents", "Music",
                                 "Pictures", "Videos", "Favorites"};
     char p[1024];
     for (size_t i = 0; i < sizeof(sub) / sizeof(sub[0]); i++) {
         snprintf(p, sizeof(p), "%s\\%s", home, sub[i]);
-        if (dir_exists(p)) side_add(SIDE_ITEM, sub[i], p, false);
+        if (!side_has(q0, q1, p) && dir_exists(p)) side_add(SIDE_ITEM, sub[i], p, false);
     }
 
-    char sysdrive[8] = "C:";
-    GetEnvironmentVariableA("SystemDrive", sysdrive, (DWORD)sizeof(sysdrive));
-    snprintf(p, sizeof(p), "%s\\$Recycle.Bin", sysdrive);
-    if (dir_exists(p)) side_add(SIDE_ITEM, "$Recycle.Bin", p, false);
+    side_add(SIDE_ITEM, "Network", NET_PATH, false);
+    side_add(SIDE_ITEM, "Recycle Bin", BIN_PATH, false);
 }
 
 // ------------------------------------------------------------
@@ -6154,7 +6902,7 @@ static void icon_fetch(IconEnt* e, const char* path) {
     bool ok = false;
 
     double tq0 = qpc_ms();
-    if (is_this_pc(path) || path[0] == ':') {
+    if (is_this_pc(path) || is_virt(path) || path[0] == ':') {
         // "This PC" is a display NAME, not a path: SHGetFileInfo must get a
         // PIDL (the CLSID converted), otherwise it finds nothing and the
         // sidebar / tab row shows no icon at all.
@@ -6222,7 +6970,10 @@ static HICON icon_for_ex(const char* path, bool is_dir, bool listed) {
         for (int i = 1; i < ICON_CACHE; i++) {
             if (g_icons[i].stamp < oldest) { oldest = g_icons[i].stamp; slot = i; }
         }
-        if (g_icons[slot].icon) DestroyIcon(g_icons[slot].icon);
+        if (g_icons[slot].icon) {
+            spr_drop(g_icons[slot].icon);
+            DestroyIcon(g_icons[slot].icon);
+        }
         if (g_icons[slot].bmp32) {
             smooth_drop(g_icons[slot].bmp32);
             DeleteObject(g_icons[slot].bmp32);
@@ -6286,7 +7037,10 @@ static void icons_clear(void) {
     tc_purge(true, false);   // queued icon jobs now only target corpses
     for (int i = 0; i < ICON_CACHE; i++) {
         if (!g_icons[i].used) continue;
-        if (g_icons[i].icon) DestroyIcon(g_icons[i].icon);
+        if (g_icons[i].icon) {
+            spr_drop(g_icons[i].icon);
+            DestroyIcon(g_icons[i].icon);
+        }
         if (g_icons[i].bmp32) {
             smooth_drop(g_icons[i].bmp32);
             DeleteObject(g_icons[i].bmp32);
@@ -6751,7 +7505,7 @@ static int tbmp_fetch_src(DirEntry* e, int* memo, const char* src, int w, int h,
             *memo = -1;                       // slot reused: fall through
         }
     }
-    if (!s && (zoom_settling() || g_size_drag)) {
+    if (!s && (zoom_settling() || size_dragging())) {
         // The size is still animating: every frame lands on another 32px
         // bucket, and minting (and queueing) a fresh size per frame made
         // the workers decode pictures nobody would ever see - that queue
@@ -6858,6 +7612,9 @@ static void tbmp_clear(void) {
 // next time its folder is shown.
 #define TC_DISK_BYTES_MAX  (300ull << 20)
 #define TC_DISK_BYTES_KEEP (250ull << 20)
+// ...and a picture not looked at for this many days goes too, whatever
+// the size: the cache cleans itself, nobody ever has to empty it.
+#define TC_DISK_DAYS 30
 #define TC_DISK_RECHECK    (64 << 20)
 
 typedef struct {
@@ -6871,7 +7628,9 @@ typedef struct {
     int disk_missed;         // kind 0: the disk stage already looked
     unsigned long long id;   // ...and this is its disk-cache id
     LONG gen;                // g_tc_gen when queued (purge = new gen)
+    int urgent;              // hover preview: goes to the FRONT of each queue
 } TcJob;
+static bool g_tc_urgent = false;   // tc_request: queue the next job at the front
 
 typedef struct {
     char key[1160];
@@ -7473,16 +8232,24 @@ static void tc_disk_sweep(void) {
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) { InterlockedExchange(&g_tc_sweeping, 0); return; }
-    int n = 0;
+    int n = 0, old = 0;
     unsigned long long total = 0;
+    FILETIME nowf;
+    GetSystemTimeAsFileTime(&nowf);
+    unsigned long long cut = (((unsigned long long)nowf.dwHighDateTime << 32) |
+                              nowf.dwLowDateTime) -
+                             (unsigned long long)TC_DISK_DAYS * 864000000000ull;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (!tc_cache_file(fd.cFileName)) continue;
         n++;
         total += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        if ((((unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32) |
+             fd.ftLastWriteTime.dwLowDateTime) < cut)
+            old++;
     } while (FindNextFileA(h, &fd));
     FindClose(h);
-    if (n <= TC_DISK_MAX && total <= TC_DISK_BYTES_MAX) {
+    if (n <= TC_DISK_MAX && total <= TC_DISK_BYTES_MAX && !old) {
         InterlockedExchange(&g_tc_sweeping, 0);
         return;
     }
@@ -7510,9 +8277,11 @@ static void tc_disk_sweep(void) {
     int left = got;
     bool over_n = got > TC_DISK_MAX, over_b = total > TC_DISK_BYTES_MAX;
     for (int i = 0; i < got; i++) {
-        bool need = (over_n && left > TC_DISK_KEEP) ||
+        bool stale = ((((unsigned long long)arr[i].t.dwHighDateTime << 32) |
+                       arr[i].t.dwLowDateTime) < cut);
+        bool need = stale || (over_n && left > TC_DISK_KEEP) ||
                     (over_b && total > TC_DISK_BYTES_KEEP);
-        if (!need) break;
+        if (!need) break;                // (oldest first: the rest are newer)
         char f[MAX_PATH + 8];
         snprintf(f, sizeof(f), "%s\\%s", g_tc_dir, arr[i].name);
         if (DeleteFileA(f)) {
@@ -7970,7 +8739,7 @@ static void tc_icon_job(TcDone* d, const TcJob* job) {
                             (UINT)sizeof(fi),
                             SHGFI_ICON | SHGFI_LARGEICON |
                             SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) != 0;
-    } else if (is_this_pc(job->path) || job->path[0] == ':') {
+    } else if (is_this_pc(job->path) || is_virt(job->path) || job->path[0] == ':') {
         // "This PC" is a display NAME, not a path: SHGetFileInfo must
         // get a PIDL (the CLSID converted), else it finds nothing.
         wchar_t wclsid[128];
@@ -8131,14 +8900,22 @@ static DWORD WINAPI tc_worker(void* arg) {
                     } else if (cpu && g_tc_fqn < TC_QMAX) {
                         job.disk_missed = 1;
                         job.id = id;
-                        g_tc_fq[(g_tc_fqh + g_tc_fqn) % TC_QMAX] = job;
+                        if (job.urgent) {           // hover preview: first
+                            g_tc_fqh = (g_tc_fqh + TC_QMAX - 1) % TC_QMAX;
+                            g_tc_fq[g_tc_fqh] = job;
+                        } else
+                            g_tc_fq[(g_tc_fqh + g_tc_fqn) % TC_QMAX] = job;
                         g_tc_fqn++;
                         fwd = true;
                         InterlockedDecrement(&g_tc_inflight);
                     } else if (!cpu && g_tc_qn < TC_QMAX) {
                         job.disk_missed = 1;
                         job.id = id;
-                        g_tc_q[(g_tc_qh + g_tc_qn) % TC_QMAX] = job;
+                        if (job.urgent) {           // hover preview: first
+                            g_tc_qh = (g_tc_qh + TC_QMAX - 1) % TC_QMAX;
+                            g_tc_q[g_tc_qh] = job;
+                        } else
+                            g_tc_q[(g_tc_qh + g_tc_qn) % TC_QMAX] = job;
                         g_tc_qn++;
                         fwd = true;
                         InterlockedDecrement(&g_tc_inflight);
@@ -8295,20 +9072,29 @@ static bool tc_request(const char* path, int w, int h, int bg, int slot) {
     job.h = h;
     job.bg = bg;
     job.gen = g_tc_gen;
+    job.urgent = g_tc_urgent ? 1 : 0;
     bool ok = false;
     bool fast = fast_thumb_name(path);
-    if (!fast && jpeg_thumb_name(path)) {   // the size to prefetch photos at
+    if (!fast && jpeg_thumb_name(path) && !job.urgent) {   // prefetch size
         g_pf_bw = w;
         g_pf_bh = h;
     }
     EnterCriticalSection(&g_tc_cs);
     if (fast && g_tc_fqn < TC_QMAX) {
-        g_tc_fq[(g_tc_fqh + g_tc_fqn) % TC_QMAX] = job;
+        if (job.urgent) {                   // hover preview: first
+            g_tc_fqh = (g_tc_fqh + TC_QMAX - 1) % TC_QMAX;
+            g_tc_fq[g_tc_fqh] = job;
+        } else
+            g_tc_fq[(g_tc_fqh + g_tc_fqn) % TC_QMAX] = job;
         g_tc_fqn++;
         ok = true;
         g_ntb_q++;
     } else if (!fast && g_tc_dqn < TC_QMAX) {
-        g_tc_dq[(g_tc_dqh + g_tc_dqn) % TC_QMAX] = job;   // disk stage first
+        if (job.urgent) {                   // hover preview: first
+            g_tc_dqh = (g_tc_dqh + TC_QMAX - 1) % TC_QMAX;
+            g_tc_dq[g_tc_dqh] = job;
+        } else
+            g_tc_dq[(g_tc_dqh + g_tc_dqn) % TC_QMAX] = job;   // disk stage first
         g_tc_dqn++;
         ok = true;
         g_ntb_q++;
@@ -9752,7 +10538,7 @@ static HBITMAP smooth_scale_build(HBITMAP hbm, int sw, int sh, int dw, int dh) {
 // AlphaBlend a shell bitmap into the box (aspect preserved, centered).
 static void draw_hbitmap(HBITMAP hbm, int x, int y, int w, int h) {
     if (!hbm || w <= 0 || h <= 0) return;
-    HDC dst = (HDC)renderer_paint_dc(g_app.renderer);
+    HDC dst = (HDC)renderer_draw_dc(g_app.renderer);
     HDC src = thumb_dc();
     if (!dst || !src) return;
 
@@ -9784,11 +10570,13 @@ static void draw_hbitmap(HBITMAP hbm, int x, int y, int w, int h) {
     // Over this frame's build budget (or mid-zoom, where the size will
     // change again next frame anyway): draw the nearest copy already made
     // if there is one, and build the exact one on a later frame.
-    bool moving = zoom_settling() || g_size_drag;
+    bool moving = zoom_settling() || size_dragging();
     if (moving || g_smooth_spent >= SMOOTH_FRAME_MS) {
         int nw = 0, nh = 0;
         HBITMAP near_bm = smooth_nearest(hbm, dw, &nw, &nh);
-        if (near_bm && (nw != dw || nh != dh)) {
+        // (a tiny list icon blown up is all blocks: build a real one then)
+        if (near_bm && (nw != dw || nh != dh) &&
+            (nw * 2 >= dw || g_smooth_spent >= SMOOTH_FRAME_MS)) {
             g_smooth_owed = true;
             sm = near_bm;
             sw = nw;
@@ -9806,6 +10594,7 @@ static void draw_hbitmap(HBITMAP hbm, int x, int y, int w, int h) {
         }
     }
     sm = smooth_scale(hbm, sw, sh, dw, dh);
+    bool topdown = sm != NULL;          // smooth copies are top-down DIBs
     if (sm) {
         hbm = sm;
         sw = dw;
@@ -9816,6 +10605,16 @@ static void draw_hbitmap(HBITMAP hbm, int x, int y, int w, int h) {
             ndbg("HBM smoothFAIL %dx%d -> %dx%d\r\n", sw, sh, dw, dh);
     }
 
+    // 1:1 from a 32-bit DIB (the usual case: the cached smooth copy):
+    // blended straight into the frame, no GDI call
+    if (topdown && sw == dw && sh == dh) {
+        DIBSECTION ds;
+        if (GetObjectA(hbm, (int)sizeof ds, &ds) == (int)sizeof ds &&
+            ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == 32 &&
+            renderer_blend_bgra(ds.dsBm.bmBits, dw, dh, ds.dsBm.bmWidthBytes,
+                                x + (w - dw) / 2, y + (h - dh) / 2))
+            return;
+    }
     HGDIOBJ old = SelectObject(src, hbm);
 
     BLENDFUNCTION bf;
@@ -10500,6 +11299,14 @@ static int col_w_of(int k) {
 }
 
 static void col_metrics(Layout* L, int x, int w, int y, int pad) {
+    // Both styles: rows stop short of the right edge.  The strip beside
+    // them is empty folder background: a click there deselects, a drag
+    // draws the selection box, a right click opens the folder's own menu.
+    L->gutter = 0;
+    if (!L->hlist && !mode_is_grid())
+        L->gutter = SC(w >= SC(560) ? 28 : w >= SC(360) ? 18 : 12);
+    L->row_w = L->gutter ? w - pad - L->gutter : w;
+    pad += L->gutter;
     int S = SC(col_w_of(0)), M = SC(col_w_of(1)), T = SC(col_w_of(2));
     int right = x + w - pad;
     // Whether the columns show depends ONLY on the pane width (never on how
@@ -10535,7 +11342,7 @@ static void col_metrics(Layout* L, int x, int w, int y, int pad) {
             if (M < SC(80)) M = SC(80);
         }
     } else if (lvl == 1) {
-        T = SC(30);
+        T = L->gutter == SC(12) ? SC(18) : SC(30);   // the date still fits whole
         S = 0;
         if (M > SC(100)) M = SC(100);   // date only fits - rest to Name
         if (M > room - T) M = room - T;
@@ -10633,6 +11440,33 @@ static void nav_row_metrics(Layout* L, int ax, int aw, int y2) {
     if (L->addr_field.w < 0) L->addr_field.w = 0;
 }
 
+// Inside a deleted folder: "Recycle Bin > its real name > ...".
+static bool bin_crumbs(const char* cp) {
+    char root[1024];
+    if (!in_bin(cp)) return false;
+    const char* c = cp + 2;                    // X:\$Recycle.Bin\SID\$Rabc\...
+    for (int i = 0; i < 3 && c; i++) c = strchr(c + 1, '\\');
+    int rl = c ? (int)(c - cp) : (int)strlen(cp);
+    snprintf(root, sizeof root, "%.*s", rl, cp);
+    const char* was = bin_orig(root);
+    if (!was) return false;
+    snprintf(g_crumb_label[0], sizeof g_crumb_label[0], "%s", BIN_PATH);
+    snprintf(g_crumb_path[0], sizeof g_crumb_path[0], "%s", BIN_PATH);
+    snprintf(g_crumb_label[1], sizeof g_crumb_label[0], "%s", path_name(was));
+    snprintf(g_crumb_path[1], sizeof g_crumb_path[0], "%s", root);
+    g_crumb_n = 2;
+    while (c && c[1] && g_crumb_n < CRUMB_MAX) {
+        const char* e = strchr(c + 1, '\\');
+        int end = e ? (int)(e - cp) : (int)strlen(cp);
+        snprintf(g_crumb_label[g_crumb_n], sizeof g_crumb_label[0], "%.*s",
+                 (int)(cp + end - c - 1), c + 1);
+        snprintf(g_crumb_path[g_crumb_n], sizeof g_crumb_path[0], "%.*s", end, cp);
+        g_crumb_n++;
+        c = e;
+    }
+    return true;
+}
+
 // Breadcrumb segments of `path`, sized to the address field just laid out.
 // Extracted from compute_layout so a split pane can recompute its own crumbs
 // from its own folder: the globals g_crumb_* always describe the path being
@@ -10644,6 +11478,12 @@ static void compute_crumbs(Layout* L, const char* path) {
         snprintf(g_crumb_label[0], sizeof(g_crumb_label[0]), "%s", THIS_PC);
         snprintf(g_crumb_path[0], sizeof(g_crumb_path[0]), "%s", THIS_PC);
         g_crumb_n = 1;
+    } else if (is_bin(cp) || is_net(cp)) {
+        snprintf(g_crumb_label[0], sizeof(g_crumb_label[0]), "%s", is_bin(cp) ? BIN_PATH : NET_PATH);
+        snprintf(g_crumb_path[0], sizeof(g_crumb_path[0]), "%s", g_crumb_label[0]);
+        g_crumb_n = 1;
+    } else if (bin_crumbs(cp)) {
+        // inside a deleted folder: "Recycle Bin > its real name > ..."
     } else if (path_under_desktop(cp)) {
         // The Desktop folder is its OWN namespace: the bar reads
         // "Desktop > Sub", never "This PC > C: > Users > ... > Desktop".
@@ -10683,8 +11523,9 @@ static void compute_crumbs(Layout* L, const char* path) {
     } else if (cp[0]) {
         // Explorer-style: every real path hangs under "This PC", so a
         // drive reads "This PC > D:\" (and the segment is clickable).
-        snprintf(g_crumb_label[0], sizeof(g_crumb_label[0]), "%s", THIS_PC);
-        snprintf(g_crumb_path[0], sizeof(g_crumb_path[0]), "%s", THIS_PC);
+        // (a network path hangs under "Network" the same way)
+        snprintf(g_crumb_label[0], sizeof(g_crumb_label[0]), "%s", is_unc(cp) ? NET_PATH : THIS_PC);
+        snprintf(g_crumb_path[0], sizeof(g_crumb_path[0]), "%s", g_crumb_label[0]);
         g_crumb_n = 1;
         int plen = (int)strlen(cp);
         int cstart = 0;
@@ -10763,7 +11604,9 @@ static void compute_layout(Layout* L, int w, int h) {
     L->toolbar_h = SC(TOOLBAR_H);
     L->status_h = SC(STATUS_H);
     // animated: slides closed / open (Ctrl+S, the top-left panel button)
-    L->sidebar_w = (int)(SC(SIDEBAR_W) * g_side_anim + 0.5f);
+    int sw = side_w_max(w);
+    if (sw > g_side_w) sw = g_side_w;
+    L->sidebar_w = (int)(SC(sw) * g_side_anim + 0.5f);
     L->list_head_h = SC(LIST_HEAD_H);
     L->row_h = (int)(SC(ROW_H) * ROW_Z(g_zoom) + 0.5f);
     if (L->row_h < SC(22)) L->row_h = SC(22);        // text must still fit
@@ -10778,13 +11621,13 @@ static void compute_layout(Layout* L, int w, int h) {
     L->text_med = SC(14);
     L->text_small = SC(12);
     L->btn_h = SC(BTN_H);
-    L->side_head_h = SC(24);
-    L->side_row_h = SC(26);
+    L->side_head_h = SC(34);
+    L->side_row_h = SC(32);
     L->radius = SC(6);
     L->icon_s = SC(16);
     if (g_exm) {                                      // Explorer's 9 pt text
         L->text_h = L->text_med = L->text_small = SC(12);
-        L->side_row_h = SC(32);
+        L->side_head_h = SC(24);
         L->radius = SC(4);
     }
 
@@ -10992,6 +11835,8 @@ static void compute_layout(Layout* L, int w, int h) {
 
     L->side_scroll_max = content_h - (L->side_panel.h - SC(8));
     if (L->side_scroll_max < 0) L->side_scroll_max = 0;
+    if (!g_exm && L->side_scroll_max > 0)        // rows stay clear of the bar
+        for (int i = 0; i < g_side_n; i++) g_side[i].rect.w -= SC(8);
     if (g_side_scroll > L->side_scroll_max) g_side_scroll = L->side_scroll_max;
     if (g_side_scroll < 0) g_side_scroll = 0;
 
@@ -11140,11 +11985,111 @@ static void box(int x, int y, int w, int h, Color c) {
 // and thumbnails are blitted to): the ANSI font has no star glyph, and a
 // text character would not scale with DPI.  Outline = not a favorite,
 // filled = a favorite.
-static void draw_star(int cx, int cy, int r, bool filled, Color c) {
-    if (r < 2) return;
-    HDC dc = (HDC)renderer_paint_dc(g_app.renderer);
-    if (!dc) return;
+// ---- GDI sprites --------------------------------------------------------
+// Small shapes GDI draws slowly (a filled polygon, DrawIconEx) are drawn
+// ONCE into a cached premultiplied bitmap and then just alpha-blitted:
+// the star on every row and the sidebar icons cost ~40% of a frame.
+// The shape is drawn on black and on white; the difference gives each
+// pixel's coverage, so the blit shows exactly the pixels GDI drew.
+typedef void (*SprDraw)(HDC dc, const void* arg);
+typedef struct { unsigned long long key; int w, h; HBITMAP bm; DWORD used; unsigned char* bits; const void* src; } Sprite;
+#define SPR_N 96
+static Sprite g_spr[SPR_N];
+static HDC g_spr_dc;
+static const void* g_spr_src;   // the icon a sprite is being made from
+// An icon handle is about to be destroyed: Windows may hand the same
+// value out again for another picture, so its sprites go with it.
+static void spr_drop(const void* src) {
+    if (!src) return;
+    for (int i = 0; i < SPR_N; i++)
+        if (g_spr[i].bm && g_spr[i].src == src) {
+            DeleteObject(g_spr[i].bm);
+            memset(&g_spr[i], 0, sizeof g_spr[i]);
+        }
+}
+static HBITMAP spr_dib(HDC ref, int w, int h, unsigned char** bits) {
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    return CreateDIBSection(ref, &bi, DIB_RGB_COLORS, (void**)bits, NULL, 0);
+}
+static bool sprite_draw(unsigned long long key, int x, int y, int w, int h,
+                        SprDraw fn, const void* arg) {
+    HDC dst = (HDC)renderer_draw_dc(g_app.renderer);
+    if (!dst || w <= 0 || h <= 0 || w > 512 || h > 512) return false;
+    if (!g_spr_dc) g_spr_dc = CreateCompatibleDC(dst);
+    if (!g_spr_dc) return false;
+    Sprite* sp = NULL;
+    int old = 0;
+    for (int i = 0; i < SPR_N; i++) {
+        if (g_spr[i].bm && g_spr[i].key == key && g_spr[i].w == w && g_spr[i].h == h) {
+            sp = &g_spr[i];
+            break;
+        }
+        if (g_spr[i].used < g_spr[old].used) old = i;
+    }
+    if (!sp) {
+        unsigned char *kb = NULL, *wb = NULL, *ob = NULL;
+        HBITMAP bk = spr_dib(dst, w, h, &kb), bw = spr_dib(dst, w, h, &wb);
+        HBITMAP out = spr_dib(dst, w, h, &ob);
+        HDC t = CreateCompatibleDC(dst);
+        bool ok = bk && bw && out && t;
+        if (ok) {
+            size_t n = (size_t)w * h * 4;
+            memset(kb, 0, n);
+            memset(wb, 255, n);
+            HGDIOBJ o = SelectObject(t, bk);
+            fn(t, arg);
+            SelectObject(t, bw);
+            fn(t, arg);
+            SelectObject(t, o);
+            GdiFlush();
+            for (size_t i = 0; i < n; i += 4) {
+                int d = 0;
+                for (int k = 0; k < 3; k++) {
+                    int v = wb[i + k] - kb[i + k];
+                    if (v > d) d = v;
+                }
+                int a = 255 - d;
+                ob[i] = kb[i];  ob[i + 1] = kb[i + 1];  ob[i + 2] = kb[i + 2];
+                ob[i + 3] = (unsigned char)(a < 0 ? 0 : a);
+            }
+        }
+        if (t) DeleteDC(t);
+        if (bk) DeleteObject(bk);
+        if (bw) DeleteObject(bw);
+        if (!ok) {
+            if (out) DeleteObject(out);
+            return false;
+        }
+        sp = &g_spr[old];
+        if (sp->bm) DeleteObject(sp->bm);
+        sp->key = key;
+        sp->w = w;
+        sp->h = h;
+        sp->bm = out;
+        sp->bits = ob;
+        sp->src = g_spr_src;
+    }
+    sp->used = GetTickCount();
+    if (renderer_blend_bgra(sp->bits, w, h, w * 4, x, y)) return true;
+    HGDIOBJ o = SelectObject(g_spr_dc, sp->bm);
+    BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    AlphaBlend(dst, x, y, w, h, g_spr_dc, 0, 0, w, h, bf);
+    SelectObject(g_spr_dc, o);
+    return true;
+}
+static unsigned long long spr_hash(const char* s, unsigned long long h) {
+    for (; s && *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ull;
+    return h;
+}
 
+typedef struct { int r; bool filled; COLORREF cr; } StarArg;
+static void star_poly(HDC dc, int cx, int cy, int r, bool filled, COLORREF cr) {
     POINT p[10];
     for (int i = 0; i < 10; i++) {
         double a = -RAD_PI / 2.0 + (double)i * (RAD_PI / 5.0);
@@ -11152,11 +12097,6 @@ static void draw_star(int cx, int cy, int r, bool filled, Color c) {
         p[i].x = cx + (int)(cos(a) * rr + 0.5);
         p[i].y = cy + (int)(sin(a) * rr + 0.5);
     }
-    COLORREF cr = RGB((int)(c.r * 255.0f + 0.5f),
-                      (int)(c.g * 255.0f + 0.5f),
-                      (int)(c.b * 255.0f + 0.5f));
-    // The pen/brush are created and dropped right here, exactly like the
-    // renderer's own per-call pen - no GDI handles survive the frame.
     HBRUSH br = filled ? CreateSolidBrush(cr)
                        : (HBRUSH)GetStockObject(NULL_BRUSH);
     HPEN pen = CreatePen(PS_SOLID, 1, cr);
@@ -11168,6 +12108,25 @@ static void draw_star(int cx, int cy, int r, bool filled, Color c) {
     SelectObject(dc, old_br);
     DeleteObject(pen);
     if (filled) DeleteObject(br);
+}
+static void star_spr(HDC dc, const void* a) {
+    const StarArg* s = (const StarArg*)a;
+    star_poly(dc, s->r + 2, s->r + 2, s->r, s->filled, s->cr);
+}
+
+static void draw_star(int cx, int cy, int r, bool filled, Color c) {
+    if (r < 2) return;
+    HDC dc = (HDC)renderer_draw_dc(g_app.renderer);
+    if (!dc) return;
+    COLORREF cr0 = RGB((int)(c.r * 255.0f + 0.5f),
+                       (int)(c.g * 255.0f + 0.5f),
+                       (int)(c.b * 255.0f + 0.5f));
+    StarArg sa = {r, filled, cr0};
+    unsigned long long key = 0x5354415200000000ull ^ ((unsigned long long)cr0 << 9) ^
+                             ((unsigned long long)r << 1) ^ (filled ? 1u : 0u);
+    if (sprite_draw(key, cx - r - 2, cy - r - 2, 2 * r + 5, 2 * r + 5, star_spr, &sa))
+        return;
+    star_poly(dc, cx, cy, r, filled, cr0);       // (no memory: draw directly)
 }
 
 static void text_px(const char* s, int x, int y, int px, Color c) {
@@ -11305,6 +12264,14 @@ static int text_caret_from_x(const char* buf, int x0, int px, int mx) {
 // max_x = the right edge of the VISIBLE text area (same limit the caret
 // uses): a selection that runs past it is clipped so the highlight can
 // never paint outside the field box, however narrow the pane is.
+// Where a one-line field's text starts so that the LETTERS sit in the middle
+// of the box: the font's cell is centred, then lifted by the little that its
+// room for accents is larger than its room for tails.
+static int field_ty(const RectI* r, int px) {
+    int lh = renderer_text_height(g_app.renderer, (float)px);
+    if (lh < px) lh = px;
+    return r->y + (r->h - lh) / 2 - (px + 8) / 16;
+}
 static void field_selection(const char* buf, int caret, int anchor,
                             int x0, int y, int px, int line_h, int max_x) {
     int lo = text_lo(caret, anchor), hi = text_hi(caret, anchor);
@@ -11577,13 +12544,26 @@ static void draw_file_icon(int x, int y, int w, int h) {
 // ------------------------------------------------------------
 // Item icons: shell thumbnail -> image preview -> Windows icon -> drawn
 // ------------------------------------------------------------
+typedef struct { HICON ic; int w, h; } IconArg;
+static void icon_spr(HDC dc, const void* a) {
+    const IconArg* i = (const IconArg*)a;
+    DrawIconEx(dc, 0, 0, i->ic, i->w, i->h, 0, NULL, DI_NORMAL);
+}
 static bool draw_hicon_at(const char* path, bool is_dir, int x, int y, int w,
                           int h) {
     HICON ic = icon_for(path, is_dir);
     if (!ic) return false;
-    HDC dc = (HDC)renderer_paint_dc(g_app.renderer);
+    HDC dc = (HDC)renderer_draw_dc(g_app.renderer);
     if (!dc) return false;
-    DrawIconEx(dc, x, y, ic, w, h, 0, NULL, DI_NORMAL);
+    // DrawIconEx every frame was slow: drawn once, then blitted (the key
+    // has the path too, so a recycled icon handle can never show)
+    IconArg ia = {ic, w, h};
+    unsigned long long key = spr_hash(path, 0x49434f4e00000000ull ^ (is_dir ? 7u : 0u)) ^
+                             (unsigned long long)(uintptr_t)ic;
+    g_spr_src = ic;
+    bool done = sprite_draw(key, x, y, w, h, icon_spr, &ia);
+    g_spr_src = NULL;
+    if (!done) DrawIconEx((HDC)renderer_draw_dc(g_app.renderer), x, y, ic, w, h, 0, NULL, DI_NORMAL);
     return true;
 }
 
@@ -11593,7 +12573,7 @@ static bool draw_hicon_at(const char* path, bool is_dir, int x, int y, int w,
 static bool draw_hicon_e(DirEntry* e, int x, int y, int w, int h) {
     HICON ic = icon_for_e(e);
     if (!ic) return false;
-    HDC dc = (HDC)renderer_paint_dc(g_app.renderer);
+    HDC dc = (HDC)renderer_draw_dc(g_app.renderer);
     if (!dc) return false;
     // Round 14: the smooth treatment now covers EVERY cell size. Cells
     // used to need w > SC(40) to reach the capture below - details/list
@@ -12730,7 +13710,9 @@ static void draw_item_icon(DirEntry* e, int x, int y, int w, int h) {
     //   fetched OFF the UI thread - this only queues the job. Skipped
     //   entirely when the thumbnail switch in Settings is OFF.
     HBITMAP hb = NULL;
-    if (cmd_enabled(CMD_THUMBS)) (void)tbmp_fetch_e(e, w, h, &hb);
+    if (cmd_enabled(CMD_THUMBS) && !(g_pj_live && !e->is_directory &&
+                                     pj_path_busy(e->path)))
+        (void)tbmp_fetch_e(e, w, h, &hb);
     if (hb) {
         g_ndi_tb++;                          // TEMP diag
         {
@@ -12767,14 +13749,15 @@ static Color focus_border(void) {
 // One text field, used by the address bar. The placeholder stays visible
 // while the field is focused and empty; the caret is a thin blinking bar,
 // the same treatment the inline rename field uses.
+#define ADDR_TX (g_exm ? 8 : 11)       // as far in as the folder names
 static void draw_field(const Layout* L, const RectI* r, const char* buf,
                        bool focused, const char* placeholder) {
     rrect(r->x, r->y, r->w, r->h, L->radius, P->field,
           focused ? focus_border() : P->border, focused ? 1.5f : 1.0f);
 
-    int ty = r->y + (r->h - L->text_h) / 2;
-    int tx = r->x + SC(8);
+    int tx = r->x + SC(ADDR_TX);
     int px = L->text_med;
+    int ty = field_ty(r, px), lh = renderer_text_height(g_app.renderer, (float)px);
     bool is_ph = (buf[0] == '\0');
 
     // selection + caret through the shared input style (identical to the
@@ -12783,32 +13766,40 @@ static void draw_field(const Layout* L, const RectI* r, const char* buf,
     // ending in "..." (see field_scroll_fit).
     if (is_ph) {
         char shown[1024];
-        fit_text(placeholder, shown, sizeof(shown), r->w - SC(16), px);
+        fit_text(placeholder, shown, sizeof(shown), r->w - SC(ADDR_TX + 8), px);
         text_px(shown, tx, ty, px, P->dim);
-        field_caret("", 0, focused, tx, ty, px, L->text_h,
+        field_caret("", 0, focused, tx, ty, px, lh,
                     r->x + r->w - SC(4));
         return;
     }
     int first = g_addr_first_inl =
         field_scroll_fit(buf, g_app.addr_caret, g_addr_first_inl,
-                         r->w - SC(16), px);
+                         r->w - SC(ADDR_TX + 8), px);
     int car = g_app.addr_caret - first, anc = g_app.addr_anchor - first;
     if (anc < 0) anc = 0;
-    field_selection(buf + first, car, anc, tx, ty, px, L->text_h,
+    field_selection(buf + first, car, anc, tx, ty, px, lh,
                     r->x + r->w - SC(4));
-    field_text_from(buf, first, tx, ty, px, r->w - SC(16), P->text);
-    field_caret(buf + first, car, focused, tx, ty, px, L->text_h,
+    field_text_from(buf, first, tx, ty, px, r->w - SC(ADDR_TX + 8), P->text);
+    field_caret(buf + first, car, focused, tx, ty, px, lh,
                 r->x + r->w - SC(4));
 }
 
 // The search box: magnifier on the left, text/placeholder, a clear (x)
 // once a query exists - all in the same row as the address field.
+#define POP_TX 40                      // text start inside the panels' fields
+enum { SK_ALL = 0, SK_FOLDER, SK_PIC, SK_VIDEO, SK_DOC, SK_SOUND, SK_N };
+static const char* const k_kind[SK_N] = {"All", "Folders", "Pictures", "Videos",
+                                         "Documents", "Music"};
+static bool ex_addr_run(const char* typed);           // explorer_mode.c
+static bool srch_on(void) { return g_app.search_buf[0] || g_app.search_kind; }
+static void srch_clear(void) { g_app.search_buf[0] = '\0'; g_app.search_kind = SK_ALL; }
 static void draw_search_field(const Layout* L, const InputState* in) {
     const RectI* r = &L->search_field;
     if (r->w <= 0) return;
     bool focused = g_app.search_focused;
     bool hov = inside(r, in->x, in->y);
-    bool has_query = (g_app.search_buf[0] != '\0');
+    bool panel = focused && g_search_popup_open;     // the text lives there
+    bool has_query = g_app.search_buf[0] != '\0' && !panel;
     // The search box is the one control people hunt for, so it gets the
     // friendlier pill shape, a thicker accent ring while active and a
     // tinted magnifier that lights up as soon as there is a query.
@@ -12842,9 +13833,9 @@ static void draw_search_field(const Layout* L, const InputState* in) {
     // no other component's layout changes.
     int line_h = renderer_text_height(g_app.renderer, (float)px);
     if (line_h < 1) line_h = L->text_h;   // metricless safety net
-    int ty = r->y + (r->h - line_h) / 2;
+    int ty = field_ty(r, px);
     int maxw = r->w - (tx - r->x) - SC(6) - (has_query || g_exm ? SC(20) : 0);
-    bool show_ph = !has_query && !focused;   // placeholder only when idle+empty
+    bool show_ph = !has_query && (!focused || panel);   // placeholder only when idle+empty
 
     // selection + caret through the shared input style
     if (has_query)
@@ -12853,7 +13844,8 @@ static void draw_search_field(const Layout* L, const InputState* in) {
                         r->x + r->w - SC(4) - (has_query ? SC(20) : 0));
 
     char shown[512], ph_ex[160];
-    const char* ph = "Search files and folders...";
+    const char* ph = panel ? "Searching..." : "Search files and folders...";
+    if (g_app.search_kind && !panel) { ph = k_kind[g_app.search_kind]; if (!has_query) ic = P->accent; }
     if (g_exm) {                              // "Search Projects"
         const char* nm = path_name(g_app.current_path);
         snprintf(ph_ex, sizeof ph_ex, "Search %.140s",
@@ -12865,10 +13857,10 @@ static void draw_search_field(const Layout* L, const InputState* in) {
     text_px(shown, tx, ty, px, has_query ? P->text : P->dim);
 
     field_caret(has_query ? g_app.search_buf : "", g_app.search_caret,
-                focused, tx, ty, px, line_h,
+                focused && !panel, tx, ty, px, line_h,
                 r->x + r->w - SC(4) - (has_query ? SC(20) : 0));
 
-    if (has_query) {                       // clear (x), right end of the box
+    if (has_query || (g_app.search_kind && !panel)) {   // clear (x), right end
         const RectI* c = &L->search_clear;
         bool ch = inside(c, in->x, in->y);
         if (ch)                             // soft round hover behind the x
@@ -12955,7 +13947,7 @@ static RectI overlay_panel_rect_w(int extra_h, int want_w) {
 static RectI overlay_panel_rect(int extra_h) {
     return overlay_panel_rect_w(extra_h, 0);
 }
-static RectI search_popup_rect(void) { return overlay_panel_rect(0); }
+static RectI search_popup_rect(void) { return overlay_panel_rect(SC(40)); }
 // The location-bar popup: the SAME centered anchor as the search popup, just
 // tall enough for its quick-nav action row PLUS the child-suggestion list
 // (or its one-line loading / empty / error status) below it.  The height is
@@ -12967,7 +13959,7 @@ static RectI search_popup_rect(void) { return overlay_panel_rect(0); }
 static int g_addr_pop_w = 0;
 static void addr_popup_grow(void) {
     int need = (int)measure_px(g_app.addr_buf, SC(14)) +
-               SC(30) + SC(12) + 2 * SC(6) + SC(4);   // field chrome
+               SC(POP_TX) + SC(12) + 2 * SC(6) + SC(4);   // field chrome
     if (need > g_addr_pop_w) g_addr_pop_w = need;
 }
 static RectI addr_popup_rect(void) {
@@ -12986,6 +13978,63 @@ static RectI search_popup_clear_rect(void) {
                    SC(20), SC(20)};
 }
 
+// Button i of a row of n under a panel's field: each as wide as its word
+// needs, the spare room shared equally.
+static const char* addr_act_name(int i);
+static const char* kind_name(int i) { return k_kind[i]; }
+static RectI pop_chip_rect(RectI o, int y, int h, int n, const char* (*name)(int), int i) {
+    int gap = SC(6), sum = 0, x = o.x + SC(8), w = 0;
+    for (int k = 0; k < n; k++) sum += (int)measure_px(name(k), SC(11)) + SC(28);
+    int room = o.w - SC(16) - gap * (n - 1), more = room - sum;
+    if (more > n * SC(24)) more = n * SC(24);
+    for (int k = 0; k <= i; k++) {
+        if (k) x += w + gap;
+        w = more >= 0 ? (int)measure_px(name(k), SC(11)) + SC(28) + more / n : room / n;
+    }
+    return (RectI){x, y, w, h};
+}
+static RectI search_kind_rect(int i) {         // All | Folders | Pictures ...
+    RectI f = search_popup_field_rect();
+    return pop_chip_rect(search_popup_rect(), f.y + f.h + SC(8), SC(24), SK_N, kind_name, i);
+}
+// One round button of the two panels; `on` = chosen.
+static void pop_chip(const RectI* b, const char* label, unsigned glyph, bool on, bool en,
+                     const InputState* in) {
+    bool hov = en && inside(b, in->x, in->y);
+    Color bg = on ? P->accent : hov ? mixc(P->field, P->accent, 0.28f) : P->field;
+    Color fg = on ? (Color){1, 1, 1, 1} : en ? P->text : P->dim;
+    rrect(b->x, b->y, b->w, b->h, b->h / 2, bg, on || hov ? P->accent : P->border, 1.0f);
+    char t[40];
+    int gw = glyph && b->w >= (int)measure_px(label, SC(11)) + SC(24) ? SC(18) : 0;   // narrow: the word alone
+    fit_text(label, t, sizeof t, b->w - gw - SC(6), SC(11));
+    int tw = (int)measure_px(t, SC(11));
+    int x = b->x + (b->w - gw - tw) / 2;
+    if (gw) ex_glyph(glyph, (RectI){x, b->y, SC(13), b->h}, SC(11), on ? fg : en ? P->accent : P->dim);
+    int lh = renderer_text_height(g_app.renderer, (float)SC(11));
+    text_px(t, x + gw, b->y + (b->h - lh) / 2, SC(11), fg);
+}
+// "[Enter] open": a small key cap and what it does.  Returns the next x.
+static int pop_key(int x, int y, const char* key, const char* what) {
+    int kw = (int)measure_px(key, SC(10)) + SC(10), h = SC(15);
+    int lh = renderer_text_height(g_app.renderer, (float)SC(10));
+    rrect(x, y, kw, h, SC(4), P->field, P->border, 1.0f);
+    text_px(key, x + SC(5), y + (h - lh) / 2, SC(10), P->text);
+    lh = renderer_text_height(g_app.renderer, (float)SC(11));
+    text_px(what, x + kw + SC(6), y + (h - lh) / 2, SC(11), P->dim);
+    return x + kw + SC(6) + (int)measure_px(what, SC(11)) + SC(16);
+}
+// The panel itself, its round field and the badge at the field's left end.
+static void pop_frame(const RectI* o, const RectI* f, unsigned glyph) {
+    rrect(o->x + SC(2), o->y + SC(3), o->w, o->h, SC(14),
+          mixc(P->bg, COLOR_BLACK, 0.18f), COLOR_BLACK, 0.0f);          // soft shadow
+    rrect(o->x, o->y, o->w, o->h, SC(14), P->panel, mixc(P->border, P->accent, 0.45f), 1.0f);
+    rrect(f->x, f->y, f->w, f->h, f->h / 2, P->field, P->accent, 1.5f);
+    int d = f->h - SC(8);
+    RectI b = {f->x + SC(4), f->y + SC(4), d, d};
+    rrect(b.x, b.y, d, d, d / 2, P->accent, P->accent, 0.0f);
+    ex_glyph(glyph, b, SC(13), (Color){1, 1, 1, 1});
+}
+
 // ---- LOCATION-BAR popup geometry (shares overlay_panel_rect anchor) ----
 // The inner path-input box (top portion of the panel).
 static RectI addr_popup_field_rect(void) {
@@ -12993,15 +14042,29 @@ static RectI addr_popup_field_rect(void) {
     int pad = SC(6);
     return (RectI){o.x + pad, o.y + pad, o.w - 2 * pad, SC(34)};
 }
-// Quick-nav action buttons under the field: 0 = Up, 1 = This PC.
-#define ADDR_POPUP_ACT_N 2
+// Quick buttons under the field.
+#define ADDR_POPUP_ACT_N 6
+static const struct { const char* name; unsigned glyph; } k_addr_act[ADDR_POPUP_ACT_N] = {
+    {"Up", 0xE74A}, {"This PC", 0xE7F4}, {"Home", 0xE80F}, {"Desktop", 0xE8FC},
+    {"Downloads", 0xE896}, {"cmd", 0xE756}};
+static const char* addr_act_name(int i) { return k_addr_act[i].name; }
+static bool addr_act_on(int i) {
+    if (i == 0) return has_parent();
+    return i != 5 || (g_app.current_path[0] && !no_create(g_app.current_path));
+}
+static void navigate(const char* path, bool remember);
+static void focus_address(void);
+static void addr_act(int i) {
+    static const char* const run[] = {NULL, NULL, NULL, "Desktop", "Downloads", "cmd"};
+    if (i == 0) { go_up(); focus_address(); }
+    else if (i == 1) { navigate(THIS_PC, true); focus_address(); }
+    else if (i == 2) { navigate(platform_get_home_directory(), true); focus_address(); }
+    else if (ex_addr_run(run[i]) && i != 5) focus_address();
+}
 static RectI addr_popup_action_rect(int i) {
     RectI o = addr_popup_rect();
     RectI f = addr_popup_field_rect();
-    int bw = SC(78), bh = SC(22), gap = SC(6);
-    int x = o.x + SC(8) + i * (bw + gap);
-    int y = f.y + f.h + SC(6);
-    return (RectI){x, y, bw, bh};
+    return pop_chip_rect(o, f.y + f.h + SC(6), SC(22), ADDR_POPUP_ACT_N, addr_act_name, i);
 }
 
 // The location-bar popup targets the ACTIVE pane/tab and only exists while
@@ -13043,48 +14106,48 @@ static void draw_search_popup(const Layout* L, const InputState* in) {
     RectI o = search_popup_rect();            // global: window-centered
     if (o.w <= 0 || o.h <= 0) return;
 
-    // Panel: raised card with an accent (focused) ring so it clearly floats
-    // above the list.
-    rrect(o.x + SC(2), o.y + SC(3), o.w, o.h, SC(10),
-          (Color){0, 0, 0, 90}, COLOR_BLACK, 0.0f);          // soft shadow
-    rrect(o.x, o.y, o.w, o.h, SC(10), P->panel, focus_border(), 2.0f);
-
-    // Inner input box.
     RectI f = search_popup_field_rect();
-    rrect(f.x, f.y, f.w, f.h, SC(8), P->field, focus_border(), 1.5f);
-
-    // Magnifier icon.
-    int d = SC(14);
-    int ix = f.x + SC(10), iy = f.y + (f.h - d) / 2;
-    rrect(ix, iy, d, d, d / 2, (Color){0, 0, 0, 0}, P->accent, 1.8f);
-    line(ix + d - SC(1), iy + d - SC(1), ix + d + SC(3), iy + d + SC(3),
-         P->accent, 1.8f);
+    pop_frame(&o, &f, 0xE721);
 
     // Query text + caret + selection, exactly like the inline field.
-    int tx = f.x + SC(32);
+    int tx = f.x + SC(POP_TX);
     int px = L->text_med;
     int line_h = renderer_text_height(g_app.renderer, (float)px);
     if (line_h < 1) line_h = f.h;
-    int ty = f.y + (f.h - line_h) / 2;
+    int ty = field_ty(&f, px);
     bool has_query = (g_app.search_buf[0] != '\0');
     RectI clr = search_popup_clear_rect();
-    int maxw = f.w - (tx - f.x) - SC(34) - (has_query ? SC(24) : 0);
+    // how many rows are left, live, at the right end
+    char found[40] = "";
+    if (srch_on())
+        snprintf(found, sizeof found, "%u found", (unsigned)g_app.view_count);
+    int fw = found[0] ? (int)measure_px(found, SC(11)) + SC(16) : 0;
+    int maxw = f.w - (tx - f.x) - SC(34) - fw;
     if (maxw < SC(20)) maxw = SC(20);
 
     if (has_query)
         field_selection(g_app.search_buf, g_app.search_caret,
                         g_app.search_anchor, tx, ty, px, line_h,
-                        f.x + f.w - SC(8) - (has_query ? SC(24) : 0));
-    char shown[512];
-    fit_text(has_query ? g_app.search_buf : "Type to search this folder...",
+                        f.x + f.w - SC(34) - fw);
+    char shown[512], ph[200];
+    snprintf(ph, sizeof ph, "Search in %.150s", in_bin(g_app.current_path) ? BIN_PATH
+             : path_name(g_app.current_path)[0] ? path_name(g_app.current_path)
+                                                : g_app.current_path);
+    fit_text(has_query ? g_app.search_buf : ph,
              shown, sizeof(shown), maxw, px);
     text_px(shown, tx, ty, px, has_query ? P->text : P->dim);
     field_caret(has_query ? g_app.search_buf : "", g_app.search_caret, true,
                 tx, ty, px, line_h,
-                f.x + f.w - SC(8) - (has_query ? SC(24) : 0));
+                f.x + f.w - SC(34) - fw);
 
-    // Clear (x), shown once a query exists.
-    if (has_query) {
+    if (found[0]) {
+        RectI pr = {clr.x - fw, f.y + SC(8), fw - SC(4), f.h - SC(16)};
+        rrect(pr.x, pr.y, pr.w, pr.h, pr.h / 2, mixc(P->field, P->accent, 0.25f),
+              COLOR_BLACK, 0.0f);
+        text_centered_px(found, &pr, SC(11), P->text);
+    }
+    // Clear (x), shown once there is something to clear.
+    if (srch_on()) {
         bool ch = inside(&clr, in->x, in->y);
         if (ch)
             rrect(clr.x, clr.y, clr.w, clr.h, clr.h / 2, P->btn_hover,
@@ -13095,9 +14158,14 @@ static void draw_search_popup(const Layout* L, const InputState* in) {
         line(cx + SC(8), cy, cx, cy + SC(8), col, 1.5f);
     }
 
-    // Hint line under the input.
-    text_px("Enter: search this folder      Esc: close",
-            o.x + SC(10), o.y + o.h - SC(18), SC(11), P->dim);
+    static const unsigned kg[SK_N] = {0xE71D, 0xE8B7, 0xEB9F, 0xE714, 0xE8A5, 0xE8D6};
+    for (int i = 0; i < SK_N; i++) {
+        RectI r = search_kind_rect(i);
+        pop_chip(&r, k_kind[i], kg[i], g_app.search_kind == i, true, in);
+    }
+    int hx = o.x + SC(12), hy = o.y + o.h - SC(21);
+    hx = pop_key(hx, hy, "Enter", "look in subfolders too");
+    pop_key(hx, hy, "Esc", "close");
 }
 
 // MAIN SEARCH / LOCATION BAR popup - a single GLOBAL overlay, exactly like
@@ -13109,6 +14177,18 @@ static void draw_search_popup(const Layout* L, const InputState* in) {
 // the real commit_address(), and nothing can leak into another pane.  It
 // PRESERVES the location bar's function - showing/editing the current path
 // plus navigation - and only changes WHERE the expanded interface is shown.
+static void addr_pop_hint(const RectI* o) {
+    char t[80] = "open", w[1100];
+    const char* a = g_app.addr_buf;
+    if (a[0] && strcmp(a, g_app.current_path) != 0 && !strpbrk(a, "\\/")) {
+        fit_text(a, w, sizeof w, SC(130), SC(11));
+        snprintf(t, sizeof t, "open or run \"%.60s\"", w);
+    }
+    int x = o->x + SC(12), y = o->y + o->h - SC(20);
+    x = pop_key(x, y, "Enter", t);
+    if (sug_count() > 0) x = pop_key(x, y, "Up / Down", "choose");
+    pop_key(x, y, "Esc", "close");
+}
 static void draw_addr_popup(const Layout* L, const InputState* in) {
     addr_popup_sync();
     if (!g_addr_popup_open || !g_addr_popup_pane) return;
@@ -13116,29 +14196,15 @@ static void draw_addr_popup(const Layout* L, const InputState* in) {
     RectI o = addr_popup_rect();            // global: window-centered
     if (o.w <= 0 || o.h <= 0) return;
 
-    // Panel: raised card with an accent (focused) ring so it clearly floats.
-    rrect(o.x + SC(2), o.y + SC(3), o.w, o.h, SC(10),
-          (Color){0, 0, 0, 90}, COLOR_BLACK, 0.0f);          // soft shadow
-    rrect(o.x, o.y, o.w, o.h, SC(10), P->panel, focus_border(), 2.0f);
-
-    // Inner path-input box.
     RectI f = addr_popup_field_rect();
-    rrect(f.x, f.y, f.w, f.h, SC(8), P->field, focus_border(), 1.5f);
-
-    // Folder glyph (this is a LOCATION field, not a search field).
-    int d = SC(14);
-    int ix = f.x + SC(10), iy = f.y + (f.h - d) / 2;
-    rrect(ix, iy + SC(3), d, d - SC(3), SC(2), (Color){0, 0, 0, 0},
-          P->accent, 1.6f);
-    rrect(ix, iy, d / 2 + SC(2), SC(4), SC(2), (Color){0, 0, 0, 0},
-          P->accent, 1.6f);
+    pop_frame(&o, &f, 0xE8B7);
 
     // Path text + caret + selection, exactly like the inline field.
-    int tx = f.x + SC(30);
+    int tx = f.x + SC(POP_TX);
     int px = L->text_med;
     int line_h = renderer_text_height(g_app.renderer, (float)px);
     if (line_h < 1) line_h = f.h;
-    int ty = f.y + (f.h - line_h) / 2;
+    int ty = field_ty(&f, px);
     bool has_path = (g_app.addr_buf[0] != '\0');
     int maxw = f.w - (tx - f.x) - SC(12);
     if (maxw < SC(20)) maxw = SC(20);
@@ -13159,20 +14225,14 @@ static void draw_addr_popup(const Layout* L, const InputState* in) {
                     f.x + f.w - SC(8));
     } else {
         char shown[1024];
-        fit_text("Type a path, Enter to go", shown, sizeof(shown), maxw, px);
+        fit_text("Type a folder, a command or a link", shown, sizeof(shown), maxw, px);
         text_px(shown, tx, ty, px, P->dim);
         field_caret("", 0, true, tx, ty, px, line_h, f.x + f.w - SC(8));
     }
 
-    // Quick-nav action row (navigation preserved): Up + This PC.
     for (int i = 0; i < ADDR_POPUP_ACT_N; i++) {
         RectI b = addr_popup_action_rect(i);
-        bool en = (i == 0) ? has_parent() : true;
-        bool hov = en && inside(&b, in->x, in->y);
-        rrect(b.x, b.y, b.w, b.h, SC(6),
-              hov ? P->btn_hover : P->field, en ? P->border : P->panel, 1.0f);
-        text_centered_px((i == 0) ? "Up" : "This PC", &b, SC(11),
-                         en ? P->text : P->dim);
+        pop_chip(&b, k_addr_act[i].name, k_addr_act[i].glyph, false, addr_act_on(i), in);
     }
 
     // ---- child suggestions: the REAL children of this pane's folder ----
@@ -13225,7 +14285,7 @@ static void draw_addr_popup(const Layout* L, const InputState* in) {
         // Bottom line: the FULL path of the row under the pointer (or the
         // highlighted one), so a long child name is never a guess; the
         // generic key hint shows when no row is picked.
-        const char* hint = "Enter: open      Up/Down: choose      Esc: close";
+        const char* hint = NULL;
         char full[1100], fit[1100];
         int look = sug_sel();
         for (int i = 0; i < rows; i++) {
@@ -13238,7 +14298,8 @@ static void draw_addr_popup(const Layout* L, const InputState* in) {
                                                 // (separate dst:
             if (fit[0]) hint = fit;                         //  fit_text clears
         }                                                   //  dst first)
-        text_px(hint, o.x + SC(10), o.y + o.h - SC(15), SC(11), P->dim);
+        if (hint == fit) text_px(hint, o.x + SC(12), o.y + o.h - SC(18), SC(11), P->dim);
+        else addr_pop_hint(&o);
     } else if (st == SUG_LOADING || st == SUG_EMPTY || st == SUG_ERROR) {
         RectI sr = sug_status_rect();
         // An error reads in the accent-free "attention" tone, a loading or
@@ -13246,12 +14307,10 @@ static void draw_addr_popup(const Layout* L, const InputState* in) {
         // messages, never collapsed into one "(empty folder)".
         text_px(sug_status(), sr.x, sr.y + (sr.h - L->text_small) / 2,
                 L->text_small, st == SUG_ERROR ? P->text : P->dim);
-        text_px("Enter: go to path      Esc: close",
-                o.x + SC(10), o.y + o.h - SC(15), SC(11), P->dim);
+        addr_pop_hint(&o);
     } else {
         // Hint line under the buttons.
-        text_px("Enter: go to path      Esc: close",
-                o.x + SC(10), o.y + o.h - SC(15), SC(11), P->dim);
+        addr_pop_hint(&o);
     }
 }
 
@@ -13261,7 +14320,8 @@ static void draw_breadcrumb(const Layout* L, const InputState* in) {
     const RectI* f = &L->addr_field;
     bool hov = inside(f, in->x, in->y);
     rrect(f->x, f->y, f->w, f->h, L->radius, P->field,
-          hov ? P->dim : P->border, 1.0f);
+          g_app.addr_focused && !addr_strip_editing() ? focus_border()
+                                                      : hov ? P->dim : P->border, 1.0f);
 
     if (g_exm) {                          // [PC] > This PC > Folder
         renderer_set_scissor(g_app.renderer, (Rect){(float)f->x, (float)f->y,
@@ -13284,7 +14344,7 @@ static void draw_breadcrumb(const Layout* L, const InputState* in) {
         renderer_reset_scissor(g_app.renderer);
         return;
     }
-    int y = f->y + (f->h - L->text_med) / 2;
+    int y = field_ty(f, L->text_med);
     if (L->crumb_n > 0 && L->crumb_seg[0].w <= 0)
         text_px("..", f->x + SC(8), y, L->text_med, P->dim);   // hidden leading
 
@@ -13336,7 +14396,8 @@ static void draw_nav_row(const Layout* L, const InputState* in) {
     }
 
     // (an edit in the pane's title strip leaves the crumbs in place here)
-    if (g_app.addr_focused && !addr_strip_editing())
+    // (while the panel is open the text lives there, not in two places)
+    if (g_app.addr_focused && !addr_strip_editing() && !g_addr_popup_open)
         draw_field(L, &L->addr_field, g_app.addr_buf, true,
                    "Type a path, Enter");
     else
@@ -13560,8 +14621,15 @@ row1_done:
 // ------------------------------------------------------------
 static void draw_drive_bar(int x, int y, int w, int h, uint64_t total,
                            uint64_t freeb);   // defined with draw_details
+static int field_ty(const RectI* r, int px);
+static void draw_side_edge(const Layout* L) {       // the edge under the mouse
+    if ((g_side_hot || g_side_drag) && L->side_panel.w > 0)
+        rrect(L->sidebar_w - SC(3), L->side_panel.y, SC(3), L->side_panel.h, SC(1),
+              P->accent, COLOR_BLACK, 0.0f);
+}
 static void draw_sidebar(const Layout* L, const InputState* in) {
-    if (g_exm) { ex_draw_sidebar(L, in); return; }
+    draw_side_edge(L);
+    if (g_exm) { ex_draw_sidebar(L, in); draw_side_edge(L); return; }
     if (L->side_panel.w <= 0) return;           // hidden (or sliding shut)
     // (the filter box moved to the STATUS BAR, bottom left)
 
@@ -13581,7 +14649,8 @@ static void draw_sidebar(const Layout* L, const InputState* in) {
         if (s->kind == SIDE_SPACER) continue;   // reserved blank slot
 
         if (s->kind == SIDE_HEAD) {
-            text_px(s->label, r->x + SC(6), r->y + (r->h - L->text_small) / 2,
+            RectI hr = {r->x, r->y + SC(8), r->w, r->h - SC(8)};   // air above
+            text_px(s->label, r->x + SC(8), field_ty(&hr, L->text_small),
                     L->text_small, P->dim);
             continue;
         }
@@ -13590,27 +14659,27 @@ static void draw_sidebar(const Layout* L, const InputState* in) {
         bool hov = inside(r, in->x, in->y);
 
         if (active || hov) {
-            rrect(r->x, r->y, r->w, r->h, L->radius,
+            rrect(r->x, r->y + 1, r->w, r->h - 2, L->radius,
                   active ? P->selected : P->row_hover, COLOR_BLACK, 0.0f);
         }
 
         // shell thumbnail/icon (folder, drive, bin, user dir - Explorer look)
         int ic = L->icon_s;
-        int ix = r->x + SC(6);
+        int ix = r->x + SC(8), tx = ix + ic + SC(10);
         int iy = r->y + (r->h - ic) / 2;
         draw_item_image(s->path, !s->is_file, ix, iy, ic, ic);
 
         char label[96];
-        fit_text(s->label, label, sizeof(label), r->w - SC(34), L->text_med);
+        fit_text(s->label, label, sizeof(label), r->x + r->w - tx - SC(8), L->text_med);
         if (s->disk_total) {
             // Storage drive: name on top, thin usage bar below (This PC look)
-            text_px(label, r->x + SC(28), r->y + SC(3), L->text_med, P->text);
-            draw_drive_bar(r->x + SC(28), r->y + r->h - SC(8),
-                           r->w - SC(28) - SC(10), SC(4), s->disk_total,
+            RectI nr = {r->x, r->y + SC(2), r->w, r->h - SC(12)};
+            text_px(label, tx, field_ty(&nr, L->text_med), L->text_med, P->text);
+            draw_drive_bar(tx, r->y + r->h - SC(10),
+                           r->x + r->w - tx - SC(10), SC(4), s->disk_total,
                            s->disk_free);
         } else {
-            text_px(label, r->x + SC(28), r->y + (r->h - L->text_med) / 2,
-                    L->text_med, P->text);
+            text_px(label, tx, field_ty(r, L->text_med), L->text_med, P->text);
         }
     }
     renderer_reset_scissor(g_app.renderer);
@@ -13634,6 +14703,8 @@ static void draw_sidebar(const Layout* L, const InputState* in) {
 // List header + rows
 // ------------------------------------------------------------
 static const char* sort_arrow(int key) {
+    if (ex_groupable(g_app.current_path))      // grouped: its own sort
+        return g_exg_key != key ? "" : g_exg_dir > 0 ? "  ^" : "  v";
     if (g_app.sort_key != key) return "";
     return (g_app.sort_dir > 0) ? "  ^" : "  v";
 }
@@ -13643,7 +14714,8 @@ static void draw_header(const Layout* L, const InputState* in, Color bg) {
     fill(L->list.x, L->list.y, L->list.w, L->list_head_h, bg);
     int hy = L->list.y + (L->list_head_h - L->text_small) / 2;
 
-    static const char* labels[4] = {"Name", "Size", "Modified", "Type"};
+    const char* labels[4] = {"Name", "Size", is_bin(g_app.current_path) ? "Deleted" : "Modified",
+                             "Type"};
     for (int i = 0; i < L->hdr_count; i++) {
         if (i > 0 && !col_shown(L, i)) continue;   // dropped (narrow pane)
         if (inside(&L->hdr[i], in->x, in->y))
@@ -13688,9 +14760,22 @@ static void draw_header(const Layout* L, const InputState* in, Color bg) {
 static RectI item_star_box(const Layout* L, int vi) {
     RectI none = {0, 0, 0, 0};
     if (!L || vi < 0 || (size_t)vi >= g_app.view_count) return none;
+    if (is_virt(g_app.current_path)) return none;
     if (g_exm) return none;              // Explorer style: right-click > Star
     int s = SC(13);
 
+    if (L->grp_n) {                      // under date headings (Downloads)
+        RectI b;
+        if (!ex_cell(L, vi, &b)) return none;
+        b.x += L->list.x;
+        b.y += ex_off(L);
+        if (b.y + b.h <= L->list.y + L->list_head_h || b.y >= L->list.y + L->list.h)
+            return none;
+        if (mode_is_grid())
+            return (RectI){b.x + b.w - SC(6) - s - SC(3), b.y - SC(1), s, s};
+        int r = b.x + b.w - (L->has_scroll ? L->scroll_w : 0) - L->gutter;
+        return (RectI){r - s - SC(3), b.y + (L->row_h - s) / 2, s, s};
+    }
     if (mode_is_grid()) {
         if (L->cols <= 0) return none;
         int c = vi % L->cols;
@@ -13706,7 +14791,7 @@ static RectI item_star_box(const Layout* L, int vi) {
     int r = vi - g_app.scroll;
     if (r < 0 || r > L->rows_visible) return none;
     int ry = L->list.y + L->list_head_h + r * L->row_h;
-    int right = L->list.x + L->list.w - (L->has_scroll ? L->scroll_w : 0);
+    int right = L->list.x + L->list.w - (L->has_scroll ? L->scroll_w : 0) - L->gutter;
     return (RectI){right - s - SC(3), ry + (L->row_h - s) / 2, s, s};
 }
 
@@ -13775,6 +14860,195 @@ static void drive_free_text(uint64_t total, uint64_t freeb, char* out,
     else snprintf(out, cap, "%s free", f);
 }
 
+// ---- Hover preview --------------------------------------------------
+// Rest the mouse on a file's small ICON in the list and a big preview
+// opens beside it - no click. Only the icon spot counts, never the rest
+// of the row. A row only NOTES the file here; paint() draws the card on
+// top of everything (draw_hover_preview), so it is never cut by a pane.
+static bool     g_hp_on = false;     // a row noted a file this frame
+// Where the item being renamed shows its NAME this frame (each view notes
+// it while drawing): the rename box opens right there, like Explorer -
+// beside the icon in a row, under the icon in a grid.
+static bool g_ren_ok = false, g_ren_center = false;
+static int  g_ren_x, g_ren_ymid, g_ren_px, g_ren_minw, g_ren_maxw;
+static bool g_ren_pane = false;   // the pane being drawn is the active one
+static void ren_note(int vi, int x, int ymid, int px, int minw, int maxw,
+                     bool center) {
+    if (vi != g_rename_vi || !g_ren_pane) return;
+    g_ren_ok = true;
+    g_ren_center = center;
+    g_ren_x = x;                       // left edge, or the centre (grid)
+    g_ren_ymid = ymid;
+    g_ren_px = px;
+    g_ren_minw = minw;
+    g_ren_maxw = maxw;
+}
+static DirEntry g_hp_e;              // that file (plain copy)
+static RectI    g_hp_icon;           // its icon box on screen
+
+static bool hp_kind(const DirEntry* e) {
+    if (e->is_directory) return false;
+    if (previewable(e->name) || video_is_video_name(e->name) ||
+        fast_thumb_name(e->path))
+        return true;
+    static const char* const ext[] = {
+        "webp", "avif", "heic", "heif", "jfif", "tif", "tiff", "tga",
+        "psd", "dng", "cr2", "cr3", "nef", "arw", "raf", "svg",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt",
+        "ods", "odp", "csv", "txt", "log", "md", "ini", "json", "xml",
+        "cfg", "mkv", "avi", "wmv", "webm", "3gp",
+        "mpg", "mpeg", "m2ts", "mts", NULL};
+    const char* x = get_file_extension(e->name);
+    if (!x || !x[0]) return false;
+    for (int i = 0; ext[i]; i++)
+        if (_stricmp(x, ext[i]) == 0) return true;
+    return false;
+}
+
+// x, s: the icon column; ry, rh: the whole row, so moving down the icon
+// column passes straight from one file to the next with no gap.
+static bool hp_doc_ext(const char* name);
+#define HP_VIS_MAX 24
+static char g_hp_vis[HP_VIS_MAX][1024];
+static int  g_hp_vis_n = 0;
+// Videos in view, in order, and the one whose row the mouse is on: their
+// players are made ahead, so moving down the icons plays each at once.
+#define HP_VID_MAX 48
+static char g_hp_vids[HP_VID_MAX][1024];
+static int  g_hp_vids_n = 0;
+static char g_hp_rowvid[1024];
+static bool hp_is_video(const char* name);
+static void hp_note(const DirEntry* e, int x, int s, int ry, int rh,
+                    const InputState* in) {
+    if (!e->is_directory && g_hp_vids_n < HP_VID_MAX && hp_is_video(e->name) &&
+        !pj_path_busy(e->path)) {
+        video_play_warm();                     // MF + GPU ready before a hover
+        snprintf(g_hp_vids[g_hp_vids_n++], sizeof g_hp_vids[0], "%s", e->path);
+        if (!in->left_down && in->y >= ry && in->y < ry + rh &&
+            in->x >= x - SC(4) && in->x < x + s + SC(360))
+            snprintf(g_hp_rowvid, sizeof g_hp_rowvid, "%s", e->path);
+    }
+    if (!e->is_directory && g_hp_vis_n < HP_VIS_MAX && hp_doc_ext(e->name) &&
+        !pj_path_busy(e->path))
+        snprintf(g_hp_vis[g_hp_vis_n++], sizeof g_hp_vis[0], "%s", e->path);
+    int pad = SC(2);                          // a little slack sideways
+    // A small icon (Details / List / Tree rows) is hard to land on: the
+    // hover spot is never narrower than SC(24), centred on the icon.
+    int hx = x, hw = s;
+    if (hw < SC(24)) { hx = x + s / 2 - SC(12); hw = SC(24); }
+    if (in->left_down || in->x < hx - pad || in->x >= hx + hw + pad ||
+        in->y < ry || in->y >= ry + rh)
+        return;
+    if (!hp_kind(e) || pj_path_busy(e->path)) return;   // still being copied
+    g_hp_e = *e;
+    g_hp_icon = (RectI){x, ry + (rh - s) / 2, s, s};
+    g_hp_on = true;
+}
+
+// Any action (a click, a key, the wheel...) puts the card away.  It stays
+// away until the mouse moves on to another icon, or leaves and comes back.
+static char g_hp_dis[1024];
+static bool g_hp_dis_on = false;
+static int  g_hp_dis_x, g_hp_dis_y;
+static void hp_action(const InputState* in) {
+    if (!(in->left_click || in->right_click || in->middle_click ||
+          in->double_click || in->xbutton || in->wheel || in->char_pressed ||
+          in->key_code || in->key_repeat))
+        return;
+    g_hp_dis_on = true;
+    snprintf(g_hp_dis, sizeof g_hp_dis, "%s", g_hp_on ? g_hp_e.path : "");
+    g_hp_dis_x = in->x;
+    g_hp_dis_y = in->y;
+}
+static bool hp_dismissed(const InputState* in) {
+    if (!g_hp_dis_on) return false;
+    if (in->x == g_hp_dis_x && in->y == g_hp_dis_y) return true;   // not moved
+    if (g_hp_on && _stricmp(g_hp_e.path, g_hp_dis) == 0) return true;
+    g_hp_dis_on = false;               // another icon, or off the icons
+    return false;
+}
+
+// ---- paste progress on the rows + Explorer-style info tip --------------
+// A pasted item fills green from left to right with its percentage, like
+// Explorer's copy dialog but on the item itself; the folder pasted INTO
+// shows the whole job.  A failed item turns red.  Hovering such a row
+// opens the details card (speed, time left...); hovering any other row
+// a moment shows the info tip (type, size, date) like Explorer.
+static PasteItem* g_pv_item;            // hovered pasted row (this frame)
+static PJob* g_pv_job;                  // its job (item NULL: target folder)
+static bool g_it_cand;                  // a plain row is hovered
+static DirEntry g_it_e;
+
+// Only the part already copied is green: 30% copied = the left 30% of
+// the row; the rest of the row stays as it was.  A click on the row
+// opens the bottom card for its paste (several pastes can run at once,
+// so the card never opens by itself).
+static float g_pr_frac = -1;        // last paste_row: done part (-1 none, -2 failed)
+static bool paste_row(const DirEntry* e, int x, int ry, int w, int rh,
+                      int right, int ty, int th, bool inrow, bool sel) {
+    g_pr_frac = -1;
+    if (!g_pj_live) return false;
+    PJob* j = NULL;
+    PasteItem* it = pi_find(e->path, &j);
+    if (!it) j = pj_into(e->path);
+    if (!j) return false;
+    LONG st = it ? it->state : PI_COPY;
+    if (st == PI_DONE || st == PI_CANCEL) return false;
+    if (inrow) {
+        g_pv_item = it;
+        g_pv_job = j;
+        // The card opens ONLY for a click on the pasted item itself (the
+        // click selected this very row) - never for another row, never
+        // for the folder pasted into.
+        InputState* gin = platform_get_input();
+        if (it && sel && gin && gin->left_click && !gin->ctrl_pressed &&
+            !gin->shift_pressed) {
+            g_pb_job = (int)(j - g_pj);
+            g_pb_item = it;
+        }
+    }
+    if (st == PI_ERR) {
+        g_pr_frac = -2;
+        fill(x, ry, w, rh, (Color){0.90f, 0.20f, 0.20f, 0.20f});
+        fill(x, ry + rh - SC(2), w, SC(2), (Color){0.85f, 0.15f, 0.15f, 1.0f});
+        text_right_px("Failed", right, ty, th, (Color){0.85f, 0.15f, 0.15f, 1.0f});
+        return true;
+    }
+    LONG64 d = it ? it->done : j->bytes;
+    LONG64 t = it ? it->total : j->total;
+    double f = t > 0 ? (double)d / (double)t : 0.0;
+    if (f > 1) f = 1;
+    g_pr_frac = (float)f;
+    int fw = (int)(w * f);
+    Color g = {0.13f, 0.62f, 0.22f, 1.0f};
+    if (fw > 0) {
+        fill(x, ry, fw, rh, (Color){0.30f, 0.78f, 0.36f, 0.30f});
+        fill(x, ry + rh - SC(2), fw, SC(2), g);
+    }
+    char pct[24];
+    if (it && it->skip) snprintf(pct, sizeof pct, "Cancelling...");
+    else if (st == PI_SIZE || (!it && t == 0)) snprintf(pct, sizeof pct, "Preparing...");
+    else if (st == PI_WAIT && d == 0) snprintf(pct, sizeof pct, "Waiting");
+    else snprintf(pct, sizeof pct, "%d%%", (int)(f * 100));
+    text_right_px(pct, right, ty, th, g);
+    return true;
+}
+// The pasted item's own icon fills green too, as far as it is copied
+// (red when it failed).  Call right after its icon, after paste_row.
+static void paste_icon(int x, int y, int s) {
+    if (g_pr_frac == -1) return;
+    if (g_pr_frac == -2) {
+        fill(x, y, s, s, (Color){0.90f, 0.20f, 0.20f, 0.45f});
+        return;
+    }
+    int fw = (int)(s * g_pr_frac);
+    if (fw > 0) fill(x, y, fw, s, (Color){0.20f, 0.72f, 0.30f, 0.55f});
+}
+// A plain row under the mouse (not its icon: that opens the preview).
+static void tip_note(const DirEntry* e, bool inrow) {
+    if (inrow && !g_pv_job) { g_it_e = *e; g_it_cand = true; }
+}
+
 static void draw_details(const Layout* L, const InputState* in) {
     // <= rows_visible: the LAST row may be only half visible at big zoom
     // sizes - draw it too, the body scissor cuts it at the edge.
@@ -13791,19 +15065,19 @@ static void draw_details(const Layout* L, const InputState* in) {
 
         DirEntry* e = &g_app.entries[g_app.view[vi]];
         bool is_sel = ((int)vi == g_app.selected) || sel_contains((int)vi);
-        bool hov = !is_sel && in->x >= L->list.x && in->x < L->list.x + L->list.w &&
+        bool hov = !is_sel && in->x >= L->list.x && in->x < L->list.x + L->row_w &&
                    in->y >= ry && in->y < ry + L->row_h;
 
         if (g_exm) {
             if (is_sel || hov)
                 rrect(L->list.x + SC(3), ry + 1,
-                      L->list.w - SC(6) - (L->has_scroll ? L->scroll_w : 0),
+                      L->list.w - SC(6) - L->gutter - (L->has_scroll ? L->scroll_w : 0),
                       L->row_h - 2, SC(4), is_sel ? P->selected : P->row_hover,
                       COLOR_BLACK, 0.0f);
         }
-        else if (is_sel) fill(L->list.x, ry, L->list.w, L->row_h, P->selected);
-        else if (hov) fill(L->list.x, ry, L->list.w, L->row_h, P->row_hover);
-        else if (i % 2 == 1) fill(L->list.x, ry, L->list.w, L->row_h, P->row_alt);
+        else if (is_sel) fill(L->list.x, ry, L->row_w, L->row_h, P->selected);
+        else if (hov) fill(L->list.x, ry, L->row_w, L->row_h, P->row_hover);
+        else if (i % 2 == 1) fill(L->list.x, ry, L->row_w, L->row_h, P->row_alt);
 
         int ty = ry + (L->row_h - L->text_h) / 2;
         if (g_exm)
@@ -13813,7 +15087,18 @@ static void draw_details(const Layout* L, const InputState* in) {
         if (isz < SC(10)) isz = SC(10);
         if (isz > L->row_h - SC(4)) isz = L->row_h - SC(4);
         int nx = L->list.x + SC(8) + isz + SC(4);
+        bool inrow = in->x >= L->list.x && in->x < L->list.x + L->row_w &&
+                     in->y >= ry && in->y < ry + L->row_h;
+        bool prow = paste_row(e, L->list.x, ry,
+                              L->gutter ? L->row_w : L->list.w - (L->has_scroll ? L->scroll_w : 0),
+                              L->row_h,
+                              L->show_extra_cols ? L->col_size_right
+                                                 : L->list.x + L->name_w - SC(8),
+                              ty, L->text_h, inrow, is_sel);
+        tip_note(e, inrow);
         draw_item_icon(e, L->list.x + SC(8), ry + (L->row_h - isz) / 2, isz, isz);
+        paste_icon(L->list.x + SC(8), ry + (L->row_h - isz) / 2, isz);
+        hp_note(e, L->list.x + SC(8), isz, ry, L->row_h, in);
 
         bool cut = clip_cut_path(e->path);   // queued for a move: fade it
         if (cut)
@@ -13835,13 +15120,17 @@ static void draw_details(const Layout* L, const InputState* in) {
                        hlq, hlcs);
         else
             text_px(name, nx, ty, L->text_h, cut ? P->dim : P->text);
+        ren_note((int)vi, nx, ry + L->row_h / 2, L->text_h,
+                 (int)measure_px(name, L->text_h) + SC(12),
+                 L->list.x + L->name_w - nx - SC(4), false);
 
         // Deep-search / This PC results span many folders: show the item's
         // parent right after its name, dimmed, so two files with the same
         // name stay distinguishable (full path = parent + "\" + name).
-        if (g_res_show_path) {
+        const char* was = in_bin(e->path) ? bin_orig(e->path) : NULL;
+        if (g_res_show_path || was) {
             char parent[1024];
-            if (parent_path(e->path, parent, sizeof(parent))) {
+            if (parent_path(was ? was : e->path, parent, sizeof(parent))) {
                 int used = (int)measure_px(name, L->text_h);
                 int avail = (L->list.x + L->name_w) - (nx + used) - SC(10);
                 if (avail > SC(40)) {
@@ -13856,7 +15145,7 @@ static void draw_details(const Layout* L, const InputState* in) {
             char size_buf[32];
             size_buf[0] = '\0';
             bool pc = is_this_pc(g_app.current_path);
-            if (col_shown(L, 1) && (!e->is_directory || (pc && e->size)))
+            if (col_shown(L, 1) && !prow && (!e->is_directory || (pc && e->size)))
                 (g_exm && !pc ? ex_size : format_size)(e->size, size_buf, sizeof(size_buf));
             text_right_px(size_buf, L->col_size_right, ty, L->text_h, P->dim);
 
@@ -13901,7 +15190,7 @@ static void draw_details(const Layout* L, const InputState* in) {
             // the favorite star, so the Type text stops clear of it.
             fit_text((ext && ext[0]) ? ext : "file", type_buf, sizeof(type_buf),
                      g_exm ? L->hdr[3].w
-                           : L->list.x + L->list.w - L->col_type_left - SC(38),
+                           : L->list.x + L->list.w - L->gutter - L->col_type_left - SC(38),
                      L->text_h);
             text_px(type_buf, L->col_type_left, ty, L->text_h, P->dim);
         }
@@ -13942,19 +15231,19 @@ static void draw_tree(const Layout* L, const InputState* in) {
         DirEntry* e = &g_app.entries[g_app.view[vi]];
         int ry = L->list.y + L->list_head_h + i * L->row_h;
         bool is_sel = ((int)vi == g_app.selected) || sel_contains((int)vi);
-        bool hov = !is_sel && in->x >= L->list.x && in->x < L->list.x + L->list.w &&
+        bool hov = !is_sel && in->x >= L->list.x && in->x < L->list.x + L->row_w &&
                    in->y >= ry && in->y < ry + L->row_h;
 
         if (g_exm) {
             if (is_sel || hov)
                 rrect(L->list.x + SC(3), ry + 1,
-                      L->list.w - SC(6) - (L->has_scroll ? L->scroll_w : 0),
+                      L->list.w - SC(6) - L->gutter - (L->has_scroll ? L->scroll_w : 0),
                       L->row_h - 2, SC(4), is_sel ? P->selected : P->row_hover,
                       COLOR_BLACK, 0.0f);
         }
-        else if (is_sel) fill(L->list.x, ry, L->list.w, L->row_h, P->selected);
-        else if (hov) fill(L->list.x, ry, L->list.w, L->row_h, P->row_hover);
-        else if (i % 2 == 1) fill(L->list.x, ry, L->list.w, L->row_h, P->row_alt);
+        else if (is_sel) fill(L->list.x, ry, L->row_w, L->row_h, P->selected);
+        else if (hov) fill(L->list.x, ry, L->row_w, L->row_h, P->row_hover);
+        else if (i % 2 == 1) fill(L->list.x, ry, L->row_w, L->row_h, P->row_alt);
 
         int ty = ry + (L->row_h - L->text_h) / 2;
         if (g_exm)
@@ -13972,7 +15261,17 @@ static void draw_tree(const Layout* L, const InputState* in) {
         if (isz < SC(10)) isz = SC(10);
         if (isz > L->row_h - SC(4)) isz = L->row_h - SC(4);
         int ix = L->list.x + ind + SC(16);
+        bool inrow = in->x >= L->list.x && in->x < L->list.x + L->row_w &&
+                     in->y >= ry && in->y < ry + L->row_h;
+        paste_row(e, L->list.x, ry,
+                  L->gutter ? L->row_w : L->list.w - (L->has_scroll ? L->scroll_w : 0), L->row_h,
+                  L->list.x + L->list.w - L->gutter - SC(40) -
+                      (L->has_scroll ? L->scroll_w : 0),
+                  ty, L->text_h, inrow, is_sel);
+        tip_note(e, inrow);
         draw_item_icon(e, ix, ry + (L->row_h - isz) / 2, isz, isz);
+        paste_icon(ix, ry + (L->row_h - isz) / 2, isz);
+        hp_note(e, ix, isz, ry, L->row_h, in);
         bool cut = clip_cut_path(e->path);
         if (cut)
             fill(ix, ry + (L->row_h - isz) / 2, isz, isz,
@@ -13980,7 +15279,7 @@ static void draw_tree(const Layout* L, const InputState* in) {
 
         char name[512], lbl[600];
         fit_text(entry_label(e, lbl, sizeof lbl), name, sizeof(name),
-                 L->list.w - (ind + isz + SC(40)), L->text_h);
+                 L->row_w - (ind + isz + SC(40)), L->text_h);
         const char* hlq = search_hl_active() ? g_app.search_buf
                                              : tts_row_query((int)vi);
         bool hlcs = search_hl_active() ? g_search_case : false;
@@ -13991,6 +15290,9 @@ static void draw_tree(const Layout* L, const InputState* in) {
         else
             text_px(name, ix + isz + SC(4), ty, L->text_h,
                     cut ? P->dim : (is_sel ? P->paper : P->text));
+        ren_note((int)vi, ix + isz + SC(4), ry + L->row_h / 2, L->text_h,
+                 (int)measure_px(name, L->text_h) + SC(12),
+                 L->list.x + L->row_w - (ix + isz + SC(4)) - SC(12), false);
         draw_item_star(L, (int)vi, e, hov);
     }
 }
@@ -14029,6 +15331,14 @@ static void draw_grid(const Layout* L, const InputState* in) {
             int tw = L->thumb;
             int tx = cx + (L->cell_w - tw) / 2;
             draw_item_icon(e, tx, cy + SC(2), tw, L->thumb);
+            hp_note(e, tx, tw, cy + SC(2), L->thumb, in);   // hover preview
+            // a pasted item: the green fill runs over its picture
+            bool incell = in->x >= cx && in->x < cx + L->cell_w - SC(4) &&
+                          in->y >= cy && in->y < cy + L->cell_h - SC(4);
+            bool prow = paste_row(e, tx, cy + SC(2), tw, L->thumb,
+                                  tx + tw - SC(4), cy + SC(6), L->text_small,
+                                  incell, is_sel);
+            tip_note(e, incell);
             bool cut = clip_cut_path(e->path);   // queued for a move
             if (cut)
                 fill(tx, cy + SC(2), tw, L->thumb, (Color){0, 0, 0, 0.45f});
@@ -14038,15 +15348,20 @@ static void draw_grid(const Layout* L, const InputState* in) {
             fit_text(entry_label(e, lbl, sizeof lbl), nm, sizeof(nm),
                      L->cell_w - SC(10), L->text_med);
             snprintf(nms, sizeof(nms), "%s", nm);
-            if (e->is_directory || g_exm) sz[0] = '\0';
+            if (e->is_directory || g_exm || prow) sz[0] = '\0';
             else format_size(e->size, sz, sizeof(sz));
 
             int ny = cy + L->thumb + SC(6);
             RectI ln1 = {cx, ny, L->cell_w, L->text_med};
+            ren_note((int)vi, cx + L->cell_w / 2, ny + L->text_med / 2,
+                     L->text_med, L->cell_w - SC(4), L->cell_w - SC(4),
+                     true);                    // the item's own width
             const char* hlq = search_hl_active() ? g_app.search_buf
                                                  : tts_row_query((int)vi);
             bool hlcs = search_hl_active() ? g_search_case : false;
-            if (hlq && *hlq)
+            if (g_ren_pane && (int)vi == g_rename_vi)
+                ;                              // the rename box is there
+            else if (hlq && *hlq)
                 text_centered_hl(nms, &ln1, L->text_med,
                                  cut ? P->dim : P->text, hlq, hlcs);
             else if (g_exm && !is_this_pc(g_app.current_path))
@@ -14265,6 +15580,9 @@ static void ctx_icon(int cmd, int x, int y, int s, Color c) {
         }
         break;
     }
+    case CTX_CMD_SIDE_PIN: case CTX_CMD_BOOKMARK:
+        ex_glyph(0xE718, (RectI){x, y, s, s}, s, c);
+        break;
     case CTX_CMD_SIDE_STAR:            // the same star the row badge uses
         draw_star(x + s / 2, y + s / 2, s / 2 - 1, true, c);
         break;
@@ -14414,7 +15732,9 @@ static void draw_confirm_panel(const Layout* L, const InputState* in) {
     text_centered_px("Delete", &(RectI){x, y + SC(16), w, SC(24)},
                      L->text_med, P->text);
     char msg[256];
-    if (g_del_permanent)
+    if (g_del_empty)
+        snprintf(msg, sizeof(msg), "Everything in the Recycle Bin will be gone forever.");
+    else if (g_del_permanent)
         snprintf(msg, sizeof(msg), "%d item%s will be permanently deleted.",
                  g_del_n, g_del_n == 1 ? "" : "s");
     else
@@ -14436,130 +15756,6 @@ static void draw_confirm_panel(const Layout* L, const InputState* in) {
     }
 }
 
-static void draw_props_panel(const Layout* L, const InputState* in) {
-    if (g_confirm_kind != CONFIRM_PROPS) return;
-    props_size_pump();                 // land a finished folder-size walk
-    int ww = 0, hh = 0;
-    platform_window_size(&ww, &hh);
-    fill(0, 0, ww, hh, (Color){0, 0, 0, 0.45f});
-    int w = SC(400), h = SC(320);
-    int x = (ww - w) / 2, y = (hh - h) / 2;
-    rrect(x, y, w, h, SC(8), P->panel, P->border, 1.0f);
-    // the item's own name as the title
-    char title[300] = "Properties";
-    if (g_props_ei >= 0 && (size_t)g_props_ei < g_app.count)
-        snprintf(title, sizeof(title), "%s", g_app.entries[g_props_ei].name);
-    else if (g_props_folder)
-        snprintf(title, sizeof(title), "%s", file_name_of(g_app.current_path));
-    // Every value below is measured before it is drawn (fit_text): a long
-    // name or deep path must stay INSIDE the 400-px panel, never paint over
-    // the dimmed backdrop - the same "no spill outside the box" rule the
-    // search box and address bar follow.
-    char fitv[300];
-    fit_text(title, fitv, sizeof fitv, w - SC(32), L->text_med);
-    text_centered_px(fitv, &(RectI){x, y + SC(14), w, SC(24)},
-                     L->text_med, P->text);
-    // the metadata rows
-    char v[256];
-    int ry = y + SC(52);
-    int lh = SC(24);
-    // Name
-    text_px("Name", x + SC(20), ry, L->text_small, P->dim);
-    if (g_props_ei >= 0 && (size_t)g_props_ei < g_app.count)
-        snprintf(v, sizeof(v), "%s", g_app.entries[g_props_ei].name);
-    else snprintf(v, sizeof(v), "%s", file_name_of(g_app.current_path));
-    fit_text(v, fitv, sizeof fitv, w - SC(130) - SC(16), L->text_small);
-    text_px(fitv, x + SC(130), ry, L->text_small, P->text);
-    ry += lh;
-    // Type
-    text_px("Type", x + SC(20), ry, L->text_small, P->dim);
-    if (g_props_ei >= 0 && (size_t)g_props_ei < g_app.count) {
-        if (g_app.entries[g_props_ei].is_directory) snprintf(v, sizeof(v), "File folder");
-        else {
-            const char* ext = get_file_extension(g_app.entries[g_props_ei].name);
-            snprintf(v, sizeof(v), "%s", ext[0] ? ext : "File");
-        }
-    } else snprintf(v, sizeof(v), "File folder");
-    fit_text(v, fitv, sizeof fitv, w - SC(130) - SC(16), L->text_small);
-    text_px(fitv, x + SC(130), ry, L->text_small, P->text);
-    ry += lh;
-    // Location
-    char loc[1024];
-    if (g_props_ei >= 0 && (size_t)g_props_ei < g_app.count)
-        parent_path(g_app.entries[g_props_ei].path, loc, sizeof(loc));
-    else snprintf(loc, sizeof(loc), "%s", g_app.current_path);
-    text_px("Location", x + SC(20), ry, L->text_small, P->dim);
-    fit_text(loc, fitv, sizeof fitv, w - SC(130) - SC(16), L->text_small);
-    text_px(fitv, x + SC(130), ry, L->text_small, P->text);
-    ry += lh;
-    // Size
-    text_px("Size", x + SC(20), ry, L->text_small, P->dim);
-    if (g_props_folder) {
-        if (g_props_size_done) {
-            char sb[64];
-            format_size(g_props_size, sb, sizeof(sb));
-            snprintf(v, sizeof(v), "%s (%llu bytes)", sb,
-                     (unsigned long long)g_props_size);
-        } else snprintf(v, sizeof(v), "Calculating...");
-    } else if (g_props_ei >= 0 && (size_t)g_props_ei < g_app.count) {
-        char sb[64];
-        format_size(g_app.entries[g_props_ei].size, sb, sizeof(sb));
-        snprintf(v, sizeof(v), "%s (%llu bytes)", sb,
-                 (unsigned long long)g_app.entries[g_props_ei].size);
-    }
-    fit_text(v, fitv, sizeof fitv, w - SC(130) - SC(16), L->text_small);
-    text_px(fitv, x + SC(130), ry, L->text_small, P->text);
-    ry += lh;
-    // Modified
-    text_px("Modified", x + SC(20), ry, L->text_small, P->dim);
-    {
-        FILETIME ft;
-        if (g_props_ei >= 0 && (size_t)g_props_ei < g_app.count) {
-            ft.dwLowDateTime = (DWORD)(g_app.entries[g_props_ei].modified & 0xFFFFFFFFu);
-            ft.dwHighDateTime = (DWORD)(g_app.entries[g_props_ei].modified >> 32);
-        } else {
-            WIN32_FILE_ATTRIBUTE_DATA d;
-            if (GetFileAttributesExA(g_app.current_path, GetFileExInfoStandard, &d))
-                ft = d.ftLastWriteTime;
-            else { ft.dwLowDateTime = ft.dwHighDateTime = 0; }
-        }
-        SYSTEMTIME st;
-        FileTimeToSystemTime(&ft, &st);
-        snprintf(v, sizeof(v), "%04d-%02d-%02d %02d:%02d", st.wYear,
-                 st.wMonth, st.wDay, st.wHour, st.wMinute);
-    }
-    text_px(v, x + SC(130), ry, L->text_small, P->text);
-    ry += lh;
-    // Attributes
-    text_px("Attributes", x + SC(20), ry, L->text_small, P->dim);
-    {
-        DWORD a = 0;
-        const char* p = (g_props_ei >= 0 && (size_t)g_props_ei < g_app.count)
-                            ? g_app.entries[g_props_ei].path
-                            : g_app.current_path;
-        a = GetFileAttributesA(p);
-        v[0] = '\0';
-        if (a != INVALID_FILE_ATTRIBUTES) {
-            if (a & FILE_ATTRIBUTE_READONLY) strcat(v, "R ");
-            if (a & FILE_ATTRIBUTE_HIDDEN) strcat(v, "H ");
-            if (a & FILE_ATTRIBUTE_SYSTEM) strcat(v, "S ");
-            if (a & FILE_ATTRIBUTE_ARCHIVE) strcat(v, "A");
-        }
-        if (!v[0]) snprintf(v, sizeof(v), "-");
-    }
-    text_px(v, x + SC(130), ry, L->text_small, P->text);
-    // [Close]
-    int bw = SC(110), bh = SC(30);
-    RectI bClose = {x + (w - bw) / 2, y + h - SC(44), bw, bh};
-    panel_button(L, &bClose, "Close", false, in);
-    // the click that opened the panel belongs to the opener (latch)
-    if (g_modal_click_latch) { g_modal_click_latch = false; return; }
-    if (in->left_click) {
-        if (inside(&bClose, in->x, in->y)) g_confirm_kind = CONFIRM_NONE;
-        else g_confirm_kind = CONFIRM_NONE;      // click outside = close
-    }
-}
-
 // ---- the rename overlay, drawn over the row being edited -------------
 // Where the inline rename field was drawn last frame - the mouse handler
 // needs it: a click OUTSIDE commits the rename (Explorer), a click inside
@@ -14568,10 +15764,57 @@ static RectI g_rename_rect = {0, 0, 0, 0};
 static int   g_rename_tx = 0, g_rename_px = 0;
 static bool  g_rename_drag = false;     // mouse held after a press in the field
 
+// Under an icon the field is as wide as its item and a long name goes on in
+// the next line (Explorer).  The lines drawn last frame; 0 = one-line field.
+#define REN_LINES 64
+static int g_ren_ln[REN_LINES + 1];     // where each line starts (+ the end)
+static int g_ren_lx[REN_LINES];         // ...and its x on screen
+static int g_ren_ln_n = 0, g_ren_ln_y = 0, g_ren_ln_h = 1;
+
+static void ren_break_lines(int px, int room) {
+    const char* s = g_rename_txt;
+    int len = (int)strlen(s), at = 0, n = 0;
+    while (n < REN_LINES) {
+        g_ren_ln[n++] = at;
+        int fit = renderer_text_fit(g_app.renderer, s + at, (float)px, room);
+        if (at + fit >= len) break;
+        if (fit <= 0) fit = utf8_next(s, at) - at;
+        int sp = fit;                          // break behind a space
+        if (s[at + fit] == ' ') sp = fit + 1;
+        else while (sp > 0 && s[at + sp - 1] != ' ') sp--;
+        at += sp > 0 ? sp : fit;
+    }
+    g_ren_ln[n] = len;
+    g_ren_ln_n = n;
+}
+static int ren_line_of(int i) {
+    int k = g_ren_ln_n - 1;
+    while (k > 0 && i < g_ren_ln[k]) k--;
+    return k;
+}
+static int ren_width(int from, int to, int px) {
+    char b[512];
+    snprintf(b, sizeof b, "%.*s", to - from, g_rename_txt + from);
+    return (int)measure_px(b, px);
+}
+
 // The caret index (byte offset, whole UTF-8 characters) nearest to the
-// pointer's x inside the rename field.
-static int rename_caret_at(int mx) {
+// pointer inside the rename field.
+static int rename_caret_at(int mx, int my) {
     int best = 0, bestd = 1 << 30;
+    if (g_ren_ln_n > 0) {
+        int k = my < g_ren_ln_y ? 0 : (my - g_ren_ln_y) / g_ren_ln_h;
+        if (k >= g_ren_ln_n) k = g_ren_ln_n - 1;
+        int a = g_ren_ln[k], z = g_ren_ln[k + 1];
+        best = a;
+        for (int i = a; i <= z; i = (i < z) ? utf8_next(g_rename_txt, i) : z + 1) {
+            if (i == z && k + 1 < g_ren_ln_n) break;   // that is the next line
+            int d = g_ren_lx[k] + ren_width(a, i, g_rename_px) - mx;
+            if (d < 0) d = -d;
+            if (d < bestd) { bestd = d; best = i; }
+        }
+        return best;
+    }
     int len = (int)strlen(g_rename_txt);
     for (int i = 0; i <= len; i = (i < len) ? utf8_next(g_rename_txt, i) : len + 1) {
         char pre[512];
@@ -14587,6 +15830,7 @@ static int rename_caret_at(int mx) {
 static void draw_rename_overlay(const Layout* L, const InputState* in) {
     (void)in;                   // the overlay is driven by g_rename_vi alone
     g_rename_rect = (RectI){0, 0, 0, 0};
+    g_ren_ln_n = 0;
     if (g_rename_vi < 0) return;
     if (g_rename_vi == RENAME_TAB_VI) {
         // ---- a TOP TAB's label field (L = the WINDOW layout) ----
@@ -14620,7 +15864,7 @@ static void draw_rename_overlay(const Layout* L, const InputState* in) {
         int room = tr.w - SC(10);
         int off = (wc > room) ? wc - room : 0;
         int tx = tr.x + SC(5) - off;
-        int ty = tr.y + (tr.h - px) / 2;
+        int ty = field_ty(&tr, px);
         g_rename_rect = tr;
         g_rename_tx = tx;
         g_rename_px = px;
@@ -14658,12 +15902,127 @@ static void draw_rename_overlay(const Layout* L, const InputState* in) {
         rr = (RectI){L->list.x,
                      L->list.y + L->list_head_h +
                          (g_rename_vi - g_app.scroll) * L->row_h,
-                     L->list.w, L->row_h};
+                     L->row_w, L->row_h};
+    }
+    // never over the header, the bottom bar or another pane
+    int body_y = L->list.y + L->list_head_h;
+    Rect body = {(float)L->list.x, (float)body_y, (float)L->list.w,
+                 (float)(L->list.y + L->list.h - body_y)};
+    if (!g_ren_ok && !ex_tiles()) return;      // scrolled out of view
+    if (g_ren_ok && g_ren_center) {
+        // ---- under an icon: the item's width, more lines for a long name
+        int px = g_ren_px, w = g_ren_maxw, room = w - SC(4);  // as the label
+        int lh = renderer_text_height(g_app.renderer, (float)px);
+        if (lh < px) lh = px;
+        ren_break_lines(px, room);
+        int top = g_ren_ymid - (px + SC(8)) / 2;
+        int fits = (L->list.y + L->list.h - top - SC(8)) / lh;
+        if (fits < 1) fits = 1;
+        int show = g_ren_ln_n < fits ? g_ren_ln_n : fits;
+        int cl = ren_line_of(g_rename_caret);
+        int first = cl >= show ? cl - show + 1 : 0;   // keep the caret in view
+        // exactly the highlighted tile: same left edge, same width
+        RectI tr = {g_ren_x - L->cell_w / 2 - SC(2), top, w, show * lh + SC(8)};
+        int tile_b = rr.y + L->cell_h - SC(10);   // cover the tile's foot
+        if (g_exm && tr.y + tr.h < tile_b && fits > show) tr.h = tile_b - tr.y;
+        // File Explorer's colours: white frame, Windows blue selection
+        Color edge = g_exm ? P->text : P->accent;
+        Color selbg = g_exm ? (Color){0.0f, 0.471f, 0.843f, 1.0f} : P->accent;
+        Color seltx = g_exm ? COLOR_WHITE : P->paper;
+        int pre = g_rename_sel0, post = g_rename_sel1;
+        if (pre > post) { int t = pre; pre = post; post = t; }
+        g_rename_rect = tr;
+        g_rename_px = px;
+        g_ren_ln_h = lh;
+        g_ren_ln_y = tr.y + SC(4) - first * lh;
+        renderer_set_scissor(g_app.renderer, body);
+        fill(tr.x, tr.y, tr.w, tr.h, g_exm ? P->bg : P->field);
+        box(tr.x, tr.y, tr.w, tr.h, edge);
+        if (g_exm)                             // ...and around the picture
+            box(tr.x, rr.y - SC(4), tr.w, tr.y + tr.h - rr.y + SC(4), edge);
+        renderer_set_scissor(g_app.renderer,
+                             (Rect){(float)(tr.x + 1), (float)(tr.y + 1),
+                                    (float)(tr.w - 2), (float)(tr.h - 2)});
+        for (int k = 0; k < g_ren_ln_n; k++) {
+            int a = g_ren_ln[k], z = g_ren_ln[k + 1], y = g_ren_ln_y + k * lh;
+            int s0 = pre < a ? a : pre > z ? z : pre;
+            int s1 = post < a ? a : post > z ? z : post;
+            int e = z;                         // the break's space: not centred
+            while (k + 1 < g_ren_ln_n && e > a && g_rename_txt[e - 1] == ' ') e--;
+            int tw = ren_width(a, e, px), x = g_ren_x - tw / 2;
+            if (x + tw > tr.x + tr.w - SC(2)) x = tr.x + tr.w - SC(2) - tw;
+            if (x < tr.x + SC(2)) x = tr.x + SC(2);
+            g_ren_lx[k] = x;
+            if (k < first || k >= first + show) continue;
+            char t[512];
+            int x0 = x + ren_width(a, s0, px), x1 = x0 + ren_width(s0, s1, px);
+            snprintf(t, sizeof t, "%.*s", s0 - a, g_rename_txt + a);
+            text_px(t, x, y, px, P->text);
+            if (s1 > s0) {
+                fill(x0, y, x1 - x0, lh, selbg);
+                snprintf(t, sizeof t, "%.*s", s1 - s0, g_rename_txt + s0);
+                text_px(t, x0, y, px, seltx);
+            }
+            snprintf(t, sizeof t, "%.*s", z - s1, g_rename_txt + s1);
+            text_px(t, x1, y, px, P->text);
+            if (pre == post && k == cl)
+                vline(x + ren_width(a, g_rename_caret, px), y, y + lh, P->text);
+        }
+        renderer_reset_scissor(g_app.renderer);
+        return;
+    }
+    if (g_ren_ok) {
+        // ---- Explorer style: a box right on the name, as wide as the
+        //      text (it grows while typing, up to the room the view has)
+        int px = g_ren_px;
+        int w = (int)measure_px(g_rename_txt, px) + SC(14);
+        if (w < g_ren_minw) w = g_ren_minw;
+        if (w > g_ren_maxw) w = g_ren_maxw;
+        if (w < SC(48)) w = SC(48);
+        int h = px + SC(8);
+        if (h > rr.h && rr.h > px) h = rr.h;  // no taller than its row
+        int x = g_ren_x - SC(5);
+        if (x + w > L->list.x + L->list.w - SC(2)) x = L->list.x + L->list.w - SC(2) - w;
+        if (x < L->list.x + SC(2)) x = L->list.x + SC(2);
+        RectI tr = {x, g_ren_ymid - h / 2, w, h};
+        renderer_set_scissor(g_app.renderer, body);
+        fill(tr.x, tr.y, tr.w, tr.h, P->field);
+        box(tr.x, tr.y, tr.w, tr.h, P->accent);
+        const char* txt = g_rename_txt;
+        int pre = g_rename_sel0, post = g_rename_sel1;
+        if (pre > post) { int t = pre; pre = post; post = t; }
+        char a[512], b[512], c2[512], cc[512];
+        snprintf(a, sizeof a, "%.*s", pre, txt);
+        snprintf(b, sizeof b, "%.*s", post - pre, txt + pre);
+        snprintf(c2, sizeof c2, "%s", txt + post);
+        snprintf(cc, sizeof cc, "%.*s", g_rename_caret, txt);
+        int wa = (int)measure_px(a, px);
+        int wb = (int)measure_px(b, px);
+        int wc = (int)measure_px(cc, px);
+        int room = tr.w - SC(10);             // keep the caret in view
+        int off = (wc > room) ? wc - room : 0;
+        int tx = tr.x + SC(5) - off;
+        int ty = field_ty(&tr, px);
+        g_rename_rect = tr;
+        g_rename_tx = tx;
+        g_rename_px = px;
+        renderer_set_scissor(g_app.renderer,
+                             (Rect){(float)(tr.x + 1), (float)tr.y,
+                                    (float)(tr.w - 2), (float)tr.h});
+        text_px(a, tx, ty, px, P->text);
+        fill(tx + wa, tr.y + SC(2), wb, tr.h - SC(4), P->accent);
+        text_px(b, tx + wa, ty, px, P->paper);
+        text_px(c2, tx + wa + wb, ty, px, P->text);
+        if (pre == post)
+            vline(tx + wc, tr.y + SC(3), tr.y + tr.h - SC(3), P->text);
+        renderer_reset_scissor(g_app.renderer);
+        return;
     }
     // a text field over the name
     int pad = SC(8);
     RectI tr = {rr.x + pad, rr.y + (rr.h - SC(24)) / 2,
                 rr.w - pad * 2, SC(24)};
+    renderer_set_scissor(g_app.renderer, body);
     rrect(tr.x, tr.y, tr.w, tr.h, L->radius, P->field, P->border, 1.0f);
     // the text, with the selected part inverted
     const char* txt = g_rename_txt;
@@ -14689,6 +16048,7 @@ static void draw_rename_overlay(const Layout* L, const InputState* in) {
     // the caret when nothing is selected
     if (pre == post)
         vline(tx + wa, tr.y + SC(3), tr.y + tr.h - SC(3), P->text);
+    renderer_reset_scissor(g_app.renderer);
 }
 
 // ---- vertical zoom slider: position <-> zoom (50%..300%, 5% steps) ----
@@ -14699,6 +16059,7 @@ static float zoom_at_y(const Layout* L, int y) {
     if (span > 0) t = (float)((tr->y + tr->h - SC(6)) - y) / (float)span;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
+    t = t < ZOOM_LISTS ? 0.0f : (t - ZOOM_LISTS) / (1.0f - ZOOM_LISTS);
     return quantize_zoom(ZOOM_MIN + t * (ZOOM_MAX - ZOOM_MIN));
 }
 
@@ -14709,6 +16070,7 @@ static int y_for_zoom(const Layout* L, float z) {
     float t = (z - ZOOM_MIN) / (ZOOM_MAX - ZOOM_MIN);
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
+    t = ZOOM_LISTS + t * (1.0f - ZOOM_LISTS);
     return tr->y + tr->h - SC(6) - (int)(span * t + 0.5f);
 }
 
@@ -14739,7 +16101,7 @@ static void draw_status(const Layout* L, const InputState* in, bool active) {
         text_right_px(cnt, L->count_lbl.x + L->count_lbl.w, y, L->text_small,
                       P->accent);
     } else {
-        if (g_app.search_buf[0])
+        if (srch_on())
             snprintf(cnt, sizeof(cnt), "%u of %u files",
                      (unsigned)g_app.view_count, (unsigned)g_app.count);
         else {
@@ -14871,9 +16233,10 @@ static void draw_view_menu(const Layout* L, const InputState* in) {
         if (cur) fill(r->x, r->y + SC(4), SC(3), r->h - SC(8), P->accent);
         text_px(MODE_NAMES[i], r->x + SC(12),
                 r->y + (r->h - L->text_med) / 2, L->text_med, P->text);
-        char hk[8];
-        snprintf(hk, sizeof hk, "Alt+%d", i + 1);
-        text_right_px(hk, r->x + r->w, r->y + (r->h - L->text_small) / 2,
+        char hk[40];
+        hk[0] = '\0';
+        if (g_ents[CMD_VIEW_1 + i].key) set_binding_of(&g_ents[CMD_VIEW_1 + i], hk, sizeof hk);
+        if (hk[0]) text_right_px(hk, r->x + r->w, r->y + (r->h - L->text_small) / 2,
                       L->text_small, P->dim);
     }
 }
@@ -15039,7 +16402,7 @@ static void set_draw_chip(const Layout* L, const RectI* r, const char* label,
     char shown[48];
     fit_text(label, shown, sizeof shown, r->w - SC(14),
              L->text_med);                      // side padding
-    text_centered_px(shown, r, L->text_med, dim ? P->dim : P->text);
+    text_px(shown, r->x + (r->w - (int)measure_px(shown, L->text_med)) / 2, field_ty(r, L->text_med), L->text_med, dim ? P->dim : P->text);
 }
 
 // Standardized button: SC(26) tall, same radius as the chips.  primary
@@ -15118,8 +16481,7 @@ static void draw_recorder(const Layout* L, const InputState* in) {
     const SetEnt* e = &g_ents[g_set_cap];
 
     // veil below the dialog so it is unmistakably the top layer
-    fill(s_set_panel.x, s_set_panel.y + SC(56), s_set_panel.w,
-         s_set_panel.h - SC(56), (Color){0, 0, 0, 0.35f});
+    fill(s_set_panel.x, s_set_panel.y, s_set_panel.w, s_set_panel.h, (Color){0, 0, 0, 0.35f});
 
     int cw = s_set_panel.w - SC(64);
     if (cw > SC(560)) cw = SC(560);
@@ -15132,14 +16494,14 @@ static void draw_recorder(const Layout* L, const InputState* in) {
     int px = x0 + SC(20), pw = cw - SC(40);
 
     // ---- header: what is being customized + the binding it replaces ----
-    text_px("Customize shortcut", px, y0 + SC(16), L->text_h + SC(4), P->text);
+    text_px("Choose a new key", px, y0 + SC(16), L->text_h + SC(4), P->text);
     char nbuf[140];
     fit_text(e->name, nbuf, sizeof nbuf, pw, L->text_med);
     text_px(nbuf, px, y0 + SC(42), L->text_med, mixc(P->text, P->accent, 0.5f));
     char cur[48], cur2[72];
     set_binding_of(e, cur, sizeof cur);
-    if (cur[0]) snprintf(cur2, sizeof cur2, "Current: %s", cur);
-    else        snprintf(cur2, sizeof cur2, "Current: not set");
+    if (cur[0]) snprintf(cur2, sizeof cur2, "Now: %s", cur);
+    else        snprintf(cur2, sizeof cur2, "Now: no key");
     text_px(cur2, px, y0 + SC(62), L->text_small, P->dim);
 
     // ---- live validation (same rules Save applies) ----
@@ -15189,8 +16551,8 @@ static void draw_recorder(const Layout* L, const InputState* in) {
         }
     }
     if (!any_cap) {                        // nothing pending: the prompt
-        const char* ph = g_rec_live ? "Press your shortcut keys..."
-                                    : "No keys recorded";
+        const char* ph = g_rec_live ? "Press the new keys now..."
+                                    : "No keys yet";
         text_px(ph, px, ky + (kh - L->text_med) / 2, L->text_med,
                 g_rec_live ? mixc(P->dim, P->text, 0.35f) : P->dim);
     } else if (g_rec_live) {               // recording indicator, right side
@@ -15232,7 +16594,7 @@ static void draw_recorder(const Layout* L, const InputState* in) {
         // still appears if Save is pressed with a modifier-only combo
         // (rec_save() refuses it), so nothing invalid can slip through.
         snprintf(modonly_msg, sizeof modonly_msg,
-                 "Modifiers held - now press the main key (for example "
+                 "Keep holding and press one more key (for example "
                  "Ctrl + J).");
         st = modonly_msg;
     } else if ((g_rec_mods & M_WIN) && !has_key && g_rec_live) {
@@ -15240,10 +16602,10 @@ static void draw_recorder(const Layout* L, const InputState* in) {
              "itself - those presses never reach apps.";
         st_err = true;
     } else if (has_key) {
-        st = "Ready - press Save to apply.";
+        st = "Good. Now click Save.";
     } else {
-        st = g_rec_live ? "Press your shortcut keys, then Save."
-                        : "Record a new shortcut, or Save to remove this one.";
+        st = g_rec_live ? "Press the keys you want, then click Save."
+                        : "Press new keys, or click Save to have no key.";
     }
     char sb[200];
     fit_text(st, sb, sizeof sb, pw - SC(18), L->text_med);
@@ -15275,7 +16637,7 @@ static void draw_recorder(const Layout* L, const InputState* in) {
                                         w_std, bh};
     s_rec_btn[REC_BTN_CANCEL] = (RectI){px + w_rec + 2 * w_std + 3 * gap, by,
                                         w_std, bh};
-    set_draw_button(L, &s_rec_btn[REC_BTN_RECORD], "Record Shortcut",
+    set_draw_button(L, &s_rec_btn[REC_BTN_RECORD], "Try again",
                     false, true, in);
     set_draw_button(L, &s_rec_btn[REC_BTN_SAVE], "Save",
                     save_ok && has_key, save_ok, in);
@@ -15285,8 +16647,7 @@ static void draw_recorder(const Layout* L, const InputState* in) {
     // ---- one-line tip: how to remove a binding (Clear -> Save) ----
     char tip[160];
     snprintf(tip, sizeof tip,
-             "Clear drops the pending keys - Save with nothing recorded "
-             "removes the shortcut. Esc cancels.");
+             "Want no key here? Click Clear, then Save. Esc cancels.");
     char tip2[160];
     fit_text(tip, tip2, sizeof tip2, pw, L->text_small);
     text_px(tip2, px, y0 + SC(212), L->text_small, P->dim);
@@ -15333,580 +16694,24 @@ static void set_draw_reset_icon(const RectI* r, const InputState* in) {
                  hov ? P->text : P->dim);
 }
 
-static void draw_settings(const Layout* L, const InputState* in) {
-    int ww = 0, hh = 0;
-    platform_window_size(&ww, &hh);
-    if (ww <= 0 || hh <= 0) return;
-
-    // One frame of clicks is ignored while the opener's latch is live -
-    // consumed HERE so no interaction below can eat it first.
-    bool click_ok = in->left_click;
-    if (g_modal_click_latch) { g_modal_click_latch = false; click_ok = false; }
-    s_set_empty_clear = (RectI){0};
-    for (int i = 0; i < SCAT_COUNT; i++) s_set_cat[i] = (RectI){0};
-    for (int i = 0; i < PAL_COUNT_N; i++) s_theme_card[i] = (RectI){0};
-    s_scale_track = (RectI){0};
-    s_scale_rst = (RectI){0};
-    RectI lang_chip = {0};
-
-    fill(0, 0, ww, hh, (Color){0, 0, 0, 0.5f});   // dim backdrop
-
-    // ---- panel: a tall, centred list; responsive to the window ----
-    int w = SC(880);
-    if (w > ww - SC(32)) w = ww - SC(32);
-    if (w < SC(420)) w = (ww > SC(420)) ? SC(420) : ww;
-    int h = SC(900);
-    if (h > hh - SC(32)) h = hh - SC(32);
-    if (h < SC(300)) h = (hh > SC(300)) ? SC(300) : hh;
-    int x = (ww - w) / 2, y = (hh - h) / 2;
-    s_set_panel = (RectI){x, y, w, h};
-    rrect(x, y, w, h, SC(8), P->panel, P->border, 1.0f);
-
-    // ---- search line: magnifier | field | count | close ----
-    int top_h = SC(42);
-    s_set_close = (RectI){x + w - SC(38), y + (top_h - SC(28)) / 2, SC(28),
-                          SC(28)};
-    bool hov_close = inside(&s_set_close, in->x, in->y);
-    if (hov_close)
-        rrect(s_set_close.x, s_set_close.y, s_set_close.w, s_set_close.h,
-              SC(5), P->btn_hover, COLOR_BLACK, 0.0f);
-    {
-        int qx = s_set_close.x + s_set_close.w / 2;
-        int qy = s_set_close.y + s_set_close.h / 2;
-        Color xc = hov_close ? P->text : P->dim;
-        line(qx - SC(5), qy - SC(5), qx + SC(5), qy + SC(5), xc, 1.6f);
-        line(qx + SC(5), qy - SC(5), qx - SC(5), qy + SC(5), xc, 1.6f);
-    }
-    char cnt[64];
-    if (g_set_filter[0])
-        snprintf(cnt, sizeof cnt, "%d match%s", g_set_row_n,
-                 g_set_row_n == 1 ? "" : "es");
-    else
-        snprintf(cnt, sizeof cnt, "%d settings", g_set_row_n);
-    int cnt_w = (int)measure_px(cnt, L->text_small) + SC(16);
-    text_right_px(cnt, s_set_close.x - SC(10), y + (top_h - L->text_small) / 2,
-                  L->text_small, P->dim);
-    s_set_filter = (RectI){x + SC(6), y + SC(6),
-                           s_set_close.x - SC(10) - cnt_w - (x + SC(6)),
-                           top_h - SC(12)};
-    {
-        int mx = s_set_filter.x + SC(13), my = y + top_h / 2;
-        set_ring(mx - SC(1), my - SC(1), SC(5), P->dim);
-        line(mx + SC(3), my + SC(3), mx + SC(7), my + SC(7), P->dim, 1.6f);
-    }
-    s_set_filter_tx = s_set_filter.x + SC(28);
-    int fty = y + (top_h - L->text_h) / 2;
-    s_set_clear = (RectI){0};
-    if (g_set_filter[0]) {
-        s_set_clear = (RectI){s_set_filter.x + s_set_filter.w - SC(22),
-                              y + (top_h - SC(20)) / 2, SC(20), SC(20)};
-        if (inside(&s_set_clear, in->x, in->y))
-            rrect(s_set_clear.x, s_set_clear.y, s_set_clear.w, s_set_clear.h,
-                  SC(4), P->btn_hover, COLOR_BLACK, 0.0f);
-        int qx = s_set_clear.x + SC(10), qy = s_set_clear.y + SC(10);
-        line(qx - 3, qy - 3, qx + 3, qy + 3, P->dim, 1.6f);
-        line(qx + 3, qy - 3, qx - 3, qy + 3, P->dim, 1.6f);
-        field_selection(g_set_filter, g_set_caret, g_set_anchor,
-                        s_set_filter_tx, fty, L->text_h, L->text_h,
-                        s_set_clear.x - SC(4));
-    }
-    text_px(g_set_filter[0] ? g_set_filter : "Select an option...",
-            s_set_filter_tx, fty, L->text_h,
-            g_set_filter[0] ? P->text : P->dim);
-    int caret_max = g_set_filter[0] ? s_set_clear.x - SC(4)
-                                    : s_set_filter.x + s_set_filter.w - SC(4);
-    field_caret(g_set_filter, g_set_caret, g_set_cap < 0 && !g_set_dd_open,
-                s_set_filter_tx, fty, L->text_h, L->text_h, caret_max);
-    hline(x + 1, x + w - 1, y + top_h, P->border);
-
-    // ---- list geometry ----
-    int foot_h = SC(36);
-    int fy2 = y + h - foot_h;
-    int cx = x + SC(6);
-    int cw = w - SC(12);
-    int ry0 = y + top_h + SC(4);
-    int list_h = fy2 - SC(4) - ry0;
-    if (list_h < SC(40)) list_h = SC(40);
-    int rh = SC(42);
-    s_set_vis = list_h / rh;
-    if (s_set_vis < 1) s_set_vis = 1;
-    if (s_set_vis > CMD_COUNT) s_set_vis = CMD_COUNT;
-    if (g_set_focus < g_set_scroll) g_set_scroll = g_set_focus;
-    if (g_set_focus >= g_set_scroll + s_set_vis)
-        g_set_scroll = g_set_focus - s_set_vis + 1;
-    if (g_set_scroll < 0) g_set_scroll = 0;
-
-    // ---- scrollbar: thin track + thumb; drag the thumb, click pages ----
-    s_set_sb_track = (RectI){0};
-    s_set_sb_thumb = (RectI){0};
-    if (g_set_row_n > s_set_vis) {
-        s_set_sb_track = (RectI){x + w - SC(10), ry0, SC(5), list_h};
-        int maxs = g_set_row_n - s_set_vis;
-        int th = list_h * s_set_vis / g_set_row_n;
-        if (th < SC(24)) th = SC(24);
-        int ty = ry0 + (list_h - th) * g_set_scroll / (maxs ? maxs : 1);
-        s_set_sb_thumb = (RectI){s_set_sb_track.x, ty, SC(5), th};
-        rrect(s_set_sb_thumb.x, s_set_sb_thumb.y, s_set_sb_thumb.w,
-              s_set_sb_thumb.h, SC(3),
-              (inside(&s_set_sb_thumb, in->x, in->y) || g_set_sb_drag)
-                  ? mixc(P->scroll, P->text, 0.25f) : P->scroll,
-              COLOR_BLACK, 0.0f);
-        cw -= SC(10);                        // rows stay clear of the bar
-        if (g_set_cap < 0 && !g_set_dd_open) {
-            if (click_ok && inside(&s_set_sb_thumb, in->x, in->y)) {
-                g_set_sb_drag = true;
-                g_set_sb_grab = in->y - s_set_sb_thumb.y;
-            } else if (g_set_sb_drag) {
-                if (in->left_down) {
-                    int span = list_h - s_set_sb_thumb.h;
-                    if (span > 0) {
-                        int t = in->y - g_set_sb_grab - ry0;
-                        g_set_scroll = (int)((long long)maxs * t / span);
-                        if (g_set_scroll > maxs) g_set_scroll = maxs;
-                        if (g_set_scroll < 0) g_set_scroll = 0;
-                        if (g_set_focus < g_set_scroll)
-                            g_set_focus = g_set_scroll;
-                        if (g_set_focus >= g_set_scroll + s_set_vis)
-                            g_set_focus = g_set_scroll + s_set_vis - 1;
-                    }
-                } else g_set_sb_drag = false;
-            } else if (click_ok && inside(&s_set_sb_track, in->x, in->y)) {
-                g_set_scroll += (in->y < s_set_sb_thumb.y)
-                                    ? -(s_set_vis - 1) : (s_set_vis - 1);
-                if (g_set_scroll > maxs) g_set_scroll = maxs;
-                if (g_set_scroll < 0) g_set_scroll = 0;
-                if (g_set_focus < g_set_scroll) g_set_focus = g_set_scroll;
-                if (g_set_focus >= g_set_scroll + s_set_vis)
-                    g_set_focus = g_set_scroll + s_set_vis - 1;
-            }
-        }
-    }
-
-    // ---- empty state ----
-    if (g_set_row_n == 0) {
-        char t1[160], t2[160];
-        snprintf(t1, sizeof t1, "No settings match \"%s\"", g_set_filter);
-        fit_text(t1, t2, sizeof t2, cw - SC(40), L->text_med);
-        int ccy = ry0 + list_h / 2 - SC(40);
-        text_centered_px(t2, &(RectI){cx, ccy, cw, L->text_med}, L->text_med,
-                         P->text);
-        s_set_empty_clear = (RectI){cx + cw / 2 - SC(70),
-                                    ccy + L->text_med + SC(14), SC(140),
-                                    SC(28)};
-        set_draw_button(L, &s_set_empty_clear, "Clear search", false, true,
-                        in);
-    }
-
-    // ---- live drag of the Interface Size slider (one save on release) ----
-    if (g_scale_drag && !in->left_down) {
-        g_scale_drag = false;
-        settings_save();
-    }
-
-    // ---- rows ----
-    char tip_buf[400] = "";
-    for (int v = 0; v < s_set_vis; v++) {
-        int ri = g_set_scroll + v;
-        s_set_row[v] = s_set_chip[v] = s_set_sw[v] = s_set_rst[v] = (RectI){0};
-        if (ri >= g_set_row_n) break;
-        int id = g_set_rows[ri];
-        const SetEnt* e = (id >= 0) ? &g_ents[id] : NULL;
-        RectI r = {cx, ry0 + v * rh, cw, rh - SC(2)};
-        s_set_row[v] = r;
-        bool row_hov = inside(&r, in->x, in->y) && !g_set_dd_open;
-        bool foc = (ri == g_set_focus);
-        if (foc)
-            rrect(r.x, r.y, r.w, r.h, SC(5), mixc(P->panel, P->btn, 0.6f),
-                  P->accent, 1.0f);
-        else if (row_hov)
-            rrect(r.x, r.y, r.w, r.h, SC(5), P->btn, COLOR_BLACK, 0.0f);
-
-        // ---- controls, right to left ----
-        int ch = SC(24);
-        int cy = r.y + (r.h - ch) / 2;
-        int cxr = r.x + r.w - SC(10);
-        if (id == SROW_THEME) {
-            RectI dd = {cxr - SC(150), cy, SC(150), ch};
-            s_set_chip[v] = dd;
-            set_draw_dropdown(L, &dd, theme_name(theme_idx()), false, in);
-            cxr = dd.x - SC(8);
-        } else if (id == SROW_LANG) {
-            RectI dd = {cxr - SC(150), cy, SC(150), ch};
-            s_set_chip[v] = dd;
-            lang_chip = dd;
-            set_draw_dropdown(L, &dd, TR_LANGS[pane_name_lang()].name,
-                              g_set_dd_open, in);
-            cxr = dd.x - SC(8);
-        } else if (id == SROW_SCALE) {
-            RectI tr = {cxr - SC(150), cy + ch / 2 - SC(3), SC(150), SC(6)};
-            s_scale_track = tr;
-            s_set_chip[v] = (RectI){tr.x - SC(4), cy, tr.w + SC(8), ch};
-            if (g_scale_drag && in->left_down) {
-                int t = in->x - (tr.x + SC(7));
-                int span = tr.w - SC(14);
-                int pct = span > 0
-                    ? UI_SCALE_MIN + (int)((long long)(UI_SCALE_MAX -
-                                                       UI_SCALE_MIN) * t / span)
-                    : 100;
-                ui_scale_set(pct);
-            }
-            rrect(tr.x, tr.y, tr.w, tr.h, SC(3), P->field, COLOR_BLACK, 0.0f);
-            int fw = (int)((long long)(g_ui_scale - UI_SCALE_MIN) *
-                           (tr.w - SC(14)) / (UI_SCALE_MAX - UI_SCALE_MIN)) +
-                     SC(7);
-            rrect(tr.x, tr.y, fw, tr.h, SC(3), P->accent, COLOR_BLACK, 0.0f);
-            bool th = inside(&s_set_chip[v], in->x, in->y) || g_scale_drag;
-            rrect(tr.x + fw - SC(7), tr.y - SC(4), SC(14), SC(14), SC(7),
-                  th ? P->paper : P->accent, COLOR_BLACK, 0.0f);
-            char pv[16];
-            snprintf(pv, sizeof pv, "%d%%", g_ui_scale);
-            text_right_px(pv, tr.x - SC(10), r.y + (r.h - L->text_small) / 2,
-                          L->text_small, P->text);
-            cxr = tr.x - SC(10) - SC(40);
-            if (g_ui_scale != 100) {
-                RectI rb = {cxr - SC(26), cy, SC(26), ch};
-                s_set_rst[v] = rb;
-                s_scale_rst = rb;
-                set_draw_reset_icon(&rb, in);
-                cxr = rb.x - SC(6);
-            }
-        } else {
-            bool is_btn = (e->kind == EK_ACTION && !e->rebindable &&
-                           e->key == 0);
-            bool val_row = (id == CMD_UPD_SOURCE || id == CMD_UPD_VER ||
-                            id == CMD_UPD_STATUS || id == CMD_STORE);
-            if (e->has_sw) {
-                RectI sw = {cxr - SC(42), cy, SC(42), ch};
-                s_set_sw[v] = sw;
-                set_draw_switch(&sw,
-                                (e->kind == EK_OPTION && e->var) ? *e->var
-                                                                 : e->on,
-                                true, in);
-                cxr = sw.x - SC(8);
-            }
-            char b[40];
-            set_binding_of(e, b, sizeof b);
-            if (is_btn) {
-                const char* lbl = "Run";
-                bool primary = false, ready = true;
-                if (id == CMD_UPD_CHECK) {
-                    bool up_ready = update_ready();
-                    lbl = up_ready ? "Update Now" : "Check for updates";
-                    primary = up_ready;
-                } else if (id == CMD_UPD_RESTART) {
-                    lbl = "Restart to update";
-                    ready = update_ready();
-                    primary = ready;
-                } else if (id == CMD_UPD_NOTES) lbl = "Open notes";
-                RectI bb = {cxr - SC(150), cy, SC(150), ch};
-                s_set_chip[v] = bb;
-                set_draw_button(L, &bb, lbl, primary, ready, in);
-                cxr = bb.x - SC(8);
-            } else if (val_row) {
-                char vb[300];
-                if (!e->how)
-                    snprintf(vb, sizeof vb, "%s",
-                             g_set_file[0] ? g_set_file : "memory only");
-                else
-                    snprintf(vb, sizeof vb, "%s", e->how);
-                char vf[300];
-                int vw = cw / 2;
-                fit_text(vb, vf, sizeof vf, vw, L->text_small);
-                text_right_px(vf, cxr, r.y + (r.h - L->text_small) / 2,
-                              L->text_small, mixc(P->dim, P->text, 0.5f));
-                cxr -= (int)measure_px(vf, L->text_small) + SC(8);
-                if (row_hov && (int)measure_px(vb, L->text_small) > vw)
-                    snprintf(tip_buf, sizeof tip_buf, "%s", vb);
-            } else if (b[0] || e->rebindable) {
-                char recb[40];
-                const char* chip;
-                if (g_set_cap == id) {
-                    rec_pending_text(recb, sizeof recb);
-                    chip = recb[0] ? recb : "Press keys...";
-                } else {
-                    chip = b[0] ? b : (e->rebindable ? "Not set" : "-");
-                }
-                RectI cr = {cxr - SC(120), cy, SC(120), ch};
-                s_set_chip[v] = cr;
-                set_draw_chip(L, &cr, chip, g_set_cap == id, !e->rebindable,
-                              in);
-                cxr = cr.x - SC(8);
-            }
-            if (e->kind != EK_DOC && !is_btn) {   // back-to-default icon
-                bool mod = false;
-                if (e->kind == EK_OPTION && e->var) mod = (*e->var != e->dval);
-                if (e->kind == EK_ACTION && e->has_sw)
-                    mod = mod || (e->on != e->don);
-                if (e->rebindable)
-                    mod = mod || e->key != e->dkey || e->mods != e->dmods;
-                if (mod) {
-                    RectI rb = {cxr - SC(26), cy, SC(26), ch};
-                    s_set_rst[v] = rb;
-                    set_draw_reset_icon(&rb, in);
-                    cxr = rb.x - SC(6);
-                }
-            }
-        }
-
-        // ---- name + one-line description ----
-        const char* nm = e ? e->name : SROWS[srow_index(id)].name;
-        const char* ds = e ? e->desc : SROWS[srow_index(id)].desc;
-        int tx0 = r.x + SC(10);
-        int tw = cxr - SC(8) - tx0;
-        if (tw < SC(60)) tw = SC(60);
-        int ny = r.y + (r.h - (L->text_med + SC(2) + L->text_small)) / 2;
-        char nb[128], db[300];
-        fit_text(nm, nb, sizeof nb, tw, L->text_med);
-        text_px(nb, tx0, ny, L->text_med, P->text);
-        fit_text(ds ? ds : "", db, sizeof db, tw, L->text_small);
-        text_px(db, tx0, ny + L->text_med + SC(2), L->text_small, P->dim);
-        // the full text on hover when the line had to be cut (or there is
-        // a usage note to add)
-        if (row_hov && in->x < tx0 + tw && !tip_buf[0] && ds) {
-            bool cut = (int)measure_px(ds, L->text_small) > tw;
-            const char* how = (e && e->how && !(id == CMD_UPD_SOURCE ||
-                               id == CMD_UPD_VER || id == CMD_UPD_STATUS))
-                                  ? e->how : NULL;
-            if (cut || how)
-                snprintf(tip_buf, sizeof tip_buf, "%s%s%s", ds,
-                         how ? "  " : "", how ? how : "");
-        }
-    }
-    if (tip_buf[0] && !g_set_dd_open) {
-        RectI body = {cx, ry0, cw, list_h};
-        set_tooltip(tip_buf, L->text_small, in->x, in->y, &body);
-    }
-
-    // ---- language dropdown (over the rows) ----
-    s_set_dd_panel = (RectI){0};
-    for (int i = 0; i < 16; i++) s_set_dd_item[i] = (RectI){0};
-    if (g_set_dd_open && lang_chip.w > 0) {
-        int n = TR_LANG_COUNT < 16 ? TR_LANG_COUNT : 16;
-        int ih = SC(26), pw = SC(200), ph = n * ih + SC(8);
-        int px = lang_chip.x + lang_chip.w - pw;
-        int py = lang_chip.y + lang_chip.h + SC(4);
-        if (py + ph > y + h - SC(6)) py = lang_chip.y - SC(4) - ph;
-        if (py < y + SC(6)) py = y + SC(6);
-        s_set_dd_panel = (RectI){px, py, pw, ph};
-        rrect(px, py, pw, ph, SC(6), P->panel, P->border, 1.0f);
-        for (int i = 0; i < n; i++) {
-            RectI it = {px + SC(4), py + SC(4) + i * ih, pw - SC(8), ih};
-            s_set_dd_item[i] = it;
-            bool cur = (i == pane_name_lang());
-            bool hv = inside(&it, in->x, in->y);
-            if (hv || i == g_set_dd_sel)
-                rrect(it.x, it.y, it.w, it.h, SC(4), P->btn_hover,
-                      COLOR_BLACK, 0.0f);
-            if (cur) fill(it.x, it.y + SC(5), SC(3), it.h - SC(10), P->accent);
-            text_px(TR_LANGS[i].name, it.x + SC(12),
-                    it.y + (it.h - L->text_med) / 2, L->text_med, P->text);
-            if (i != TR_LANG_ORIGINAL)
-                text_right_px(TR_LANGS[i].tag, it.x + it.w - SC(8),
-                              it.y + (it.h - L->text_small) / 2,
-                              L->text_small, P->dim);
-        }
-    }
-
-    // ---- footer: key hints (or the status line) + reset all ----
-    hline(x + 1, x + w - 1, fy2, P->border);
-    bool armed = tick_before(g_set_reset_arm);
-    if (!armed && g_set_reset_arm != 0) g_set_reset_arm = 0;
-    const char* rlbl = armed ? "Click again to reset" : "Reset all";
-    int rbw = (int)measure_px(rlbl, L->text_small) + SC(24);
-    s_set_resetall = (RectI){x + w - SC(10) - rbw, fy2 + (foot_h - SC(24)) / 2,
-                             rbw, SC(24)};
-    set_draw_button(L, &s_set_resetall, rlbl, armed, true, in);
-    int fty2 = fy2 + (foot_h - L->text_small) / 2;
-    if (g_set_msg[0] || g_set_cap >= 0) {
-        const char* msg = g_set_msg[0] ? g_set_msg
-            : "Shortcut editor: press your keys, then Save - Esc cancels.";
-        char hb[220];
-        fit_text(msg, hb, sizeof hb, s_set_resetall.x - SC(16) - (x + SC(14)),
-                 L->text_small);
-        text_px(hb, x + SC(14), fty2, L->text_small,
-                g_set_msg[0] ? P->accent : P->dim);
-    } else {
-        // [Up] [Down] to navigate   [Enter] to use   [Escape] to dismiss
-        static const char* K[] = {"Up", "Down", "Enter", "Escape"};
-        static const char* T[] = {"", "to navigate", "to use", "to dismiss"};
-        int kh = SC(20);
-        int tot = 0;
-        for (int i = 0; i < 4; i++) {
-            int kw = (int)measure_px(K[i], L->text_small) + SC(14);
-            tot += kw + SC(4);
-            if (T[i][0]) tot += (int)measure_px(T[i], L->text_small) + SC(14);
-        }
-        int hx = x + (w - tot) / 2;
-        if (hx + tot > s_set_resetall.x - SC(8))
-            hx = s_set_resetall.x - SC(8) - tot;
-        if (hx < x + SC(10)) hx = x + SC(10);
-        int ky = fy2 + (foot_h - kh) / 2;
-        for (int i = 0; i < 4; i++) {
-            int kw = (int)measure_px(K[i], L->text_small) + SC(14);
-            rrect(hx, ky, kw, kh, SC(4), P->btn, P->border, 1.0f);
-            text_centered_px(K[i], &(RectI){hx, ky, kw, kh}, L->text_small,
-                             P->text);
-            hx += kw + SC(4);
-            if (T[i][0]) {
-                text_px(T[i], hx + SC(2), fty2, L->text_small, P->dim);
-                hx += (int)measure_px(T[i], L->text_small) + SC(14);
-            }
-        }
-    }
-
-    // ---- wheel scrolls the rows (not while a modal part is open) ----
-    if (in->wheel != 0 && g_set_cap < 0 && !g_set_dd_open) {
-        g_set_scroll -= in->wheel * 3;
-        int maxs = g_set_row_n - s_set_vis;
-        if (maxs < 0) maxs = 0;
-        if (g_set_scroll > maxs) g_set_scroll = maxs;
-        if (g_set_scroll < 0) g_set_scroll = 0;
-        if (g_set_focus < g_set_scroll) g_set_focus = g_set_scroll;
-        if (g_set_focus >= g_set_scroll + s_set_vis)
-            g_set_focus = g_set_scroll + s_set_vis - 1;
-        if (g_set_focus < 0) g_set_focus = 0;
-    }
-
-    // ---- shortcut recorder dialog (topmost inside the panel) ----
-    draw_recorder(L, in);
-
-    // ---- clicks ----
-    if (!click_ok) return;
-    // The recorder is MODAL inside the panel: only its own four buttons act.
-    if (g_set_cap >= 0) {
-        if (inside(&s_rec_btn[REC_BTN_CANCEL], in->x, in->y)) {
-            rec_cancel();
-            return;
-        }
-        if (inside(&s_rec_btn[REC_BTN_CLEAR], in->x, in->y) ||
-            inside(&s_rec_btn[REC_BTN_RECORD], in->x, in->y)) {
-            rec_clear();
-            return;
-        }
-        if (inside(&s_rec_btn[REC_BTN_SAVE], in->x, in->y)) {
-            rec_save();
-            return;
-        }
-        return;
-    }
-    // The language dropdown: a pick, or any other click just closes it.
-    if (g_set_dd_open) {
-        for (int i = 0; i < 16; i++)
-            if (s_set_dd_item[i].w > 0 &&
-                inside(&s_set_dd_item[i], in->x, in->y)) {
-                name_lang_set(i);
-                snprintf(g_set_msg, sizeof(g_set_msg), "File names: %s",
-                         TR_LANGS[i].name);
-                break;
-            }
-        g_set_dd_open = false;
-        return;
-    }
-    if (!inside(&s_set_panel, in->x, in->y)) { g_set_open = false; return; }
-    if (inside(&s_set_close, in->x, in->y)) { g_set_open = false; return; }
-    if (s_set_clear.w > 0 && inside(&s_set_clear, in->x, in->y)) {
-        set_filter_clear();
-        set_build_rows();
-        return;
-    }
-    if (inside(&s_set_filter, in->x, in->y)) {
-        field_click_caret(&s_set_filter, in, g_set_filter, &g_set_caret,
-                          &g_set_anchor, s_set_filter_tx, L->text_h);
-        g_text_drag = 3;
-        return;
-    }
-    if (s_set_empty_clear.w > 0 && inside(&s_set_empty_clear, in->x, in->y)) {
-        set_filter_clear();
-        set_build_rows();
-        return;
-    }
-    if (s_set_sb_thumb.w > 0 &&
-        (inside(&s_set_sb_thumb, in->x, in->y) ||
-         inside(&s_set_sb_track, in->x, in->y)))
-        return;                              // handled in the draw section
-    if (inside(&s_set_resetall, in->x, in->y)) {
-        if (armed) {
-            settings_defaults();
-            g_set_reset_arm = 0;
-            snprintf(g_set_msg, sizeof(g_set_msg),
-                     "All settings are back to their defaults.");
-        } else {
-            g_set_reset_arm = (unsigned)tick_in(4000);
-            snprintf(g_set_msg, sizeof(g_set_msg),
-                     "This resets every setting - press the button again to confirm.");
-        }
-        return;
-    }
-    for (int v = 0; v < s_set_vis; v++) {
-        int ri = g_set_scroll + v;
-        if (ri >= g_set_row_n) break;
-        int id = g_set_rows[ri];
-        if (s_set_rst[v].w > 0 && inside(&s_set_rst[v], in->x, in->y)) {
-            g_set_focus = ri;
-            if (id == SROW_SCALE) {
-                ui_scale_set(100);
-                settings_save();
-                snprintf(g_set_msg, sizeof(g_set_msg),
-                         "Interface size is back to 100%% (Default).");
-            } else if (id >= 0) {
-                set_reset(id);
-                snprintf(g_set_msg, sizeof(g_set_msg),
-                         "%s reset to its default.", g_ents[id].name);
-            }
-            return;
-        }
-        if (s_set_sw[v].w > 0 && inside(&s_set_sw[v], in->x, in->y)) {
-            g_set_focus = ri;
-            set_toggle(id);
-            g_set_msg[0] = '\0';
-            return;
-        }
-        if (s_set_chip[v].w > 0 && inside(&s_set_chip[v], in->x, in->y)) {
-            g_set_focus = ri;
-            if (id == SROW_SCALE) { g_scale_drag = true; return; }
-            if (id < 0) {
-                srow_activate(id);
-                if (id == SROW_THEME)
-                    snprintf(g_set_msg, sizeof(g_set_msg), "Color scheme: %s",
-                             theme_name(theme_idx()));
-                return;
-            }
-            const SetEnt* e = &g_ents[id];
-            if (e->kind == EK_ACTION && !e->rebindable && e->key == 0) {
-                if (id == CMD_UPD_RESTART && !update_ready()) {
-                    snprintf(g_set_msg, sizeof(g_set_msg),
-                             "No verified update is downloaded yet.");
-                    return;
-                }
-                if (!cmd_run(id))
-                    snprintf(g_set_msg, sizeof(g_set_msg),
-                             "No release notes are available for this version.");
-                else
-                    g_set_msg[0] = '\0';
-                return;
-            }
-            set_start_capture();
-            return;
-        }
-        if (inside(&s_set_row[v], in->x, in->y)) {
-            g_set_focus = ri;
-            return;
-        }
-    }
-}
+static void draw_settings(const Layout* L, const InputState* in);   // settings_ui.c
 
 // The vertical zoom slider pops up while the pointer is on the view / zoom
 // controls, while it is dragged, and for ~100 frames after a wheel zoom.
+// Its own empty spot never opens it: the pointer there only KEEPS an
+// already open slider up (moving from the buttons onto it).
+static bool g_zoom_pop_shown = false;   // drawn on the last frame
 static bool zoom_pop_visible(const Layout* L, const InputState* in) {
     return g_size_drag ||
            tick_before(g_zoom_pop_until) ||
            inside(&L->view_btn, in->x, in->y) ||
            inside(&L->zoom_lbl, in->x, in->y) ||
-           inside(&L->zoom_pop, in->x, in->y);
+           (g_zoom_pop_shown && inside(&L->zoom_pop, in->x, in->y));
 }
 
 static void draw_zoom_pop(const Layout* L, const InputState* in) {
-    if (!zoom_pop_visible(L, in)) return;
+    g_zoom_pop_shown = zoom_pop_visible(L, in);
+    if (!g_zoom_pop_shown) return;
 
     rrect(L->zoom_pop.x, L->zoom_pop.y, L->zoom_pop.w, L->zoom_pop.h,
           SC(8), P->panel, P->border, 1.0f);
@@ -15926,7 +16731,7 @@ static void draw_zoom_pop(const Layout* L, const InputState* in) {
     // ---- track: top = 300%, bottom = 50% ----
     const RectI* tr = &L->zoom_pop_track;
     int cx = tr->x + tr->w / 2;
-    int ty = y_for_zoom(L, g_zoom);
+    int ty = nv_knob_y(L);
     rrect(cx - SC(2), tr->y, SC(4), tr->h, SC(2), P->field, COLOR_BLACK, 0.0f);
     int filled = tr->y + tr->h - ty;
     if (filled > 0)
@@ -16060,7 +16865,7 @@ static void draw_radial(const Layout* L, const InputState* in) {
     }
     if (g.n == 0) {                       // honest empty state, no fake slots
         char hint[64];
-        fit_text("Star items to fill Quick Access", hint, sizeof(hint),
+        fit_text("Star a folder to see it here", hint, sizeof(hint),
                  SC(190), L->text_small);
         RectI tr = {g.cx - SC(100), g.cy + hr.h / 2 + SC(6), SC(200),
                     L->text_small};
@@ -16262,12 +17067,964 @@ static void tile_hover_clear(void);
 static bool tab_strip_pt(const Layout* L, int x, int y);
 static bool overlay_owns_input(void);
 static bool overlay_covers(int x, int y);
+
+// The hover preview card (see hp_note).
+//  - pictures: the same async thumbnail pipeline as the list, asked at a
+//    big size and put at the FRONT of the worker queue, so it shows
+//    within a frame or two; a second visit is a plain disk-cache read.
+//  - videos: the thumbnail first, then the video itself plays, silent
+//    and looping (video_play_*, decoded on its own thread).
+//  - documents: the first PAGE as a picture.  The type's preview handler
+//    (Word / WPS, PDF, Excel, PowerPoint) draws it off screen on one
+//    worker (shell_docimg_*); the page is kept in memory and on disk, so
+//    every later look is instant.  When the card opens, every document
+//    in view is queued too, so the next ones are ready before the mouse
+//    gets there.
+//  - text files: their first lines, read and drawn right here.
+static VideoPlay*     g_hp_vp = NULL;          // playing video (or NULL)
+static char           g_hp_vp_path[1024];
+static int            g_hp_vp_seq = 0;         // frame shown (-1: cannot play)
+static unsigned char* g_hp_vp_buf = NULL;      // its pixels, top-down BGRA
+static size_t         g_hp_vp_cap = 0;
+static int            g_hp_vp_w = 0, g_hp_vp_h = 0;
+
+#define HP_DOC_KEY 7701                        // disk-cache size key: pages
+#define HP_DOC_MAX 16                          // ~2 MB each; the rest: disk
+typedef struct {
+    char path[1024];
+    HBITMAP hbm;                               // NULL + failed: no page
+    bool failed;
+    DWORD used;
+} HpDoc;
+static HpDoc g_hp_docs[HP_DOC_MAX];
+static char  g_hp_has_path[1024];              // shell_preview_has memo
+static bool  g_hp_has = false;
+static char  g_hp_last[1024];                  // file the card last showed
+static char  g_hp_txt_path[1024];              // text file read below
+static char  g_hp_txt[3072];
+
+static bool hp_ext_in(const char* name, const char* const* list) {
+    const char* x = get_file_extension(name);
+    if (!x || !x[0]) return false;
+    for (int i = 0; list[i]; i++)
+        if (_stricmp(x, list[i]) == 0) return true;
+    return false;
+}
+static bool hp_is_video(const char* name) {
+    static const char* const v[] = {"mkv", "avi", "wmv", "webm", "3gp",
+                                    "mpg", "mpeg", "m2ts", "mts", NULL};
+    return video_is_video_name(name) || hp_ext_in(name, v);
+}
+static bool hp_is_txt(const char* name) {
+    static const char* const t[] = {"txt", "log", "md", "ini", "json",
+                                    "xml", "cfg", NULL};
+    return hp_ext_in(name, t);
+}
+static bool hp_doc_ext(const char* name) {
+    static const char* const d[] = {"pdf", "doc", "docx", "rtf", "odt",
+        "xls", "xlsx", "csv", "ods", "ppt", "pptx", "odp", NULL};
+    return hp_ext_in(name, d);
+}
+static bool hp_is_landscape(const char* name) {
+    static const char* const w[] = {"xls", "xlsx", "csv", "ods", "ppt",
+                                    "pptx", "odp", NULL};
+    return hp_ext_in(name, w);
+}
+
+static HpDoc* hp_doc_find(const char* path) {
+    for (int i = 0; i < HP_DOC_MAX; i++)
+        if (g_hp_docs[i].path[0] && _stricmp(g_hp_docs[i].path, path) == 0)
+            return &g_hp_docs[i];
+    return NULL;
+}
+static void hp_doc_put(const char* path, HBITMAP hbm) {
+    HpDoc* d = hp_doc_find(path);
+    if (!d) {                                  // a free slot, else the oldest
+        d = &g_hp_docs[0];
+        for (int i = 0; i < HP_DOC_MAX; i++) {
+            if (!g_hp_docs[i].path[0]) { d = &g_hp_docs[i]; break; }
+            if (g_hp_docs[i].used < d->used) d = &g_hp_docs[i];
+        }
+    }
+    if (d->hbm && d->hbm != hbm) {
+        smooth_drop(d->hbm);
+        DeleteObject(d->hbm);
+    }
+    snprintf(d->path, sizeof d->path, "%s", path);
+    d->hbm = hbm;
+    d->failed = hbm == NULL;
+    d->used = GetTickCount();
+}
+// A document the card shows as a page: a handler exists, it did not fail.
+static bool hp_is_doc(const char* path) {
+    if (!hp_doc_ext(path)) return false;
+    HpDoc* d = hp_doc_find(path);
+    if (d && d->failed) return false;
+    if (_stricmp(g_hp_has_path, path) != 0) {        // registry, once per file
+        snprintf(g_hp_has_path, sizeof g_hp_has_path, "%s", path);
+        g_hp_has = shell_preview_has(path);
+    }
+    return g_hp_has;
+}
+// The page picture if known: memory, then disk; else ask the worker.
+static HBITMAP hp_doc_get(const char* path, bool now) {
+    HpDoc* d = hp_doc_find(path);
+    if (d) {
+        d->used = GetTickCount();
+        return d->hbm;
+    }
+    HBITMAP h = tc_disk_lookup(path, HP_DOC_KEY, HP_DOC_KEY);
+    if (h) {
+        hp_doc_put(path, h);
+        return h;
+    }
+    shell_docimg_request(path, now, platform_wake);
+    return NULL;
+}
+static void hp_doc_drain(void) {                 // finished pages -> cache
+    char path[1024];
+    unsigned char* bits = NULL;
+    int w = 0, h = 0;
+    while (shell_docimg_take(path, sizeof path, &bits, &w, &h)) {
+        HBITMAP hbm = bits ? bgra_to_dib(bits, w, h) : NULL;   // frees bits
+        if (hbm) tc_disk_store(path, HP_DOC_KEY, HP_DOC_KEY, hbm);
+        hp_doc_put(path, hbm);
+    }
+}
+
+
+#define HP_PRE 3
+typedef struct { char path[1024]; VideoPlay* vp; } HpPre;
+static HpPre g_hp_pre[HP_PRE];        // players made ahead (held)
+
+static void hp_video_sync(const char* path, int bw, int bh) {
+    if (g_hp_vp && (!path || _stricmp(path, g_hp_vp_path) != 0)) {
+        video_play_stop(g_hp_vp);                  // the thread frees it
+        g_hp_vp = NULL;
+        g_hp_vp_path[0] = '\0';
+    }
+    if (path && !g_hp_vp && _stricmp(path, g_hp_vp_path) != 0) {
+        snprintf(g_hp_vp_path, sizeof g_hp_vp_path, "%s", path);
+        g_hp_vp_seq = 0;
+        for (int i = 0; i < HP_PRE && !g_hp_vp; i++)      // made ahead?
+            if (g_hp_pre[i].vp && _stricmp(g_hp_pre[i].path, path) == 0) {
+                g_hp_vp = g_hp_pre[i].vp;               // its frame is up
+                g_hp_pre[i].vp = NULL;
+                video_play_go(g_hp_vp);
+            }
+        if (!g_hp_vp) g_hp_vp = video_play_start(path, bw, bh);
+        if (!g_hp_vp) g_hp_vp_seq = -1;
+    }
+    if (!path) g_hp_vp_path[0] = '\0';
+}
+
+// Keep players ready for the videos next to the one playing (or to the
+// row the mouse is on): first frame shown, decoder warmed up, waiting.
+static void hp_pre_sync(const char* cur, int bw, int bh) {
+    const char* want[HP_PRE];
+    int nw = 0;
+    const char* anchor = cur ? cur : (g_hp_rowvid[0] ? g_hp_rowvid : NULL);
+    if (anchor) {
+        int at = -1;
+        for (int i = 0; i < g_hp_vids_n; i++)
+            if (_stricmp(g_hp_vids[i], anchor) == 0) at = i;
+        // Each ready player of a big video holds a GPU decoder (~250 MB):
+        // the row under the mouse gets itself and the next one ready, a
+        // playing video its two neighbours - never more than that.
+        if (!cur) want[nw++] = anchor;
+        if (at >= 0 && at + 1 < g_hp_vids_n) want[nw++] = g_hp_vids[at + 1];
+        if (cur && at > 0 && nw < HP_PRE) want[nw++] = g_hp_vids[at - 1];
+    }
+    for (int i = 0; i < HP_PRE; i++) {          // not needed any more
+        if (!g_hp_pre[i].vp) continue;
+        bool keep = false;
+        for (int k = 0; k < nw && !keep; k++)
+            keep = _stricmp(want[k], g_hp_pre[i].path) == 0;
+        if (!keep) {
+            video_play_stop(g_hp_pre[i].vp);
+            g_hp_pre[i].vp = NULL;
+        }
+    }
+    for (int k = 0; k < nw; k++) {
+        if (cur && _stricmp(want[k], g_hp_vp_path) == 0) continue;
+        bool have = false;
+        int freei = -1;
+        for (int i = 0; i < HP_PRE; i++) {
+            if (g_hp_pre[i].vp && _stricmp(g_hp_pre[i].path, want[k]) == 0) have = true;
+            if (!g_hp_pre[i].vp && freei < 0) freei = i;
+        }
+        // a fast sweep over many rows must not pile up decoder threads
+        if (have || freei < 0 || video_play_live() >= 3) continue;
+        snprintf(g_hp_pre[freei].path, sizeof g_hp_pre[0].path, "%s", want[k]);
+        g_hp_pre[freei].vp = video_play_start_held(want[k], bw, bh);
+    }
+}
+
+static void hp_reset(void) {                      // app shutdown
+    hp_video_sync(NULL, 0, 0);
+    g_hp_vids_n = 0;
+    g_hp_rowvid[0] = '\0';
+    hp_pre_sync(NULL, 0, 0);
+    shell_docimg_shutdown();          // preview programs may quit with us
+}
+
+// The first ~3 KB of a text file, read once per file (UTF-8 / ANSI; a
+// UTF-16 file shows nothing rather than garbage).
+static const char* hp_txt_get(const char* path) {
+    if (_stricmp(g_hp_txt_path, path) == 0) return g_hp_txt;
+    snprintf(g_hp_txt_path, sizeof g_hp_txt_path, "%s", path);
+    g_hp_txt[0] = '\0';
+    HANDLE f = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (f == INVALID_HANDLE_VALUE) return g_hp_txt;
+    DWORD n = 0;
+    unsigned char b[sizeof g_hp_txt];
+    if (ReadFile(f, b, sizeof b - 1, &n, NULL)) {
+        int i = 0, o = 0;
+        if (n >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == 0xFE && b[1] == 0xFF)))
+            n = 0;                                   // UTF-16: not shown
+        if (n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) i = 3;
+        for (; i < (int)n && o < (int)sizeof g_hp_txt - 4; i++) {
+            unsigned char c = b[i];
+            if (c == '\r') continue;
+            if (c == '\t') { g_hp_txt[o++] = ' '; g_hp_txt[o++] = ' '; continue; }
+            if (c < 32 && c != '\n') c = ' ';
+            g_hp_txt[o++] = (char)c;
+        }
+        g_hp_txt[o] = '\0';
+    }
+    CloseHandle(f);
+    return g_hp_txt;
+}
+
+// Documents in view: once the view has been still for ~0.4 s, queue
+// their pages in the background, so even the FIRST hover is instant.
+static bool g_hp_doc_seen = false;   // a document was hovered this run
+static void hp_doc_prefetch_view(void) {
+    // Only once the user looks at documents: queuing the pages starts the
+    // type's preview program (WPS / Office: hundreds of MB) - opening a
+    // folder with documents in it must never do that by itself.
+    if (!g_hp_doc_seen || g_pj_live) return;
+    static unsigned long long sig_was = 0;
+    static DWORD since = 0;
+    static bool done = false;
+    unsigned long long sig = 1469598103934665603ull;
+    for (int i = 0; i < g_hp_vis_n; i++)
+        for (const char* c = g_hp_vis[i]; *c; c++)
+            sig = (sig ^ (unsigned char)*c) * 1099511628211ull;
+    if (sig != sig_was) {
+        sig_was = sig;
+        since = GetTickCount();
+        done = false;
+        return;
+    }
+    if (done || !g_hp_vis_n || GetTickCount() - since < 400) return;
+    done = true;
+    for (int i = 0; i < g_hp_vis_n; i++)
+        if (hp_is_doc(g_hp_vis[i]) && !hp_doc_find(g_hp_vis[i])) {
+            unsigned long long id = tc_disk_id(g_hp_vis[i], HP_DOC_KEY, HP_DOC_KEY);
+            if (!id || !tc_disk_has(id))        // made before: on disk already
+                shell_docimg_request(g_hp_vis[i], false, platform_wake);
+        }
+}
+
+// ---- paste details card / error card / info tip ------------------------
+static bool cursor_in_app(void) {
+    POINT cp;
+    if (platform_offscreen_mode() || !GetCursorPos(&cp)) return true;
+    return GetAncestor(WindowFromPoint(cp), GA_ROOT) == (HWND)g_app.hwnd;
+}
+// card frame: shadow + panel, kept inside the window
+static RectI card_place(int mx, int my, int w, int h) {
+    int ww = 0, wh = 0;
+    platform_window_size(&ww, &wh);
+    int x = mx + SC(16), y = my + SC(18);
+    if (x + w > ww - SC(6)) x = mx - w - SC(12);
+    if (x < SC(6)) x = SC(6);
+    if (y + h > wh - SC(6)) y = my - h - SC(10);
+    if (y < SC(6)) y = SC(6);
+    rrect(x + SC(2), y + SC(3), w, h, SC(8), (Color){0, 0, 0, 0.18f},
+          COLOR_BLACK, 0.0f);
+    rrect(x, y, w, h, SC(8), P->panel, P->border, 1.0f);
+    return (RectI){x, y, w, h};
+}
+static void card_row(int x, int* y, int w, const char* k, const char* v,
+                     int th, Color vc) {
+    char fv[300];
+    int kw = (int)measure_px(k, th) + SC(6);
+    text_px(k, x, *y, th, P->dim);
+    fit_text(v, fv, sizeof fv, w - kw, th);
+    text_px(fv, x + kw, *y, th, vc);
+    *y += th + SC(7);
+}
+
+// The speed graph (Explorer's copy dialog): a light band up to the done
+// part, the speed history drawn inside it, scaled to its peak + headroom.
+static void pj_graph(const PJob* j, int x, int y, int cw, int gh, int pct, int th) {
+    Color gl = {0.30f, 0.78f, 0.36f, 0.22f}, gd = {0.13f, 0.62f, 0.22f, 0.85f};
+    fill(x, y, cw, gh, (Color){1.0f, 1.0f, 1.0f, 0.55f});
+    for (int i = 1; i < 10; i++)                  // light grid
+        fill(x + cw * i / 10, y, 1, gh, (Color){0.30f, 0.78f, 0.36f, 0.25f});
+    for (int i = 1; i < 4; i++)
+        fill(x, y + gh * i / 4, cw, 1, (Color){0.30f, 0.78f, 0.36f, 0.25f});
+    int pw = (int)((LONG64)cw * pct / 100);
+    if (pw > 0) fill(x, y, pw, gh, gl);
+    float mx = 1;
+    for (int i = 0; i < j->hn; i++) if (j->hist[i] > mx) mx = j->hist[i];
+    mx *= 1.35f;                                  // the peak never hits the top
+    if (j->hn > 0 && pw > SC(2)) {
+        for (int i = 0; i < j->hn; i++) {         // only inside the done part
+            int bx = x + (int)((LONG64)pw * i / j->hn);
+            int bw = (int)((LONG64)pw * (i + 1) / j->hn) -
+                     (int)((LONG64)pw * i / j->hn);
+            int bh = (int)((gh - SC(4)) * j->hist[i] / mx);
+            if (bw > 0 && bh > 0) fill(bx, y + gh - bh, bw, bh, gd);
+        }
+    }
+    if (j->speed > 1) {
+        char a[32], v[48];
+        format_size((uint64_t)j->speed, a, sizeof a);
+        snprintf(v, sizeof v, "Speed: %s/s", a);
+        text_right_px(v, x + cw - SC(6), y + SC(5), th, P->text);
+    }
+    fill(x, y, cw, 1, P->border);                 // frame
+    fill(x, y + gh - 1, cw, 1, P->border);
+    fill(x, y, 1, gh, P->border);
+    fill(x + cw - 1, y, 1, gh, P->border);
+}
+// The progress lines shared by the hover card and the bottom card.
+static void pj_lines(PJob* j, PasteItem* it, int x, int* y, int cw, int th) {
+    char v[300], a[32], b[32], cur[260];
+    LONG64 d = it ? it->done : j->bytes;
+    LONG64 t = it ? it->total : j->total;
+    EnterCriticalSection(&j->cs);
+    snprintf(cur, sizeof cur, "%s", j->file);
+    LeaveCriticalSection(&j->cs);
+    card_row(x, y, cw, "Name:", it ? file_name_of(it->dst) : (cur[0] ? cur : "-"),
+             th, P->text);
+    format_size((uint64_t)d, a, sizeof a);
+    format_size((uint64_t)t, b, sizeof b);
+    snprintf(v, sizeof v, "%s of %s", a, b);
+    card_row(x, y, cw, "Done:", t > 0 ? v : "Counting...", th, P->text);
+    if (j->speed > 1 && t > d) {
+        char tl[48];
+        secs_text((double)(t - d) / j->speed, tl, sizeof tl);
+        snprintf(v, sizeof v, "About %s", tl);
+    } else snprintf(v, sizeof v, t > 0 && d >= t ? "Almost done" : "Working it out...");
+    card_row(x, y, cw, "Time remaining:", v, th, P->text);
+    if (it) snprintf(v, sizeof v, "%ld file%s", (long)it->files,
+                     it->files == 1 ? "" : "s");
+    else {
+        format_size((uint64_t)(t > d ? t - d : 0), a, sizeof a);
+        snprintf(v, sizeof v, "%ld (%s)", (long)j->files_left, a);
+    }
+    card_row(x, y, cw, it ? "Contains:" : "Items remaining:", v, th, P->text);
+}
+static int pj_pct(const PJob* j, const PasteItem* it) {
+    LONG64 d = it ? it->done : j->bytes, t = it ? it->total : j->total;
+    int pct = t > 0 ? (int)(d * 100 / t) : 0;
+    return pct > 100 ? 100 : pct;
+}
+
+// Hover card: the details of the pasted row under the mouse.
+static void draw_paste_card(const Layout* L, const InputState* in) {
+    if (!g_pv_job || g_hp_on || in->left_down || overlay_owns_input() ||
+        !cursor_in_app())
+        return;
+    PJob* j = g_pv_job;
+    PasteItem* it = g_pv_item;
+    if (g_pb_job == (int)(j - g_pj) && g_pb_item == it) return;  // it's below
+    int th = L->text_small, w = SC(330);
+    bool err = it && it->state == PI_ERR;
+    int h = err ? SC(20) + L->text_med + 2 * (th + SC(7)) + SC(18)
+                : SC(44) + L->text_med + th + SC(66) + 4 * (th + SC(7));
+    RectI r = card_place(in->x, in->y, w, h);
+    int x = r.x + SC(14), y = r.y + SC(12), cw = w - SC(28);
+    char v[300], fv[300];
+    Color red = {0.85f, 0.15f, 0.15f, 1.0f};
+    if (err) {
+        const char* why = strstr(it->err, "failed: ");
+        text_px(j->move ? "Could not move" : "Could not copy", x, y,
+                L->text_med, red);
+        y += L->text_med + SC(10);
+        card_row(x, &y, cw, "Name:", file_name_of(it->src), th, P->text);
+        card_row(x, &y, cw, "Why:", why ? why + 8 : it->err, th, P->text);
+        text_px("Click for details", x, y, th, P->dim);
+        return;
+    }
+    int pct = pj_pct(j, it);
+    snprintf(v, sizeof v, "%d%% complete", pct);
+    text_px(v, x, y, L->text_med, P->text);
+    y += L->text_med + SC(8);
+    snprintf(v, sizeof v, "%s %d item%s to %s", j->move ? "Moving" : "Copying",
+             j->count - (int)j->n_skip, j->count - j->n_skip == 1 ? "" : "s", path_name(j->dst));
+    fit_text(v, fv, sizeof fv, cw, th);
+    text_px(fv, x, y, th, P->dim);
+    y += th + SC(8);
+    pj_graph(j, x, y, cw, SC(56), pct, th);
+    y += SC(66);
+    pj_lines(j, it, x, &y, cw, th);
+}
+
+// Bottom card: opened by a CLICK on a pasted row, for that paste only.
+// Running: progress + Cancel.  Failed item: the reason + OK (which clears
+// the red rows of that paste).
+static RectI g_pb_rect, g_pb_b1, g_pb_b2, g_pb_b3;   // b3: cancel this item
+static bool g_pb_err;
+static void pb_close(void) { g_pb_job = -1; g_pb_item = NULL; }
+static void draw_paste_panel(const Layout* L, const InputState* in) {
+    if (g_pb_job < 0 || g_pb_job >= PJ_MAX) return;
+    PJob* j = &g_pj[g_pb_job];
+    PasteItem* it = g_pb_item;
+    if (it && (it < j->pi || it >= j->pi + j->pi_n)) it = g_pb_item = NULL;
+    if (j->state == PJ_FREE) { pb_close(); return; }
+    if (it && (it->state == PI_DONE || it->state == PI_CANCEL)) {
+        if (j->state != PJ_RUN) { pb_close(); return; }
+        it = g_pb_item = NULL;                    // follow the whole paste
+    }
+    if (!it && j->state != PJ_RUN) { pb_close(); return; }
+    {   // the card belongs to the selected row: deselect it and it goes
+        PJob* sj = NULL;
+        PasteItem* si = pj_sel_item(&sj);
+        if (!si || sj != j || (it && si != it)) { pb_close(); return; }
+    }
+    g_pb_err = it && it->state == PI_ERR;
+    g_pb_b3 = (RectI){0, 0, 0, 0};
+    int ww = 0, wh = 0;
+    platform_window_size(&ww, &wh);
+    int th = L->text_small, w = SC(470);
+    int h = g_pb_err ? SC(28) + L->text_med + 3 * (th + SC(7)) + SC(44)
+                     : SC(40) + L->text_med + th + SC(66) + 4 * (th + SC(7)) + SC(36);
+    if (w > ww - SC(20)) w = ww - SC(20);
+    int x = (ww - w) / 2, y = (wh - h) / 2;   // in front, in the middle
+    if (y < SC(6)) y = SC(6);
+    g_pb_rect = (RectI){x, y, w, h};
+    Color red = {0.85f, 0.15f, 0.15f, 1.0f}, grn = {0.13f, 0.62f, 0.22f, 1.0f};
+    rrect(x + SC(2), y + SC(3), w, h, SC(8), (Color){0, 0, 0, 0.20f},
+          COLOR_BLACK, 0.0f);
+    rrect(x, y, w, h, SC(8), P->panel, g_pb_err ? red : P->border,
+          g_pb_err ? 1.5f : 1.0f);
+    fill(x + SC(1), y + SC(8), SC(4), h - SC(16), g_pb_err ? red : grn);
+    int cx = x + SC(18), cy = y + SC(14), cw = w - SC(36);
+    char v[300], fv[300];
+    if (g_pb_err) {
+        const char* why = strstr(it->err, "failed: ");
+        text_px(j->move ? "Could not move" : "Could not copy", cx, cy,
+                L->text_med, red);
+        cy += L->text_med + SC(12);
+        card_row(cx, &cy, cw, "Name:", file_name_of(it->src), th, P->text);
+        card_row(cx, &cy, cw, "Why:", why ? why + 8 : it->err, th, P->text);
+        if (j->n_err > 1)
+            snprintf(v, sizeof v, "%d items of this paste failed (red in the list)",
+                     j->n_err);
+        else snprintf(v, sizeof v, "Copy it again when the problem is solved");
+        card_row(cx, &cy, cw, "", v, th, P->dim);
+        g_pb_b1 = (RectI){x + w - SC(98), y + h - SC(40), SC(84), SC(28)};
+        g_pb_b2 = (RectI){0, 0, 0, 0};
+        panel_button(L, &g_pb_b1, "OK", true, in);
+        return;
+    }
+    int pct = pj_pct(j, it);
+    snprintf(v, sizeof v, "%d%% complete", pct);
+    text_px(v, cx, cy, L->text_med, P->text);
+    cy += L->text_med + SC(8);
+    char from[1024] = "";
+    if (j->pi_n > 0) parent_path(j->pi[0].src, from, sizeof from);
+    snprintf(v, sizeof v, "%s %d item%s from %s to %s",
+             j->move ? "Moving" : "Copying", j->count - (int)j->n_skip,
+             j->count - j->n_skip == 1 ? "" : "s",
+             from[0] ? path_name(from) : "?", path_name(j->dst));
+    fit_text(v, fv, sizeof fv, cw, th);
+    text_px(fv, cx, cy, th, P->dim);
+    cy += th + SC(8);
+    pj_graph(j, cx, cy, cw, SC(56), pct, th);
+    cy += SC(66);
+    pj_lines(j, it, cx, &cy, cw, th);
+    g_pb_b2 = (RectI){x + w - SC(98), y + h - SC(40), SC(84), SC(28)};
+    bool many = j->count - j->n_skip > 1;      // more than this one item
+    g_pb_b1 = (RectI){x + w - SC(many ? 202 : 190), y + h - SC(40), SC(many ? 96 : 84), SC(28)};
+    panel_button(L, &g_pb_b1, many ? "Cancel all" : "Cancel", false, in);
+    if (many && it) {
+        g_pb_b3 = (RectI){g_pb_b1.x - SC(138), g_pb_b1.y, SC(130), SC(28)};
+        panel_button(L, &g_pb_b3, "Cancel this item", false, in);
+    }
+    panel_button(L, &g_pb_b2, "Close", true, in);
+}
+// Clicks on the bottom card belong to it (input pass, before the list).
+static bool pb_input(InputState* in) {
+    if (g_pb_job < 0) return false;
+    if (in->key_code == VK_ESCAPE) {              // Esc = cancel this item
+        PJob* ej = &g_pj[g_pb_job];               // (nothing to cancel: close)
+        PasteItem* x = g_pb_item;
+        if (!g_pb_err && x && x >= ej->pi && x < ej->pi + ej->pi_n && pi_skip(ej, x))
+            set_status("Cancelled \"%s\" - the other copies go on", file_name_of(x->src));
+        pb_close();
+        in->key_code = 0;
+        return true;
+    }
+    if ((in->left_click || in->right_click) && !inside(&g_pb_rect, in->x, in->y)) {
+        pb_close();                   // a click elsewhere closes it (and goes on)
+        return false;
+    }
+    if ((in->left_click || in->right_click) && inside(&g_pb_rect, in->x, in->y)) {
+        PJob* j = &g_pj[g_pb_job];
+        if (in->left_click && inside(&g_pb_b1, in->x, in->y)) {
+            if (g_pb_err) {                       // OK: clear this paste's red rows
+                bool here = pj_here(j);
+                pb_close();
+                if (j->state == PJ_RED) {
+                    pj_free(j);
+                    pj_count();
+                    if (here) paste_refresh_view();
+                }
+            } else if (j->state == PJ_RUN) {      // Cancel this paste only
+                InterlockedExchange(&j->cancel, 1);
+                set_status("Cancelling...");
+                pb_close();
+            }
+        } else if (in->left_click && g_pb_b3.w > 0 && inside(&g_pb_b3, in->x, in->y)) {
+            PasteItem* x = g_pb_item;             // only this one
+            if (x && x >= j->pi && x < j->pi + j->pi_n && pi_skip(j, x))
+                set_status("Cancelled \"%s\" - the other copies go on", file_name_of(x->src));
+            pb_close();
+        } else if (in->left_click && inside(&g_pb_b2, in->x, in->y))
+            pb_close();
+        in->left_click = in->right_click = false;
+        return true;
+    }
+    return false;
+}
+// ---- closing while a copy runs ---------------------------------------
+// Closing NovaFile used to stop every copy half way.  Now a card asks
+// first: keep copying in the background (the window hides, the process
+// lives until the last copy lands, then exits) or stop the copies.
+enum { BG_UNDECIDED = 0, BG_KEEP, BG_STOP };
+static int g_bg_mode = BG_UNDECIDED;
+static bool g_bg_ask = false;           // the card is up
+static RectI g_bg_r, g_bg_keep, g_bg_stop, g_bg_x;
+static bool pj_running(void) {
+    for (int k = 0; k < PJ_MAX; k++)
+        if (InterlockedCompareExchange(&g_pj[k].state, 0, 0) == PJ_RUN) return true;
+    return false;
+}
+// Any close (X, Alt+F4, taskbar, Ctrl+Q, Exit): true = stay and ask.
+static bool pj_close_veto(void) {
+    if (g_bg_mode != BG_UNDECIDED || g_st_running || !pj_running())
+        return false;
+    g_bg_ask = true;
+    platform_wake();
+    return true;
+}
+// "Yes, in background": the window hides but the app keeps running (the
+// copies keep their live progress).  Opening NovaFile again signals the
+// event below and this same window comes back at once; when the last
+// copy lands while hidden, the app closes.
+static bool g_bg_hidden = false;
+static volatile LONG g_bg_show = 0;
+static HANDLE g_bg_evt = NULL;
+static DWORD WINAPI bg_show_thread(LPVOID arg) {
+    HANDLE ev = (HANDLE)arg;
+    if (WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0) {
+        InterlockedExchange(&g_bg_show, 1);
+        platform_wake();
+    }
+    return 0;
+}
+static void bg_choose(int mode) {
+    g_bg_ask = false;
+    g_bg_mode = mode;
+    if (mode == BG_STOP) {
+        paste_cancel_request();
+        g_app.running = false;
+        return;
+    }
+    if (g_app.hwnd) ShowWindow((HWND)g_app.hwnd, SW_HIDE);   // copy on, unseen
+    g_bg_hidden = true;
+    pb_close();
+    if (!g_bg_evt && g_show_evt_name[0]) {
+        g_bg_evt = CreateEventA(NULL, FALSE, FALSE, g_show_evt_name);
+        HANDLE th = g_bg_evt ? CreateThread(NULL, 64 * 1024, bg_show_thread,
+                                            g_bg_evt, 0, NULL) : NULL;
+        if (th) CloseHandle(th);
+        else if (g_bg_evt) { CloseHandle(g_bg_evt); g_bg_evt = NULL; }
+    }
+}
+// Every frame: come back when asked, close when the copies are done.
+static void bg_pump(void) {
+    if (!g_bg_hidden) return;
+    if (InterlockedExchange(&g_bg_show, 0)) {
+        // the event goes away with its last handle: a later launch is a
+        // normal extra window again (unless we hide once more)
+        if (g_bg_evt) { CloseHandle(g_bg_evt); g_bg_evt = NULL; }
+        g_bg_hidden = false;
+        g_bg_mode = BG_UNDECIDED;          // a later close asks again
+        if (g_app.hwnd) {
+            ShowWindow((HWND)g_app.hwnd, SW_SHOW);
+            SetForegroundWindow((HWND)g_app.hwnd);
+        }
+        return;
+    }
+    if (!pj_running()) g_app.running = false;   // all landed: now really close
+}
+static void draw_bg_ask(const Layout* L, const InputState* in) {
+    if (!g_bg_ask) return;
+    if (!pj_running()) {                        // finished meanwhile: just close
+        g_bg_ask = false;
+        g_app.running = false;
+        return;
+    }
+    int ww = 0, wh = 0;
+    platform_window_size(&ww, &wh);
+    int th = L->text_small, w = SC(440), h = SC(128);
+    if (w > ww - SC(20)) w = ww - SC(20);
+    int x = (ww - w) / 2, y = SC(56);           // at the top, in front
+    g_bg_r = (RectI){x, y, w, h};
+    rrect(x + SC(2), y + SC(3), w, h, SC(8), (Color){0, 0, 0, 0.22f},
+          COLOR_BLACK, 0.0f);
+    rrect(x, y, w, h, SC(8), P->panel, P->accent, 1.5f);
+    int n = 0;
+    LONG64 tot = 0, b = 0;
+    for (int k = 0; k < PJ_MAX; k++)
+        if (g_pj[k].state == PJ_RUN) {
+            n++;
+            tot += g_pj[k].total;
+            b += g_pj[k].bytes;
+        }
+    char t[160];
+    if (tot > 0)
+        snprintf(t, sizeof t, "%s still running (%d%%)",
+                 n > 1 ? "Copies are" : "A copy is", (int)(b * 100 / tot));
+    else snprintf(t, sizeof t, "%s still running", n > 1 ? "Copies are" : "A copy is");
+    text_px(t, x + SC(18), y + SC(14), L->text_med, P->text);
+    text_px("If you close NovaFile, should the copy finish in the background?",
+            x + SC(18), y + SC(22) + L->text_med, th, P->dim);
+    g_bg_x = (RectI){x + w - SC(30), y + SC(8), SC(22), SC(22)};
+    text_centered_px("x", &g_bg_x, L->text_med, P->dim);
+    g_bg_keep = (RectI){x + w - SC(318), y + h - SC(44), SC(170), SC(30)};
+    g_bg_stop = (RectI){x + w - SC(138), y + h - SC(44), SC(120), SC(30)};
+    panel_button(L, &g_bg_keep, "Yes, in background", true, in);
+    panel_button(L, &g_bg_stop, "No, stop copy", false, in);
+}
+// The card's clicks (input pass).  Esc / x = do not close after all.
+static bool bg_input(InputState* in) {
+    if (!g_bg_ask) return false;
+    if (in->key_code == VK_ESCAPE) { g_bg_ask = false; in->key_code = 0; return true; }
+    if (in->left_click && inside(&g_bg_r, in->x, in->y)) {
+        if (inside(&g_bg_keep, in->x, in->y)) bg_choose(BG_KEEP);
+        else if (inside(&g_bg_stop, in->x, in->y)) bg_choose(BG_STOP);
+        else if (inside(&g_bg_x, in->x, in->y)) g_bg_ask = false;
+        in->left_click = false;
+        return true;
+    }
+    return false;
+}
+
+// Closing NovaFile: running pastes stop (or, chosen, finish first in the
+// background), empty stand-ins are removed.
+static void pj_shutdown(void) {
+    if (g_bg_mode == BG_KEEP) {                 // the window is hidden: wait
+        for (int k = 0; k < PJ_MAX; k++)
+            if (g_pj[k].state == PJ_RUN && g_pj[k].thread)
+                WaitForSingleObject(g_pj[k].thread, INFINITE);
+    }
+    for (int k = 0; k < PJ_MAX; k++)
+        if (g_pj[k].state == PJ_RUN) InterlockedExchange(&g_pj[k].cancel, 1);
+    for (int k = 0; k < PJ_MAX; k++) {
+        PJob* j = &g_pj[k];
+        if (j->state == PJ_FREE) continue;
+        if (j->thread && WaitForSingleObject(j->thread, 3000) != WAIT_OBJECT_0)
+            continue;                             // stuck in the OS: leave it
+        if (j->state == PJ_RUN) j->state = PJ_END;
+        pj_free(j);
+    }
+}
+
+// Info tip (Explorer): type, size and date of the row under a resting
+// mouse.  A folder's size is counted on a worker, capped at 2 s.
+static char g_it_path[1024];
+static bool g_it_pending;
+static DWORD g_it_since;
+static int g_it_mx, g_it_my;
+static volatile LONG g_fs_busy = 0;
+static char g_fs_path[1024], g_fs_done_path[1024];
+static LONG64 g_fs_bytes;
+static LONG g_fs_files, g_fs_dirs;
+static bool g_fs_capped;
+static DWORD WINAPI fs_size_thread(LPVOID arg) {
+    (void)arg;
+    LONG64 b = 0;
+    LONG f = 0, dn = 0;
+    DWORD until = GetTickCount() + 2000;
+    fs_size_walk(g_fs_path, &b, &f, &dn, NULL, until);
+    g_fs_bytes = b;
+    g_fs_files = f;
+    g_fs_dirs = dn;
+    g_fs_capped = (LONG)(GetTickCount() - until) > 0;
+    snprintf(g_fs_done_path, sizeof g_fs_done_path, "%s", g_fs_path);
+    InterlockedExchange(&g_fs_busy, 0);
+    platform_wake();
+    return 0;
+}
+static void draw_info_tip(const Layout* L, const InputState* in) {
+    g_it_pending = false;
+    bool ok = g_it_cand && !g_hp_on && !in->left_down &&
+              !overlay_owns_input() && g_rename_vi < 0 && cursor_in_app() &&
+              !is_this_pc(g_app.current_path);
+    if (!ok) { g_it_path[0] = '\0'; return; }
+    DWORD now = GetTickCount();
+    static bool blocked;                      // clicked / typed: not here again
+    if (_stricmp(g_it_path, g_it_e.path) != 0 || in->wheel) {
+        snprintf(g_it_path, sizeof g_it_path, "%s", g_it_e.path);
+        g_it_since = now;
+        g_it_mx = in->x;
+        g_it_my = in->y;
+        blocked = false;
+    }
+    if (in->left_click || in->right_click || in->key_code || in->wheel)
+        blocked = true;                       // Explorer hides the tip too
+    if (blocked) return;
+    if (now - g_it_since < 700) {             // rest a moment first
+        g_it_pending = true;                  // keep frames coming
+        return;
+    }
+    DirEntry* e = &g_it_e;
+    char l[4][300];
+    int n = 0;
+    char a[64];
+    const char* ty = e->is_directory ? "File folder" : get_file_extension(e->name);
+    snprintf(l[n++], sizeof l[0], "Type: %s%s", ty && ty[0] ? ty : "File",
+             !e->is_directory && ty && ty[0] ? " File" : "");
+    if (e->is_directory) {
+        if (_stricmp(g_fs_done_path, e->path) == 0) {
+            format_size((uint64_t)g_fs_bytes, a, sizeof a);
+            snprintf(l[n++], sizeof l[0], "Size: %s%s", g_fs_capped ? "more than " : "", a);
+            snprintf(l[n++], sizeof l[0], "Contains: %ld file%s, %ld folder%s",
+                     (long)g_fs_files, g_fs_files == 1 ? "" : "s",
+                     (long)g_fs_dirs, g_fs_dirs == 1 ? "" : "s");
+        } else {
+            if (InterlockedCompareExchange(&g_fs_busy, 1, 0) == 0) {
+                snprintf(g_fs_path, sizeof g_fs_path, "%s", e->path);
+                HANDLE h = CreateThread(NULL, 256 * 1024, fs_size_thread, NULL,
+                                        STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+                if (h) CloseHandle(h); else InterlockedExchange(&g_fs_busy, 0);
+            }
+            snprintf(l[n++], sizeof l[0], "Size: counting...");
+        }
+    } else {
+        format_size(e->size, a, sizeof a);
+        snprintf(l[n++], sizeof l[0], "Size: %s", a);
+    }
+    format_modified(e->modified, a, sizeof a);
+    snprintf(l[n++], sizeof l[0], "Date modified: %s", a);
+    int th = L->text_small, w = 0;
+    for (int i = 0; i < n; i++) {
+        int m = (int)measure_px(l[i], th);
+        if (m > w) w = m;
+    }
+    w += SC(20);
+    if (w > SC(420)) w = SC(420);
+    RectI r = card_place(g_it_mx, g_it_my, w, n * (th + SC(6)) + SC(14));
+    int y = r.y + SC(8);
+    for (int i = 0; i < n; i++) {
+        char fv[300];
+        fit_text(l[i], fv, sizeof fv, w - SC(20), th);
+        text_px(fv, r.x + SC(10), y, th, P->text);
+        y += th + SC(6);
+    }
+}
+
+static void draw_hover_preview(const Layout* L, const InputState* in) {
+    hp_doc_drain();                               // pages finished meanwhile
+    hp_doc_prefetch_view();
+    const char* want_vid = NULL;
+    int ww = 0, wh = 0;
+    platform_window_size(&ww, &wh);
+    int pad = SC(8), nh = L->text_small + SC(8);
+    // Boxes: pictures / videos up to 560 x 440, a page up to 600 tall.
+    int BW = SC(560), BH = SC(440);
+    int room_h = wh - 2 * pad - nh - SC(12);
+    int room_w = ww - SC(60);
+    if (BH > room_h) BH = room_h;
+    if (BW > room_w) BW = room_w;
+    POINT cp;
+    bool show = !hp_dismissed(in) && g_hp_on && !in->left_down &&
+                !overlay_owns_input() && BW >= SC(96) && BH >= SC(96);
+    // The window gets no "mouse left" message: ask Windows where the
+    // pointer really is, so the card never stays up over another app.
+    if (show && !platform_offscreen_mode() && GetCursorPos(&cp) &&
+        GetAncestor(WindowFromPoint(cp), GA_ROOT) != (HWND)g_app.hwnd)
+        show = false;
+    if (!show) {
+        g_hp_last[0] = '\0';
+        goto out;
+    }
+    if (_stricmp(g_hp_last, g_hp_e.path) != 0) {
+        // the card opened on a new file: queue the documents in view
+        snprintf(g_hp_last, sizeof g_hp_last, "%s", g_hp_e.path);
+        if (hp_is_doc(g_hp_e.path)) g_hp_doc_seen = true;
+        for (int i = 0; g_hp_doc_seen && i < g_hp_vis_n; i++)
+            if (_stricmp(g_hp_vis[i], g_hp_e.path) != 0 && hp_is_doc(g_hp_vis[i]))
+                (void)hp_doc_get(g_hp_vis[i], false);
+    }
+
+    bool doc = hp_is_doc(g_hp_e.path);
+    bool txt = !doc && hp_is_txt(g_hp_e.name);
+    bool vid = !doc && !txt && hp_is_video(g_hp_e.name);
+    int iw = BW, ih = BH;
+    HBITMAP hb = NULL;
+    bool frame = false;
+    int sw = 0, sh = 0;
+    if (doc || txt) {
+        int ph = SC(600);
+        if (ph > room_h) ph = room_h;
+        if (doc) {
+            hb = hp_doc_get(g_hp_e.path, true);
+            BITMAP bm;
+            if (hb && GetObjectA(hb, (int)sizeof(bm), &bm)) {
+                sw = bm.bmWidth;
+                sh = bm.bmHeight;
+            }
+        }
+        if (sw > 0 && sh > 0) {                   // the page's own shape
+            double s = (double)(ph * 3 / 4 > BW ? BW : ph * 3 / 4) / sw;
+            if (hp_is_landscape(g_hp_e.name)) s = (double)BW / sw;
+            if ((double)ph / sh < s) s = (double)ph / sh;
+            iw = (int)(sw * s + 0.5);
+            ih = (int)(sh * s + 0.5);
+        } else if (doc && hp_is_landscape(g_hp_e.name)) {
+            iw = BW; ih = BW * 3 / 4;
+        } else {
+            ih = ph; iw = ph * 3 / 4;
+        }
+        if (ih > room_h) { iw = iw * room_h / ih; ih = room_h; }
+        if (iw > room_w) { ih = ih * room_w / iw; iw = room_w; }
+        if (iw < 1) iw = 1;
+        if (ih < 1) ih = 1;
+    } else {
+        if (vid) {
+            want_vid = g_hp_e.path;
+            hp_video_sync(want_vid, BW, BH);
+            if (g_hp_vp)
+                g_hp_vp_seq = video_play_get(g_hp_vp, g_hp_vp_seq, &g_hp_vp_buf,
+                                             &g_hp_vp_cap, &g_hp_vp_w, &g_hp_vp_h);
+            frame = g_hp_vp_seq > 0 && g_hp_vp_buf && g_hp_vp_w > 0;
+        }
+        if (frame) { sw = g_hp_vp_w; sh = g_hp_vp_h; }
+        else {
+            // Ask now, whatever this frame's thumbnail budget has left.
+            int sb = g_tbmp_budget;
+            DWORD sd = g_shell_deadline;
+            g_tbmp_budget = 1;
+            g_shell_deadline = GetTickCount() + 20;
+            g_tc_urgent = true;
+            hb = tbmp_get_async(g_hp_e.path, BW, BH);
+            g_tc_urgent = false;
+            g_tbmp_budget = sb;
+            g_shell_deadline = sd;
+            BITMAP bm;
+            if (hb && GetObjectA(hb, (int)sizeof(bm), &bm)) {
+                sw = bm.bmWidth;
+                sh = bm.bmHeight;
+            }
+        }
+        if (sw > 0 && sh > 0) {
+            double s = (double)BW / sw, sy = (double)BH / sh;
+            if (sy < s) s = sy;
+            iw = (int)(sw * s + 0.5);
+            ih = (int)(sh * s + 0.5);
+            if (iw < 1) iw = 1;
+            if (ih < 1) ih = 1;
+        } else {
+            iw = ih = BH;                         // loading: a square card
+        }
+    }
+    int cw = iw + 2 * pad, ch = ih + 2 * pad + nh;
+    if (cw < SC(160)) cw = SC(160);
+    // Beside the icon (right), vertically centred on it, kept on screen.
+    int x = g_hp_icon.x + g_hp_icon.w + SC(14);
+    int y = g_hp_icon.y + g_hp_icon.h / 2 - ch / 2;
+    if (x + cw > ww - SC(6)) x = g_hp_icon.x - SC(14) - cw;
+    if (x < SC(6)) x = SC(6);
+    if (y + ch > wh - SC(6)) y = wh - SC(6) - ch;
+    if (y < SC(6)) y = SC(6);
+
+    fill(x + SC(3), y + SC(4), cw, ch, (Color){0, 0, 0, 0.28f});   // shadow
+    rrect(x, y, cw, ch, SC(8), P->btn, P->border, 1.0f);
+    int ix = x + (cw - iw) / 2, iy = y + pad;
+    if (txt) {
+        // a white page with the file's first lines
+        fill(ix, iy, iw, ih, (Color){1, 1, 1, 1});
+        const char* t = hp_txt_get(g_hp_e.path);
+        int fs = L->text_small, lh = fs + SC(4);
+        int ty = iy + SC(12);
+        while (*t && ty + lh <= iy + ih - SC(8)) {
+            const char* e = strchr(t, '\n');
+            int n = e ? (int)(e - t) : (int)strlen(t);
+            char ln[400], fit[420];
+            if (n > (int)sizeof ln - 1) n = (int)sizeof ln - 1;
+            memcpy(ln, t, (size_t)n);
+            ln[n] = '\0';
+            if (ln[0]) {
+                fit_text(ln, fit, sizeof fit, iw - SC(24), fs);
+                text_px(fit, ix + SC(12), ty, fs, (Color){0.13f, 0.13f, 0.13f, 1});
+            }
+            ty += lh;
+            if (!e) break;
+            t = e + 1;
+        }
+    } else if (doc && hb) {
+        draw_hbitmap(hb, ix, iy, iw, ih);
+    } else if (doc) {
+        // the page is being drawn: a white sheet with the type icon
+        fill(ix, iy, iw, ih, (Color){1, 1, 1, 1});
+        int s = SC(64);
+        int sx = ix + (iw - s) / 2, sy2 = iy + (ih - s) / 2;
+        if (!draw_hicon_e(&g_hp_e, sx, sy2, s, s))
+            draw_fallback_icon(false, sx, sy2, s, s);
+    } else if (frame) {
+        HDC dc = (HDC)renderer_paint_dc(g_app.renderer);
+        if (dc) {
+            BITMAPINFO bi;
+            memset(&bi, 0, sizeof bi);
+            bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+            bi.bmiHeader.biWidth = g_hp_vp_w;
+            bi.bmiHeader.biHeight = -g_hp_vp_h;     // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            int old = SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, NULL);
+            StretchDIBits(dc, ix, iy, iw, ih, 0, 0, g_hp_vp_w, g_hp_vp_h,
+                          g_hp_vp_buf, &bi, DIB_RGB_COLORS, SRCCOPY);
+            SetStretchBltMode(dc, old);
+        }
+    } else if (hb) {
+        draw_hbitmap(hb, ix, iy, iw, ih);
+    } else {                                      // still loading: type icon
+        int s = SC(96);
+        int sx = x + (cw - s) / 2, sy2 = iy + (ih - s) / 2;
+        if (!draw_hicon_e(&g_hp_e, sx, sy2, s, s))
+            draw_fallback_icon(false, sx, sy2, s, s);
+    }
+    {
+        char nm[300];
+        fit_text(g_hp_e.name, nm, sizeof(nm), cw - 2 * pad, L->text_small);
+        RectI nr = {x, iy + ih + SC(4), cw, L->text_small + SC(4)};
+        text_centered_px(nm, &nr, L->text_small, P->dim);
+    }
+out:
+    if (!want_vid) hp_video_sync(NULL, 0, 0);
+    hp_pre_sync(want_vid, BW, BH);
+}
+
 static void paint(void) {
     int w = 0, h = 0;
     platform_window_size(&w, &h);
     if (w <= 0 || h <= 0 || !g_app.renderer) return;
 
     if (g_exm) ex_theme_tick();
+    else ex_qa_pump();
     Layout L;
     compute_layout(&L, w, h);
     InputState* in = platform_get_input();
@@ -16325,11 +18082,22 @@ static void paint(void) {
     // Pane tiling: render all panes (each with its own folder), then the
     // splitter bars and the drag-to-tile drop-zone preview.
     double t_rp = nova_now_ms();          // TEMP diag: pane render cost
+    g_hp_on = false;                      // the rows note a hovered icon
+    g_ren_ok = false;                     // ...and the name being renamed
+    g_pv_item = NULL; g_pv_job = NULL; g_it_cand = false;
+    g_hp_vis_n = 0;                       // ...and the documents in view
+    g_hp_vids_n = 0;                      // ...and the videos
+    g_hp_rowvid[0] = '\0';
     render_pane_tree(g_pane_root, L.list, &L);
     g_paint_rp_ms = nova_now_ms() - t_rp;
     draw_splitters(g_pane_root);
     draw_drop_preview();
+    draw_hover_preview(&L, in);           // big preview beside the icon
+    draw_paste_card(&L, in);              // copy progress details (hover)
+    draw_info_tip(&L, in);                // type / size / date (resting)
     if (masked) { in->x = mouse_x; in->y = mouse_y; }   // overlays: real mouse
+    draw_paste_panel(&L, in);    // a clicked paste: progress / why it failed
+    draw_bg_ask(&L, in);         // closing while copying: background or stop
     draw_search_popup(&L, in);   // per-pane search overlay (above the list)
     draw_addr_popup(&L, in);     // location-bar overlay (same global anchor)
 
@@ -16349,7 +18117,6 @@ static void paint(void) {
         draw_rename_overlay(&L, in);
     }
     if (g_confirm_kind == CONFIRM_DELETE) draw_confirm_panel(&L, in);
-    if (g_confirm_kind == CONFIRM_PROPS) draw_props_panel(&L, in);
     draw_zoom_pop(&L, in);
     draw_radial(&L, in);           // Quick Access wheel: topmost overlay
     if (g_set_open) draw_settings(&L, in);   // Settings: modal, above all
@@ -16389,6 +18156,7 @@ static bool paint_probe(int x, int y, Color* out) {
 // ------------------------------------------------------------
 // Sort + search filter
 // ------------------------------------------------------------
+static const char* kb(int id);
 static int cmp_entry(const void* a, const void* b) {
     const DirEntry* x = (const DirEntry*)a;
     const DirEntry* y = (const DirEntry*)b;
@@ -16417,18 +18185,50 @@ static int cmp_entry(const void* a, const void* b) {
     return r * g_sort_dir;
 }
 
-// Sort a listing by cmp_entry.  A DirEntry is ~1.3 KB, and qsort on the
-// array itself moved whole entries on every swap (~400 MB of copying for a
-// 20,000-item folder).  This sorts POINTERS, then moves every entry to its
-// place exactly once (cycle walk, one spare entry).  Same order as
-// qsort(arr, n, sizeof(DirEntry), cmp_entry).
-static int cmp_entry_ptr(const void* a, const void* b) {
-    return cmp_entry(*(const DirEntry* const*)a, *(const DirEntry* const*)b);
+// One entry's bytes that matter: a DirEntry is ~1.3 KB, nearly all of it
+// the unused tails of the name and path buffers (never read past the NUL).
+static void entry_copy(DirEntry* d, const DirEntry* s) {
+    memcpy(d->name, s->name, strlen(s->name) + 1);
+    memcpy(d->path, s->path, strlen(s->path) + 1);
+    memcpy(&d->size, &s->size, sizeof *d - offsetof(DirEntry, size));
+}
+
+// Sort a listing by cmp_entry.  This sorts small records - the entry and a
+// number that settles nearly every comparison (the name's first 8 letters,
+// the size or the date) - then moves every entry to its place exactly once
+// (cycle walk, one spare entry).  Same order as cmp_entry on the entries.
+typedef struct { uint64_t k, nm; DirEntry* e; int dir; bool own; } SortRec;
+static unsigned ci_up(const char* s) {
+    unsigned c = (unsigned char)*s;
+    return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+static uint64_t ci_head(const char* s) {       // the first 8 letters, comparable
+    uint64_t k = 0;
+    for (int b = 0; b < 8; b++) {
+        k = k << 8 | ci_up(s);
+        if (*s) s++;
+    }
+    return k;
+}
+static int cmp_rec(const void* a, const void* b) {
+    const SortRec *x = (const SortRec*)a, *y = (const SortRec*)b;
+    int r;
+    if (x->dir != y->dir) return y->dir - x->dir;
+    if (x->k != y->k) return x->k < y->k ? -g_sort_dir : g_sort_dir;
+    // (an extension over 7 letters, or an order of its own: ask cmp_entry)
+    if (x->own || (g_sort_key == SORT_TYPE && (x->k & 255))) r = cmp_entry(x->e, y->e);
+    else if (x->nm != y->nm) return x->nm < y->nm ? -g_sort_dir : g_sort_dir;
+    else {
+        const char *p = x->e->name, *q = y->e->name;
+        while (*p && ci_up(p) == ci_up(q)) p++, q++;
+        r = ((int)ci_up(p) - (int)ci_up(q)) * g_sort_dir;
+    }
+    return r ? r : x->e < y->e ? -1 : x->e > y->e;
 }
 static void sort_entries(DirEntry* arr, size_t n) {
     if (!arr || n < 2) return;
     g_cmp_ex = ex_sort_grouped(arr, n);
-    DirEntry** ps = (DirEntry**)malloc(n * sizeof *ps);
+    SortRec* ps = (SortRec*)malloc(n * sizeof *ps);
     DirEntry* tmp = (DirEntry*)malloc(sizeof *tmp);
     if (!ps || !tmp) {                       // no memory: the plain way
         free(ps);
@@ -16437,19 +18237,33 @@ static void sort_entries(DirEntry* arr, size_t n) {
         g_cmp_ex = false;
         return;
     }
-    for (size_t i = 0; i < n; i++) ps[i] = &arr[i];
-    qsort(ps, n, sizeof *ps, cmp_entry_ptr);
-    g_cmp_ex = false;
-    // slot i must receive *ps[i]; follow each cycle once
+    // (grouped folders and drives have an order of their own: no number)
+    bool own = g_cmp_ex || (g_exm && is_drive_root(arr[0].path));
     for (size_t i = 0; i < n; i++) {
-        if (ps[i] == &arr[i]) continue;
-        *tmp = arr[i];
+        const DirEntry* e = &arr[i];
+        uint64_t k = 0;
+        if (own) k = 0;
+        else if (g_sort_key == SORT_SIZE) k = e->size;
+        else if (g_sort_key == SORT_DATE) k = e->modified;
+        else if (g_sort_key == SORT_TYPE) k = ci_head(get_file_extension(e->name));
+        ps[i].nm = own ? 0 : ci_head(e->name);
+        ps[i].own = own;
+        ps[i].k = k;
+        ps[i].e = &arr[i];
+        ps[i].dir = !own && e->is_directory;
+    }
+    qsort(ps, n, sizeof *ps, cmp_rec);
+    g_cmp_ex = false;
+    // slot i must receive *ps[i].e; follow each cycle once
+    for (size_t i = 0; i < n; i++) {
+        if (ps[i].e == &arr[i]) continue;
+        entry_copy(tmp, &arr[i]);
         size_t j = i;
         for (;;) {
-            size_t k = (size_t)(ps[j] - arr);   // where slot j's entry is
-            ps[j] = &arr[j];                    // slot j: done
-            if (k == i) { arr[j] = *tmp; break; }
-            arr[j] = arr[k];
+            size_t k = (size_t)(ps[j].e - arr); // where slot j's entry is
+            ps[j].e = &arr[j];                  // slot j: done
+            if (k == i) { entry_copy(&arr[j], tmp); break; }
+            entry_copy(&arr[j], &arr[k]);
             j = k;
         }
     }
@@ -16470,6 +18284,23 @@ static int entry_search_rank(const DirEntry* e) {
         if (r2 > r) r = r2;
     }
     return r;
+}
+
+// The kind buttons of the search panel: All, Folders, Pictures ...
+static bool kind_ok(const DirEntry* e) {
+    static const char* const pic[] = {"jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff",
+        "ico", "svg", "heic", "avif", "psd", "exr", "hdr", "tga", "dng", "cr2", "nef", "arw", NULL};
+    static const char* const vid[] = {"mp4", "mov", "m4v", "flv", "ts", "mxf", NULL};
+    static const char* const doc[] = {"txt", "md", "html", "htm", "epub", "wps", "et", "dps", NULL};
+    static const char* const snd[] = {"mp3", "wav", "flac", "m4a", "aac", "ogg", "wma", "opus",
+        "aiff", "mid", NULL};
+    int k = g_app.search_kind;
+    if (k == SK_ALL) return true;
+    if (k == SK_FOLDER || e->is_directory) return k == SK_FOLDER && e->is_directory;
+    return k == SK_PIC ? hp_ext_in(e->name, pic)
+         : k == SK_VIDEO ? hp_ext_in(e->name, vid) || hp_is_video(e->name)
+         : k == SK_DOC ? hp_ext_in(e->name, doc) || hp_doc_ext(e->name)
+         : hp_ext_in(e->name, snd);
 }
 
 static void rebuild_view(void) {
@@ -16502,21 +18333,24 @@ static void rebuild_view(void) {
 
     if (!filtering) {
         // No query: the normal listing, in the current sort order.
-        for (size_t i = 0; i < g_app.count; i++) v[n++] = (int)i;
+        for (size_t i = 0; i < g_app.count; i++)
+            if (kind_ok(&g_app.entries[i])) v[n++] = (int)i;
     } else {
         // Ranked filter: stronger matches float to the top. Four buckets
         // (exact, prefix, substring, word) are filled in one pass, then
         // concatenated strongest-first. Each bucket keeps the underlying
         // sort order, so results are deterministic.
         size_t cnt[5] = {0, 0, 0, 0, 0};         // index by SRCH_* level
-        int ranks_alloc = 0;
+        // v[] itself remembers each hit (row * 8 + rank) between the passes
+        size_t hits = 0;
         for (size_t i = 0; i < g_app.count; i++) {
             int r = entry_search_rank(&g_app.entries[i]);
-            if (r <= SRCH_NONE) continue;
+            if (r <= SRCH_NONE || !kind_ok(&g_app.entries[i])) continue;
             cnt[r]++;
-            ranks_alloc++;
+            v[hits++] = (int)i * 8 + r;
         }
-        if (ranks_alloc == 0) {
+        int* out = hits ? (int*)malloc(g_app.count * sizeof(int)) : NULL;
+        if (!out) {
             free(v);
             g_app.selected = -1;
             g_app.scroll = 0;
@@ -16527,11 +18361,9 @@ static void rebuild_view(void) {
         size_t off[5], pos = 0;
         for (int r = SRCH_EXACT; r >= SRCH_WORD; r--) { off[r] = pos; pos += cnt[r]; }
         n = pos;
-        for (size_t i = 0; i < g_app.count; i++) {
-            int r = entry_search_rank(&g_app.entries[i]);
-            if (r <= SRCH_NONE) continue;
-            v[off[r]++] = (int)i;
-        }
+        for (size_t i = 0; i < hits; i++) out[off[v[i] & 7]++] = v[i] >> 3;
+        free(v);
+        v = out;
     }
 
     if (n == 0) {
@@ -16556,6 +18388,7 @@ static void rebuild_view(void) {
     pane_sync_active();
 }
 
+static bool root_ready(void);
 static void set_sort(int key) {
     bool exg = ex_groupable(g_app.current_path);
     if (exg) {                        // grouped: its own key, per Explorer
@@ -16573,7 +18406,7 @@ static void set_sort(int key) {
     if (g_app.view_mode == MODE_TREE) {
         // the tree list is spliced - sort the FLAT list and rebuild, so the
         // open branches keep their place instead of being shuffled
-        if (g_root && g_root_n > 1)
+        if (root_ready() && g_root_n > 1)
             sort_entries(g_root, g_root_n);
         tree_build();
     } else if (g_app.entries && g_app.count > 1) {
@@ -16647,7 +18480,7 @@ static void filter_entries(DirEntry* arr, size_t* count) {
     size_t k = 0;
     for (size_t i = 0; i < *count; i++) {
         if (entry_protected(&arr[i])) continue;
-        if (k != i) arr[k] = arr[i];
+        if (k != i) entry_copy(&arr[k], &arr[i]);
         if (arr[k].is_directory) g_folder_count++;
         else g_file_count++;
         k++;
@@ -16672,7 +18505,8 @@ static void filter_entries(DirEntry* arr, size_t* count) {
 typedef struct { char name[260]; char path[1024]; } SugItem;
 
 static SugItem g_sug[SUG_MAX];
-static int   g_sug_n = 0;
+static int   g_sug_n = 0;           // rows on show (first g_sug_n of the array)
+static int   g_sug_total = 0;       // rows read; the rest does not match the text
 static int   g_sug_state = SUG_NONE;
 static char  g_sug_path[1024];      // folder the cache belongs to
 static char  g_sug_typed[1024];     // addr_buf last time we synced (sel reset)
@@ -16705,7 +18539,7 @@ static void sug_reset(void) {
 static void sug_invalidate(void) {
     g_sug_path[0] = '\0';
     g_sug_state = SUG_NONE;
-    g_sug_n = 0;
+    g_sug_n = g_sug_total = 0;
     g_sug_armed = false;
     g_sug_sel = -1;
     g_sug_scroll = 0;
@@ -16718,7 +18552,7 @@ static void sug_request(const char* path) {
     if (!path) path = "";
     if (g_sug_path[0] && strcmp(g_sug_path, path) == 0) return;
     snprintf(g_sug_path, sizeof g_sug_path, "%s", path);
-    g_sug_n = 0;
+    g_sug_n = g_sug_total = 0;
     g_sug_sel = -1;
     g_sug_scroll = 0;
     if (!path[0]) { g_sug_state = SUG_NONE; g_sug_armed = false; return; }
@@ -16754,10 +18588,42 @@ static bool sug_rows_belong_to(const char* dir) {
     return true;
 }
 
+// Typing narrows the list: names that start with the text, then names that
+// contain it.  The untouched path (or a path elsewhere) shows them all.
+static void sug_filter(void) {
+    if (g_sug_state != SUG_OK || g_sug_total < 1) return;
+    const char* t = g_app.addr_buf;
+    size_t ld = strlen(g_app.current_path);
+    if (_stricmp(t, g_app.current_path) == 0) t = "";
+    else if (ld && _strnicmp(t, g_app.current_path, ld) == 0) {
+        t += ld;
+        while (*t == '\\') t++;
+    }
+    if (strpbrk(t, "\\/:%")) t = "";
+    if (g_sug_n == g_sug_total && !t[0]) return;
+    qsort(g_sug, (size_t)g_sug_total, sizeof(SugItem), sug_cmp);
+    g_sug_n = g_sug_total;
+    SugItem* tmp = t[0] ? (SugItem*)malloc(sizeof *tmp * (size_t)g_sug_total) : NULL;
+    if (!tmp) return;
+    int k = 0;
+    for (int pass = 0; pass < 3; pass++) {             // starts, contains, rest
+        for (int i = 0; i < g_sug_total; i++) {
+            bool st = _strnicmp(g_sug[i].name, t, strlen(t)) == 0;
+            bool has = st;
+            for (const char* c = g_sug[i].name; *c && !has; c++)
+                has = _strnicmp(c, t, strlen(t)) == 0;
+            if ((st ? 0 : has ? 1 : 2) == pass) tmp[k++] = g_sug[i];
+        }
+        if (pass == 1) g_sug_n = k;
+    }
+    memcpy(g_sug, tmp, sizeof *tmp * (size_t)g_sug_total);
+    free(tmp);
+}
+
 // The actual read (children only, sorted, bounded).  Runs from sug_pump().
 static void sug_read(void) {
     g_sug_armed = false;
-    g_sug_n = 0;
+    g_sug_n = g_sug_total = 0;
     g_sug_sel = -1;
     g_sug_scroll = 0;
     if (!g_sug_path[0]) { g_sug_state = SUG_NONE; return; }
@@ -16767,6 +18633,9 @@ static void sug_read(void) {
     bool owned = false;             // true only when WE must free(e)
     if (is_this_pc(g_sug_path)) {
         e = make_pc_entries(&n);      // This PC -> its drives
+        owned = true;
+    } else if (is_virt(g_sug_path)) {
+        e = virt_entries(g_sug_path, &n);
         owned = true;
     } else if (!search_masking_listing() &&
                g_app.view_mode != MODE_TREE &&
@@ -16817,8 +18686,9 @@ static void sug_read(void) {
     }
     if (owned) free(e);
     if (k > 1) qsort(g_sug, (size_t)k, sizeof(SugItem), sug_cmp);
-    g_sug_n = k;
+    g_sug_n = g_sug_total = k;
     g_sug_state = k > 0 ? SUG_OK : SUG_EMPTY;    // zero AFTER a real read
+    sug_filter();
 }
 
 static void sug_pump(void) {
@@ -16839,6 +18709,7 @@ static void sug_sync(void) {
     // means "go to the path I typed", not "open the old highlighted child".
     if (strcmp(g_sug_typed, g_app.addr_buf) != 0) {
         snprintf(g_sug_typed, sizeof g_sug_typed, "%s", g_app.addr_buf);
+        sug_filter();
         g_sug_sel = -1;
         g_sug_scroll = 0;
     }
@@ -16995,15 +18866,22 @@ static void tree_set_expanded(const char* path, bool open) {
 }
 
 // The flat folder list the tree rebuilds from (also the plain list mode).
-static void set_root(DirEntry* arr, size_t n) {
+// (Only the tree and its sorting read it, so it is made when they ask, from
+// the top-level rows on show: opening a folder or changing tabs copies
+// nothing.)
+static void root_drop(void) {
     free(g_root);
     g_root = NULL;
     g_root_n = 0;
-    if (!arr || n == 0) return;
-    g_root = (DirEntry*)malloc(n * sizeof(DirEntry));
-    if (!g_root) return;
-    memcpy(g_root, arr, n * sizeof(DirEntry));
-    g_root_n = n;
+}
+static bool root_ready(void) {
+    if (g_root) return g_root_n > 0;
+    if (!g_app.entries || g_app.count == 0) return false;
+    g_root = (DirEntry*)malloc(g_app.count * sizeof(DirEntry));
+    if (!g_root) return false;
+    for (size_t i = 0; i < g_app.count; i++)
+        if (g_app.entries[i].depth == 0) entry_copy(&g_root[g_root_n++], &g_app.entries[i]);
+    return g_root_n > 0;
 }
 
 static bool tree_push(DirEntry** arr, size_t* n, size_t* cap,
@@ -17065,10 +18943,10 @@ static void tree_splice(void) {
 
 // Rebuild the row list from the flat folder list + the open branches.
 static void tree_build(void) {
-    if (!g_root || g_root_n == 0) return;
+    if (!root_ready()) return;
     DirEntry* rows = (DirEntry*)malloc(g_root_n * sizeof(DirEntry));
     if (!rows) return;
-    memcpy(rows, g_root, g_root_n * sizeof(DirEntry));
+    for (size_t i = 0; i < g_root_n; i++) entry_copy(&rows[i], &g_root[i]);
     free(g_app.entries);
     g_app.entries = rows;
     g_app.count = g_root_n;
@@ -17164,7 +19042,10 @@ static void load_dir(const char* path) {
     search_drop();
     // Navigating to another folder starts unfiltered; a same-path refresh
     // (paste, shortcut, Ctrl+H, F5) keeps the query the user typed.
-    if (strcmp(p, g_app.current_path) != 0) g_app.search_buf[0] = '\0';
+    if (strcmp(p, g_app.current_path) != 0) {
+        g_app.search_buf[0] = '\0';
+        g_app.search_kind = 0;
+    }
 
     // Round 14: every navigation arms the fast-load burst immediately, so
     // the FIRST paint after the click already spends 35ms on shell work
@@ -17183,6 +19064,8 @@ static void load_dir(const char* path) {
     DirEntry* entries = NULL;
     if (is_this_pc(path)) {
         entries = make_pc_entries(&count);
+    } else if (is_virt(path)) {
+        entries = virt_entries(path, &count);
     } else if (g_app.platform && g_app.platform->get_directory_entries) {
         entries = g_app.platform->get_directory_entries(path, &count);
     }
@@ -17230,8 +19113,9 @@ static void load_dir(const char* path) {
     // NO cache reset: thumbnails/icons now SURVIVE navigation (memory
     // cache + %LOCALAPPDATA%\NovaFile\cache), so revisiting a folder is
     // instant instead of "loading again and again".
-    g_tree_exp_n = 0;        // a new folder starts with every branch closed
-    set_root(entries, count);// the tree rebuilds from this flat list
+    if (!g_keep_tree_exp)
+        g_tree_exp_n = 0;    // a new folder starts with every branch closed
+    root_drop();             // the tree rebuilds from this flat list
     rebuild_view();
     if (g_app.view_mode == MODE_TREE) {
         tree_build();
@@ -17262,17 +19146,10 @@ static void load_dir(const char* path) {
       g_icon_budget = 512;
       const size_t limit = (g_app.view_mode == MODE_ICONS)
                              ? 16 : 48;
-      // g_root, NOT the caller's `entries`: in MODE_TREE tree_build() has
-      // just freed that array (it is g_app.entries) and replaced it with
-      // the spliced rows, so entries[i] here read memory we no longer own.
-      // Reading a freed block back is exactly the shape of the historic
-      // heap-corruption crash: the block gets reused under us and the path
-      // handed to the shell is somebody else's bytes. set_root() keeps an
-      // identical, independent copy of this same list for precisely this.
-      const DirEntry* rows = g_root;
-      size_t rn = g_root_n;
-      if (!rows || rn == 0) { rows = entries; rn = count; }  // copy failed
-      if (rn > count) rn = count;
+      // g_app's rows, NOT the caller's `entries`: in MODE_TREE tree_build()
+      // has just freed that array and replaced it with the spliced rows.
+      const DirEntry* rows = g_app.entries;
+      size_t rn = g_app.count;
       for (size_t i = 0; i < rn && i < limit; i++) {
           icon_for(rows[i].path, rows[i].is_directory);
           if ((GetTickCount() - t0) > 150) break;
@@ -17873,7 +19750,7 @@ static void search_restore(void) {
     g_folder_count = g_srch_saved_folders;
     g_file_count = g_srch_saved_files;
     if (g_app.entries) {
-        set_root(g_app.entries, g_app.count);
+        root_drop();
         rebuild_view();
         if (g_app.view_mode == MODE_TREE) {
             tree_build();
@@ -17909,7 +19786,7 @@ static void srch_display(DirEntry* snap, size_t n) {
     g_nav_tick = GetTickCount();          // let the icon burst warm up
     g_shell_burst = SHELL_BURST_FRAMES;
 
-    set_root(g_app.entries, g_app.count);
+    root_drop();
     rebuild_view();
     if (g_app.view_mode == MODE_TREE) {
         tree_build();
@@ -17959,6 +19836,10 @@ static void search_start_deep(void) {
     if (!g_app.search_buf[0]) { blur_fields(); return; }
     if (!g_app.current_path[0]) {
         set_status("Open a folder first, then press Enter to search it");
+        return;
+    }
+    if (is_virt(g_app.current_path)) {     // a flat list: typing filters it
+        set_status("Type to filter this list");
         return;
     }
     // This PC: collect the walk roots (cheap: a handful of API calls)
@@ -18119,8 +20000,15 @@ static bool srch_pump_until_done(int ms_cap) {
     }
 }
 
+// "X:\$Recycle.Bin" is Windows' private store: everything in it is hidden.
+// Opening it opens the Recycle Bin list instead.
+static const char* bin_open(const char* path) {
+    return in_bin(path) && path[15] == '\0' ? BIN_PATH : path;
+}
+
 static void navigate(const char* path, bool remember) {
     if (!path || !path[0]) return;
+    path = bin_open(path);
     if (remember && strcmp(path, g_app.current_path) != 0) {
         if (g_app.history_count < MAX_HISTORY) {
             snprintf(g_app.history[g_app.history_count],
@@ -18554,6 +20442,7 @@ static bool open_err_is_no_app(DWORD err) {
 //   4. Windows' own "How do you want to open this file?" picker - the
 //      user chooses the app once, Windows remembers it, the file opens.
 static bool open_with_shell(const char* path, const char* name) {
+    if (in_bin(path)) { set_status("%s", lock_text(3)); return false; }
     wchar_t wp[1024];
     if (MultiByteToWideChar(CP_ACP, 0, path, -1, wp,
                             (int)(sizeof wp / sizeof wp[0])) <= 0) {
@@ -18797,7 +20686,7 @@ static void fav_run(const char* path) {
     if (a & FILE_ATTRIBUTE_DIRECTORY) {
         printf("[fav] run dir %s\n", path);
         navigate(path, true);
-        set_status("Quick Access: %s", path_name(path));
+        set_status("Opened: %s", path_name(path));
         return;
     }
     printf("[fav] run file %s\n", path);
@@ -18850,6 +20739,7 @@ static void tile_drag_cancel(void) {
 // workspace's folder arrays stay owned by (and valid in) its panes -
 // load_dir's free() only ever sees the fresh pane's NULL pointers.
 static void ws_new(const char* path) {
+    path = bin_open(path);
     // Callers may hand over a pointer INTO g_app (e.g. g_app.current_path)
     // - app_push_folder below overwrites that very buffer mid-call, so a
     // private copy must be taken BEFORE anything else touches the state.
@@ -18884,7 +20774,7 @@ static void ws_new(const char* path) {
     app_push_folder(&fresh->folder);       // g_app = empty; old data stays
     g_select_pending[0] = '\0';            // one-shot nav flags are per pane
     g_scroll_to_sel = false;
-    set_root(NULL, 0);                     // tree ops never see the old ws
+    root_drop();                     // tree ops never see the old ws
     load_dir(path);                        // fresh pane's first folder
     g_app.menu_open = false;
     set_status("New tab");
@@ -19005,7 +20895,7 @@ static void ws_reset(void) {
     app_push_folder(&fresh->folder);
     g_select_pending[0] = '\0';
     g_scroll_to_sel = false;
-    set_root(NULL, 0);
+    root_drop();
     load_dir(platform_get_home_directory());
     pane_free(old);                        // g_app no longer borrows it
     printf("[ws] last workspace reset -> 1 pane at home\n");
@@ -19120,15 +21010,15 @@ static void focus_address(void) {
     // scoped to the pane that was actually focused.
     g_addr_popup_open = !g_exm;          // (Explorer: edited in the bar)
     g_addr_popup_pane = g_exm ? NULL : g_active_pane;
-    if (g_exm) text_select_all(g_app.addr_buf, &g_app.addr_caret, &g_app.addr_anchor);
-}
+    g_app.addr_anchor = 0;               // all selected (typing replaces it),
+}                                        // the cursor after the last letter
 
 // The visible-run start of each address field, kept in step with what the
 // draw shows (field_scroll_fit), so a click maps to the character under
 // the pointer even when the path is scrolled.
 static int addr_first_popup(int px) {
     RectI f = addr_popup_field_rect();
-    int maxw = f.w - SC(30) - SC(12);
+    int maxw = f.w - SC(POP_TX) - SC(12);
     if (maxw < SC(20)) maxw = SC(20);
     return g_addr_first_pop = field_scroll_fit(
                g_app.addr_buf, g_app.addr_caret, g_addr_first_pop, maxw, px);
@@ -19136,7 +21026,7 @@ static int addr_first_popup(int px) {
 static int addr_first_inline(const RectI* r, int px) {
     return g_addr_first_inl = field_scroll_fit(
                g_app.addr_buf, g_app.addr_caret, g_addr_first_inl,
-               r->w - SC(16), px);
+               r->w - SC(ADDR_TX + 8), px);
 }
 // Caret (double-click: the word) under a click in an address field whose
 // text starts at x0 on screen and is scrolled to `first`.
@@ -19167,7 +21057,6 @@ static void focus_address_inline(void) {
     focus_address();
     g_addr_popup_open = false;
     g_addr_popup_pane = NULL;
-    text_select_all(g_app.addr_buf, &g_app.addr_caret, &g_app.addr_anchor);
 }
 // ... and the same in the pane's own title strip, where the path is shown.
 static void focus_address_strip(void) {
@@ -19192,6 +21081,7 @@ static void focus_search(void) {
     g_app.search_focused = true;
     g_app.addr_focused = false;
     g_app.search_caret = g_app.search_anchor = (int)strlen(g_app.search_buf);
+    g_app.search_anchor = 0;                // the old text is selected
     caret_touch();                          // focus gain: solid caret
     g_addr_popup_open = false;              // location bar yields to search
     g_addr_popup_pane = NULL;
@@ -19221,6 +21111,8 @@ static void commit_address(void) {
     size_t s = 0;
     while (p[s] == ' ') s++;
     if (s > 0) memmove(p, p + s, strlen(p + s) + 1);
+    // "cmd", "%appdata%", "shell:startup" ... are run
+    if (p[0] && p[0] != '.' && ex_addr_run(p)) return;
     for (size_t i = 0; p[i]; i++) if (p[i] == '/') p[i] = '\\';
 
     if (!p[0]) { blur_fields(); return; }
@@ -19237,6 +21129,12 @@ static void commit_address(void) {
     if (is_this_pc(p)) {
         blur_fields();
         navigate(THIS_PC, true);
+        return;
+    }
+    while (is_unc(p) && plen > 3 && p[plen - 1] == '\\') p[--plen] = '\0';
+    if (is_virt(p)) {
+        blur_fields();
+        navigate(is_bin(p) ? BIN_PATH : is_net(p) ? NET_PATH : p, true);
         return;
     }
 
@@ -19374,6 +21272,7 @@ static void set_view_mode(int m, bool apply_preset) {
     if (apply_preset) {
         if (m == MODE_ICONS) set_zoom_target(0.60f);
         else if (m == MODE_XL) set_zoom_target(3.00f);
+        else if (!g_exm) g_zoom = g_zoom_target = 0.60f;   // no giant rows
     }
 
     if (m == MODE_TREE) tree_build();
@@ -19552,6 +21451,7 @@ static bool send_to_desktop(char* out) {
 static bool share_available(void) { return false; }
 
 static void ctx_build_file(bool is_dir, bool multi, bool mixed) {
+    if (is_virt(g_app.current_path) && !g_ctx_onside) { virt_menu(false); return; }
     g_m_n = 0;
     g_sub_open = -1;
     int n = multi ? g_sel_n : 1;
@@ -19614,7 +21514,7 @@ static void ctx_build_file(bool is_dir, bool multi, bool mixed) {
         // Sidebar bookmark - folders only.  The label names the ACTION
         // (add or remove), so the row always says what the click will do.
         if (p && p[0])
-            ctx_add(bookmark_find(p) >= 0 ? "Remove Bookmark" : "Bookmark",
+            ctx_add(ex_pinned(p) ? "Unpin from Quick access" : "Pin to Quick access",
                     CTX_CMD_BOOKMARK, true);
         ctx_add_sep();
     }
@@ -19632,22 +21532,23 @@ static void ctx_build_file(bool is_dir, bool multi, bool mixed) {
 static void ctx_build_bg(void) {
     g_m_n = 0;
     g_sub_open = -1;
-    bool pc = is_this_pc(g_app.current_path);      // nothing is created there
+    if (is_bin(g_app.current_path)) { virt_menu(true); return; }
+    bool pc = no_create(g_app.current_path);       // nothing is created there
     bool clip = !pc && clip_can_paste();      // also files copied in Explorer
     if (clip) {
         ctx_add("Paste", CTX_CMD_PASTE, true);
         ctx_add("Paste shortcut", CTX_CMD_PASTE_SHORTCUT, true);
         ctx_add_sep();
     }
-    // New >
-    {
-        int s = ctx_add_sub("New", !pc);
+    // New >  (not where nothing can be made, like Explorer)
+    if (!pc) {
+        int s = ctx_add_sub("New", true);
         ctx_sub_add("Folder", CTX_CMD_NEW_FOLDER, true);
         ctx_sub_add("Text document", CTX_CMD_NEW_TEXT, true);
         ctx_sub_end();
         (void)s;
+        ctx_add_sep();
     }
-    ctx_add_sep();
     // Sort by >
     {
         int s = ctx_add_sub("Sort by", true);
@@ -19678,7 +21579,7 @@ static void ctx_build_bg(void) {
         ctx_sub_add("Small icons", CTX_CMD_VIEW_SMALL, true);
         ctx_sub_add("List", CTX_CMD_VIEW_LIST, true);
         ctx_sub_add("Details", CTX_CMD_VIEW_DETAILS, true);
-        if (g_exm && pc) ctx_sub_add("Tiles", CTX_CMD_EX_TILES, true);
+        if (g_exm && is_this_pc(g_app.current_path)) ctx_sub_add("Tiles", CTX_CMD_EX_TILES, true);
         ctx_sub_end();
         (void)s;
     }
@@ -19686,11 +21587,13 @@ static void ctx_build_bg(void) {
     ctx_add("Refresh", CTX_CMD_REFRESH, true);
     ctx_add_sep();
     {
-        bool real = !is_this_pc(g_app.current_path);
-        ctx_add("Open in Terminal", CTX_CMD_TERMINAL, real);
+        bool real = !is_this_pc(g_app.current_path) && !is_virt(g_app.current_path);
+        if (real) ctx_add("Open in Terminal", CTX_CMD_TERMINAL, true);
         ctx_add("Properties", CTX_CMD_PROPERTIES, true);
-        ctx_add_sep();
-        ctx_add("Show more options", CTX_CMD_SHELL_MENU, real);
+        if (real) {
+            ctx_add_sep();
+            ctx_add("Show more options", CTX_CMD_SHELL_MENU, true);
+        }
     }
     ctx_map_roots();               // root panel rows = what gets drawn
 }
@@ -19730,7 +21633,9 @@ static void ctx_build_tab(int idx) {
     ctx_add("Duplicate Tab", CTX_CMD_TAB_DUP, g_ws_n < TAB_MAX);
     ctx_add("Duplicate Tab To New Window", CTX_CMD_TAB_DUP_WIN, true);
     ctx_add_sep();
-    ctx_add_h("Close Tab", CTX_CMD_TAB_CLOSE, true, "MouseMiddle");
+    static char ck[48];
+    snprintf(ck, sizeof ck, "%s", kb(CMD_CLOSE_TAB));
+    ctx_add_h("Close Tab", CTX_CMD_TAB_CLOSE, true, ck);
     ctx_add("Close Other Tabs", CTX_CMD_TAB_CLOSE_OTHERS, g_ws_n > 1);
     ctx_add("Close Left Tabs", CTX_CMD_TAB_CLOSE_LEFT, idx > 0);
     ctx_add("Close Right Tabs", CTX_CMD_TAB_CLOSE_RIGHT, idx < last);
@@ -19752,12 +21657,12 @@ static void ctx_build_side(void) {
         ctx_add("Open in New Tab", CTX_CMD_SIDE_OPEN_TAB, g_ws_n < TAB_MAX);
         ctx_add("Open in New Pane", CTX_CMD_SIDE_OPEN_PANE, true);
     }
-    if (p[0] && !is_this_pc(p)) {
+    if (p[0] && !is_this_pc(p) && !is_virt(p)) {
         ctx_add_sep();
-        if (fav_has(p)) ctx_add(g_exm ? "Remove from Star" : "Remove from Quick Access",
-                                CTX_CMD_SIDE_STAR, true);
-        else
-            ctx_add(g_exm ? "Add to Star" : "Add to Quick Access", CTX_CMD_SIDE_STAR, true);
+        if (!g_ctx_side_file)
+            ctx_add(ex_pinned(p) ? "Unpin from Quick access" : "Pin to Quick access",
+                    CTX_CMD_SIDE_PIN, true);
+        ctx_add(fav_has(p) ? "Remove from Star" : "Add to Star", CTX_CMD_SIDE_STAR, true);
     }
     ctx_map_roots();
 }
@@ -20077,7 +21982,7 @@ static void ctx_run(int cmd) {
             if (n > 0)
                 r = shell_context_menu(g_app.hwnd, ps, n, pt.x, pt.y, ext);
             sel_paths_free(ps, n);
-        } else if (!is_this_pc(g_app.current_path)) {
+        } else if (!is_this_pc(g_app.current_path) && !is_virt(g_app.current_path)) {
             r = shell_background_menu(g_app.hwnd, g_app.current_path, pt.x,
                                       pt.y, ext);
         }
@@ -20118,11 +22023,16 @@ static void ctx_run(int cmd) {
         // Right-click bookmark: the same sidebar list Ctrl+B edits,
         // toggled with the row's OWN name and rebuilt immediately so
         // the entry shows up (or disappears) as the menu closes.
-        if (e && e->is_directory) bookmark_toggle(e->path, e->name);
+        if (e && e->is_directory) quick_toggle(e->path, e->name);
         break;
     case CTX_CMD_CUT:
     case CTX_CMD_COPY: {
         int n = 0, lock = cmd == CTX_CMD_CUT ? sel_lock() : 0;
+        if (is_bin(g_app.current_path) && !g_ctx_onside) lock = 3;   // (only its hidden name is there)
+        if (is_net(g_app.current_path) && !g_ctx_onside) {
+            set_status("Open the computer first, then copy its folders");
+            break;
+        }
         if (lock) { set_status("%s", lock_text(lock)); break; }
         char** paths = sel_paths(&n);
         if (n > 0) {
@@ -20134,6 +22044,8 @@ static void ctx_run(int cmd) {
         sel_paths_free(paths, n);
         break;
     }
+    case CTX_CMD_BIN_RESTORE: bin_restore(); break;
+    case CTX_CMD_BIN_EMPTY: bin_empty_confirm(); break;
     case CTX_CMD_PASTE:
         // The newest Windows clipboard content wins: the app's own Cut /
         // Copy while it is still there, otherwise whatever another
@@ -20154,7 +22066,7 @@ static void ctx_run(int cmd) {
         break;
     case CTX_CMD_PASTE_SHORTCUT:
         // A real .lnk per clipboard entry, written into this folder.
-        if (is_this_pc(g_app.current_path)) {
+        if (no_create(g_app.current_path)) {
             set_status("Open a drive or folder first to paste into it");
             break;
         }
@@ -20233,7 +22145,7 @@ static void ctx_run(int cmd) {
         else props_real();               // background: the folder itself
         break;
     case CTX_CMD_NEW_FOLDER:
-        if (is_this_pc(g_app.current_path)) {
+        if (no_create(g_app.current_path)) {
             set_status("Open a drive or folder first to create something in it");
             break;
         }
@@ -20244,7 +22156,7 @@ static void ctx_run(int cmd) {
         } else set_status("%s", err);
         break;
     case CTX_CMD_NEW_TEXT:
-        if (is_this_pc(g_app.current_path)) {
+        if (no_create(g_app.current_path)) {
             set_status("Open a drive or folder first to create something in it");
             break;
         }
@@ -20394,17 +22306,18 @@ static void ctx_run(int cmd) {
         if (!g_ctx_side_file && g_ctx_side_path[0])
             pane_open_in_new_pane(g_ctx_side_path);
         break;
+    case CTX_CMD_SIDE_PIN: quick_toggle(g_ctx_side_path, g_ctx_side_label); break;
     case CTX_CMD_SIDE_STAR: {
-        if (!g_ctx_side_path[0] || is_this_pc(g_ctx_side_path)) break;
+        if (!g_ctx_side_path[0] || is_this_pc(g_ctx_side_path) || is_virt(g_ctx_side_path)) break;
         // The truth comes from the filesystem, not from the row flag:
         // the store needs the real is-directory bit.
         DWORD at = GetFileAttributesA(g_ctx_side_path);
         bool is_dir = (at != INVALID_FILE_ATTRIBUTES) &&
                       (at & FILE_ATTRIBUTE_DIRECTORY);
         if (fav_toggle(g_ctx_side_path, is_dir))
-            set_status("Added to Quick Access: %s", g_ctx_side_label);
+            set_status("Added to Star: %s", g_ctx_side_label);
         else
-            set_status("Removed from Quick Access: %s", g_ctx_side_label);
+            set_status("Removed from Star: %s", g_ctx_side_label);
         break;
     }
 
@@ -20554,7 +22467,7 @@ static bool rad_pick_folder(const char* start, char* out, size_t cap) {
     memset(&bi, 0, sizeof(bi));
     bi.hwndOwner = (HWND)platform_window_handle();
     bi.pszDisplayName = disp;
-    bi.lpszTitle = "Choose a folder to add to Quick Access";
+    bi.lpszTitle = "Choose a folder to add to Star";
     bi.ulFlags = NOVA_BIF_RETURNONLYFSDIRS | NOVA_BIF_NEWDIALOGSTYLE;
     bi.lpfn = rad_bff_proc;
     printf("[rad] pick folder dialog open start='%s'\n", start ? start : "");
@@ -20613,14 +22526,14 @@ static void rad_add_run(bool want_dir) {
         // Duplicate (spec 9): the EXISTING favorite stays exactly as it
         // is - no second slot, no second node - and the user is told.
         printf("[rad] add already '%s'\n", key);
-        set_status("Already in Quick Access: %s", path_name(key));
+        set_status("Already in Star: %s", path_name(key));
         return;
     }
     if (fav_add(key, (a & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
         printf("[fav] add '%s' n=%d\n", g_fav[g_fav_n - 1].name, g_fav_n);
         fav_save();
         printf("[rad] n=%d\n", g_fav_n);
-        set_status("Added to Quick Access: %s", path_name(key));
+        set_status("Added to Star: %s", path_name(key));
     }
 }
 
@@ -21146,13 +23059,16 @@ static void handle_keys(InputState* in, const Layout* L) {
         if (cmd_hit_global(in, CMD_ADDR_SEL) ||
             cmd_hit_global(in, CMD_ADDR_SEL2)) {
             focus_address();               // the WHOLE path selected, ready
-            g_app.addr_anchor = 0;         // to copy or to type over
-            g_app.addr_caret = (int)strlen(g_app.addr_buf);
+                                           // to copy or to type over
             return;
         }
         if (cmd_hit_global(in, CMD_PANE_MAX)) { pane_max_toggle(); return; }
         for (int m = 0; m < VIEW_MENU_MAX; m++) {
             if (!cmd_hit_global(in, CMD_VIEW_1 + m)) continue;
+            if (m == 0) {                                // Alt+1, Alt+1...
+                nv_view_next();
+                return;
+            }
             if (g_app.view_mode == m && !ex_tiles()) set_status("%s view", MODE_NAMES[m]);
             else set_view_mode(m, true);
             return;
@@ -21285,8 +23201,8 @@ static void handle_keys(InputState* in, const Layout* L) {
         if (k == VK_ESCAPE) {
             bool was_search = g_app.search_focused;
             blur_fields();
-            if (was_search && g_app.search_buf[0]) {
-                g_app.search_buf[0] = '\0';
+            if (was_search && srch_on()) {
+                srch_clear();
                 g_app.search_caret = g_app.search_anchor = 0;
                 search_changed();
             }
@@ -21360,7 +23276,7 @@ static void handle_keys(InputState* in, const Layout* L) {
     if (rad_handle_key(in, L)) return;
 
     if (k == VK_ESCAPE) {
-        if (paste_cancel_request()) return;   // a running copy stops first
+        if (paste_skip_selected()) return;    // only the selected copies stop
         if (g_app.menu_open) { g_app.menu_open = false; return; }
         if (g_app.view_menu_open) { g_app.view_menu_open = false; return; }
         if (g_drag_split) {              // Esc cancels a pane drag
@@ -21409,7 +23325,8 @@ static void handle_keys(InputState* in, const Layout* L) {
             set_status(was_run ? "Search cancelled" : "Search results cleared");
             return;
         }
-        set_status("Nothing to cancel - Ctrl+Q or the X button exits");
+        set_status(paste_busy() ? "Select a copying item and press Esc to cancel only that one"
+                                : "Nothing to cancel - Ctrl+Q or the X button exits");
         return;
     }
     // ---- Interface Scaling gesture: HOLD V and press + or - (either row).
@@ -21473,11 +23390,11 @@ static void handle_keys(InputState* in, const Layout* L) {
         return;
     }
     if (cmd_hit(in, CMD_ZOOM_IN))    {
-        if (g_exm) ex_view_step(1); else adjust_zoom(+0.30f);
+        ex_view_step(1);
         return;
     }
     if (cmd_hit(in, CMD_ZOOM_OUT))   {
-        if (g_exm) ex_view_step(-1); else adjust_zoom(-0.30f);
+        ex_view_step(-1);
         return;
     }
     if (cmd_hit(in, CMD_SCALE_UP))   { ui_scale_step(+10); return; }
@@ -21497,7 +23414,7 @@ static void handle_keys(InputState* in, const Layout* L) {
     }
     if (cmd_hit(in, CMD_NEW_FOLDER)) {
         // Explorer's Ctrl+Shift+N: "New folder" here, then type its name
-        if (!g_app.current_path[0] || is_this_pc(g_app.current_path)) {
+        if (!g_app.current_path[0] || no_create(g_app.current_path)) {
             set_status("Open a folder first to create a new folder in it");
             return;
         }
@@ -21512,6 +23429,7 @@ static void handle_keys(InputState* in, const Layout* L) {
         return;
     }
     if (cmd_hit(in, CMD_NEW_TAB)) { ws_new(g_app.current_path); return; }
+    if (cmd_hit(in, CMD_CLOSE_TAB)) { ws_close(g_ws_cur); return; }
     if (cmd_hit(in, CMD_CYCLE_TAB)) {
         ws_cycle(in->shift_pressed ? -1 : 1);        // Ctrl+Tab / Ctrl+Shift+Tab
         return;
@@ -21617,6 +23535,7 @@ static void handle_keys(InputState* in, const Layout* L) {
 static int item_at(const Layout* L, int x, int y) {
     if (x < L->list.x || x >= L->list.x + L->list.w) return -1;
     if (y < L->list.y + L->list_head_h || y >= L->list.y + L->list.h) return -1;
+    if (L->gutter && x >= L->list.x + L->row_w) return -1;   // the empty strip
     if (L->grp_n) return ex_item_at(L, x, y);
     if (L->hlist) return ex_compact_at(L, x, y);
 
@@ -22033,6 +23952,9 @@ static void xm_rebuild(void) {
     }
     bool single = g_xm_bg || g_ctx_onside ? true : g_sel_n <= 1;
     int base = xm_copy_shell(single, g_xm_dir && single);
+    // The system's rows are [base, sys_end).  xm_add below appends more rows
+    // to g_xn, and those have NO partner in g_xm_shell: never walk to g_xn_n.
+    const int sys_end = g_xn_n;
     g_ex_base = base;
     if (g_xm_bg) {
         // [View > Sort by > Group by > Refresh] | Paste | system verbs |
@@ -22046,7 +23968,7 @@ static void xm_rebuild(void) {
         xm_root_push(xm_app_row(CTX_CMD_PASTE));
         xm_root_push(xm_app_row(CTX_CMD_PASTE_SHORTCUT));
         int shell_new = -1, shell_props = -1;
-        for (int i = base; i < g_xn_n; i++) {
+        for (int i = base; i < sys_end; i++) {
             if (g_xn[i].parent != -1) continue;
             const ShmNode* sn = &g_xm_shell[i - base];
             if (g_xn[i].kind == XK_SUB && !_stricmp(g_xn[i].label, "New")) { shell_new = i; continue; }
@@ -22054,6 +23976,7 @@ static void xm_rebuild(void) {
             if (g_xn[i].kind != XK_SEP && xm_bg_skip(sn->verb, g_xn[i].label)) continue;
             xm_root_push(i);
         }
+        xm_root_push(xm_add(NULL, XK_SEP, XA_APP, 0, 0, true, -1));
         if (xm_shell_top_label(base, "Open in Terminal") < 0)
             xm_root_push(xm_app_row(CTX_CMD_TERMINAL));
         xm_root_push(xm_add(NULL, XK_SEP, XA_APP, 0, 0, true, -1));
@@ -22082,7 +24005,7 @@ static void xm_rebuild(void) {
     int anchor = xm_shell_top_label(base, "Send to");
     if (anchor < 0) anchor = xm_shell_top_cmd(base, CTX_CMD_CUT);
     if (anchor < 0) anchor = xm_shell_top_cmd(base, CTX_CMD_COPY);
-    for (int i = base; i < g_xn_n; i++) {
+    for (int i = base; i < sys_end; i++) {
         if (g_xn[i].parent != -1) continue;
         if (i == anchor && !extras_done && ne > 0) {
             xm_root_push(xm_add(NULL, XK_SEP, XA_APP, 0, 0, true, -1));
@@ -22091,6 +24014,9 @@ static void xm_rebuild(void) {
             extras_done = true;
         }
         // a shell "open in new window" became our Open in New Tab: skip ours
+        const char* sv = g_xm_shell[i - base].verb;       // ours does the same
+        if (!strncmp(sv, "pintohome", 9) || !strcmp(sv, "unpinfromhome"))
+            if (xm_app_row(CTX_CMD_BOOKMARK) >= 0) continue;
         xm_root_push(i);
         if (!tabs_done && g_xn[i].act == XA_APP && g_xn[i].cmd == CTX_CMD_OPEN &&
             g_xm_dir) {
@@ -22324,6 +24250,7 @@ static void xm_open_common(int x, int y) {
 }
 
 static void xm_open_items(int view_idx, bool is_dir, int x, int y) {
+    if (is_virt(g_app.current_path)) { ctx_open_at(view_idx, is_dir, x, y); return; }
     xm_close();
     g_ex_more = g_ex_more_next;
     g_ex_more_next = false;
@@ -22342,6 +24269,7 @@ static void xm_open_items(int view_idx, bool is_dir, int x, int y) {
 }
 
 static void xm_open_bg(int x, int y) {
+    if (is_virt(g_app.current_path)) { ctx_open_bg(x, y); return; }
     xm_close();
     g_ex_more = g_ex_more_next;
     g_ex_more_next = false;
@@ -22349,10 +24277,8 @@ static void xm_open_bg(int x, int y) {
     g_xm_view = -1;
     g_xm_dir = false;
     bool ext = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    if (!is_this_pc(g_app.current_path)) {
-        char* one[1] = {g_app.current_path};
-        g_xm_gen = shmsvc_request(one, 1, true, ext);
-    }
+    char* one[1] = {(char*)shell_name(g_app.current_path)};   // This PC too
+    g_xm_gen = shmsvc_request(one, 1, true, ext);
     xm_open_common(x, y);
 }
 
@@ -22431,10 +24357,7 @@ static void xm_run_node(int node) {
     if (nd.cmd == CTX_CMD_PROPERTIES) {
         if (g_xm_bg) {                    // background: the folder itself
             char* cur[1] = {g_app.current_path};
-            if (g_app.current_path[0] && !is_this_pc(g_app.current_path))
-                props_real_paths(cur, 1);
-            else
-                props_show();
+            props_real_paths(cur, 1);
         } else if (ctx_target()) {
             char* one[1] = {ctx_target()->path};
             if (g_sel_n > 1 && !g_ctx_onside) props_real();
@@ -22647,7 +24570,7 @@ static void xm_key(InputState* in) {
 
 // Draw a premultiplied 32bpp icon (shell menu bitmaps) into an s x s box.
 static void xm_draw_icon(HBITMAP b, int x, int y, int s) {
-    HDC dst = (HDC)renderer_paint_dc(g_app.renderer);
+    HDC dst = (HDC)renderer_draw_dc(g_app.renderer);
     HDC src = thumb_dc();
     if (!dst || !src || !b) return;
     BITMAP bm;
@@ -22680,7 +24603,7 @@ static void xm_draw_panel(int k, const Layout* L) {
         rrect(gx - SC(5), gy - SC(6), SC(9), SC(9), SC(5), (Color){0, 0, 0, 0},
               P->dim, 1.2f);
         line(gx + SC(2), gy + SC(2), gx + SC(6), gy + SC(6), P->dim, 1.4f);
-        int tx = sb.x + SC(24), ty = sb.y + (sb.h - L->text_med) / 2;
+        int tx = sb.x + SC(24), ty = field_ty(&sb, L->text_med);
         if (g_xm_q[0]) {
             char fq[200];
             fit_text(g_xm_q, fq, sizeof fq, sb.w - SC(60), L->text_med);
@@ -22849,18 +24772,18 @@ static void help_build(void) {
     //    and the held-key gestures (every real shortcut is listed above
     //    with the key the user chose)
     const char* G1 = "Moving around";
-    help_add(G1, "Esc", "Close the menu, panel or field on top");
-    help_add(G1, "Type a name", "Jump to the item that starts with it");
-    help_add(G1, "Type in a menu", "Search every command in it");
+    help_add(G1, "Esc", "Close what is open");
+    help_add(G1, "Type a name", "Jump to that file");
+    help_add(G1, "Type in a menu", "Find a command in it");
     const char* G3 = "View and window";
     help_add(G3, "Ctrl+Wheel", "Make icons bigger / smaller");
-    help_add(G3, "Alt+Wheel  /  Hold V + / -", "Scale the whole interface");
+    help_add(G3, "Alt+Wheel  /  Hold V + / -", "Make everything bigger / smaller");
     const char* G4 = "Mouse";
     help_add(G4, "Middle-click a folder", "Open it in a new tab");
     help_add(G4, "Side buttons", "Back / Forward");
-    help_add(G4, "Drag files out", "Copy / move them to Explorer or any app");
-    help_add(G4, "Drop files in", "Copy (other drive) or move (same drive) here");
-    help_add(G4, "Drag a tab onto a pane", "Dock it as a split");
+    help_add(G4, "Drag files out", "Put them in any other app");
+    help_add(G4, "Drop files in", "Bring them into this folder");
+    help_add(G4, "Drag a tab into the files", "Show it side by side");
 }
 
 static void help_open(void) {
@@ -22933,7 +24856,7 @@ static void draw_help(const Layout* L, const InputState* in) {
     int gx = sb.x + SC(12), gy = sb.y + sb.h / 2;
     rrect(gx - SC(5), gy - SC(6), SC(9), SC(9), SC(5), (Color){0, 0, 0, 0}, P->dim, 1.2f);
     line(gx + SC(2), gy + SC(2), gx + SC(6), gy + SC(6), P->dim, 1.4f);
-    int tx = sb.x + SC(28), ty = sb.y + (sb.h - L->text_med) / 2;
+    int tx = sb.x + SC(28), ty = field_ty(&sb, L->text_med);
     if (g_help_q[0]) {
         text_px(g_help_q, tx, ty, L->text_med, P->text);
         if ((GetTickCount() / 500) % 2 == 0)
@@ -23067,12 +24990,26 @@ static bool g_welcome_open = false;
 static int  g_welcome_step = 0;
 static RectI g_wel_next, g_wel_back, g_wel_skip, g_wel_extra, g_wel_panel;
 #define WELCOME_STEPS 5                // (step -1: the style chooser)
+#define WELCOME_NEWS 100               // not the tour: "What's new" after an update
+static void tour_keys(void);
+static int g_news_top = 0, g_news_max = 0;   // first row shown (a low window scrolls)
+static void news_open(void) { g_welcome_open = true; g_welcome_step = WELCOME_NEWS; g_news_top = 0; }
 
 #include "explorer_mode.c"
+#include "settings_ui.c"
 
+static void tour_keys(void) {          // the keyboard starts on the Ctrl keys
+    g_sp_mod = M_CTRL;
+    g_sp_key = 'T';
+    g_sp_focus = -1;
+}
 static void welcome_done(bool open_help) {
     g_welcome_open = false;
+    g_sp_mod = 0;
+    g_sp_key = VK_F2;
+    snprintf(g_seen_ver, sizeof g_seen_ver, "%s", NOVA_VERSION);
     if (!g_opt_welcomed) opt_set(CMD_WELCOMED, true);     // never again
+    else settings_save();
     if (open_help) help_open();
 }
 
@@ -23113,35 +25050,116 @@ static void wel_button(const RectI* r, const char* label, bool primary,
     text_centered_px(label, r, L->text_med, primary ? (P == &PAL_EX_DARK ? COLOR_BLACK : P->paper) : P->text);
 }
 
-static void draw_welcome(const Layout* L, const InputState* in) {
-    if (g_welcome_step < 0) { ex_draw_chooser(L, in); return; }
+// "What's new": shown once after every update.  EVERY RELEASE: write its
+// changes here, newest and most useful first, in very easy words (docs/RELEASE.md).
+static const struct { unsigned glyph; const char *name, *text; int key; } NEWS[] = {
+    {0xE945, "Faster everywhere", "Big folders and new tabs open about twice as fast. "
+     "Moving through long lists is smoother too.", -1},
+    {0xE8A7, "Open and close tabs", "Press %s to open a new tab and Ctrl+W to close it, just like "
+     "in a web browser.", CMD_NEW_TAB},
+    {0xE890, "See files without opening", "Rest the mouse on the small icon of a picture, video or "
+     "document. A big preview opens next to it.", -1},
+    {0xE8C8, "Watch your copy", "A pasted file fills with green while it copies. Click it to see "
+     "the time left or to stop it.", -1},
+    {0xE765, "New Settings", "Press %s to open it. The Shortcuts page shows a keyboard: click a key "
+     "to see what it does or to change it.", CMD_SET_OPEN},
+    {0xE74D, "Recycle Bin and Network", "Both now open inside NovaFile. To get a deleted file back, "
+     "right-click it and choose Restore.", -1},
+    {0xE840, "Quick access", "Your pinned folders are on the left in both styles. Drag the edge of "
+     "that list to make it wider or smaller.", -1},
+};
+#define NEWS_N (int)(sizeof NEWS / sizeof NEWS[0])
+
+// The big panel of the keyboard and of the news: title, line under it.
+static RectI tour_panel(const Layout* L, int pw, int ph, const char* title, const char* sub) {
     int ww = 0, hh = 0;
     platform_window_size(&ww, &hh);
     fill(0, 0, ww, hh, (Color){0, 0, 0, 0.55f});
+    if (pw > ww - SC(16)) pw = ww - SC(16);
+    if (ph > hh - SC(12)) ph = hh - SC(12);
+    RectI p = {(ww - pw) / 2, (hh - ph) / 2, pw, ph};
+    g_wel_panel = p;
+    rrect(p.x, p.y, p.w, p.h, SC(12), P->panel, P->border, 1.0f);
+    sp_fit(title, p.x + SC(24), p.y + SC(16), SC(20), pw - SC(48), P->text);
+    sp_fit(sub, p.x + SC(24), p.y + SC(44), L->text_med, pw - SC(48), P->dim);
+    return p;
+}
+static void draw_news(const Layout* L, const InputState* in) {
+    char b[200];
+    int rh = SC(66);
+    RectI p = tour_panel(L, SC(640), SC(138) + NEWS_N * rh, "What's new in NovaFile",
+                         "Your app was updated. Here is what you can do now");
+    int y = p.y + SC(74), fit = (p.h - SC(136)) / rh;
+    if (fit < 1) fit = 1;
+    g_news_max = NEWS_N > fit ? NEWS_N - fit : 0;
+    if (g_news_top > g_news_max) g_news_top = g_news_max;
+    for (int i = g_news_top; i < NEWS_N && i < g_news_top + fit; i++, y += rh) {
+        RectI g = {p.x + SC(24), y + SC(5), SC(40), SC(40)};
+        rrect(g.x, g.y, g.w, g.h, SC(8), sp_soft(), sp_line(), 1.0f);
+        ex_glyph(NEWS[i].glyph, g, SC(18), P->text);
+        snprintf(b, sizeof b, NEWS[i].text, NEWS[i].key < 0 ? "" : kb(NEWS[i].key));
+        int tx = g.x + g.w + SC(16);
+        text_px(NEWS[i].name, tx, y, L->text_med + SC(1), P->text);
+        text_wrap(b, tx, y + SC(21), p.x + p.w - SC(24) - tx, L->text_small, sp_mute());
+    }
+    if (g_news_max > 0)
+        text_centered_px(g_news_top < g_news_max ? "Scroll for more" : "Scroll up",
+                         &(RectI){p.x + SC(194), p.y + p.h - SC(50), p.w - SC(338), SC(34)},
+                         L->text_small, P->dim);
+    int by = p.y + p.h - SC(50), bh = SC(34);
+    g_wel_next = (RectI){p.x + p.w - SC(24) - SC(120), by, SC(120), bh};
+    g_wel_extra = (RectI){p.x + SC(24), by, SC(170), bh};
+    g_wel_back = g_wel_skip = (RectI){0, 0, 0, 0};
+    wel_button(&g_wel_next, "Got it", true, L, in);
+    wel_button(&g_wel_extra, "See all shortcuts", false, L, in);
+}
+// The tour's first page: the keyboard of Settings > Shortcuts, to try out.
+static void draw_tour_keys(const Layout* L, const InputState* in) {
+    int ww = 0, hh = 0;
+    platform_window_size(&ww, &hh);
+    int rest = SC(74) + SC(40) + SC(12) + SC(66) + SC(66);     // all but the keys
+    int kh = (hh - SC(12) - rest) / 6;
+    if (kh > SC(50)) kh = SC(50);
+    if (kh < SC(18)) kh = SC(18);
+    RectI p = tour_panel(L, SC(980), rest + 6 * kh, "Welcome! These are your shortcuts",
+                         "Press or click any key to see what it does. Hold Ctrl, Alt or Shift to see more");
+    s_sp_n = 0;
+    s_sp_area = p;
+    g_sp_tour = kh;
+    sp_keys_page(L, p.x + SC(16), p.y + SC(74), p.w - SC(32), in);
+    g_sp_tour = 0;
+}
+
+static void draw_welcome(const Layout* L, const InputState* in) {
+    if (g_welcome_step < 0) { ex_draw_chooser(L, in); return; }
+    if (g_welcome_step == WELCOME_NEWS) { draw_news(L, in); return; }
+    int ww = 0, hh = 0;
+    platform_window_size(&ww, &hh);
+    bool keys = g_welcome_step == 0;
     int pw = SC(560), ph = SC(330);
     if (pw > ww - SC(40)) pw = ww - SC(40);
     int px = (ww - pw) / 2, py = (hh - ph) / 2;
-    g_wel_panel = (RectI){px, py, pw, ph};
-    fill(px + SC(4), py + SC(6), pw, ph, (Color){0, 0, 0, 0.25f});
-    rrect(px, py, pw, ph, SC(12), P->panel, P->border, 1.0f);
+    if (keys) {
+        draw_tour_keys(L, in);
+        px = g_wel_panel.x, py = g_wel_panel.y, pw = g_wel_panel.w, ph = g_wel_panel.h;
+    } else {
+        fill(0, 0, ww, hh, (Color){0, 0, 0, 0.55f});
+        g_wel_panel = (RectI){px, py, pw, ph};
+        fill(px + SC(4), py + SC(6), pw, ph, (Color){0, 0, 0, 0.25f});
+        rrect(px, py, pw, ph, SC(12), P->panel, P->border, 1.0f);
+    }
 
     char body[400];
     const char* title = "";
     int glyph = -1;
     switch (g_welcome_step) {
-    case 0:
-        title = "Welcome to NovaFile";
-        snprintf(body, sizeof body,
-                 "A fast file manager for Windows. Here are the few things worth "
-                 "knowing - it takes 20 seconds. You can skip any time.");
-        glyph = CTX_CMD_OPEN;
-        break;
+    case 0: break;                        // the keyboard is its own page
     case 1:
         title = "Tabs and split panes";
         snprintf(body, sizeof body,
-                 "%s opens a new tab.  %s splits the view so two folders sit side "
-                 "by side.  Drag a tab onto a pane to dock it, %s closes a pane.",
-                 kb(CMD_NEW_TAB), kb(CMD_SPLIT), kb(CMD_CLOSE_PANE));
+                 "%s opens a new tab, %s closes it.  %s splits the view so two "
+                 "folders sit side by side.  Drag a tab onto a pane to dock it.",
+                 kb(CMD_NEW_TAB), kb(CMD_CLOSE_TAB), kb(CMD_SPLIT));
         glyph = CTX_CMD_OPEN_PANE;
         break;
     case 2:
@@ -23155,10 +25173,10 @@ static void draw_welcome(const Layout* L, const InputState* in) {
     case 3:
         title = "Find and jump fast";
         snprintf(body, sizeof body,
-                 "%s searches this folder (Enter searches subfolders too).  Hold C "
-                 "for your starred folders.  Alt+Left / Alt+Right go back and "
+                 "%s searches this folder (Enter searches subfolders too).  %s "
+                 "shows your starred folders.  Alt+Left / Alt+Right go back and "
                  "forward.  %s hides the sidebar for more room.",
-                 kb(CMD_FOCUS_SEARCH), kb(CMD_SIDEBAR));
+                 kb(CMD_FOCUS_SEARCH), kb(CMD_WHEEL2), kb(CMD_SIDEBAR));
         glyph = CTX_CMD_SIDE_STAR;
         break;
     default:
@@ -23170,18 +25188,20 @@ static void draw_welcome(const Layout* L, const InputState* in) {
         glyph = CTX_CMD_VIEW;
         break;
     }
-    // glyph badge
-    int bx = px + SC(28), by = py + SC(30);
-    rrect(bx, by, SC(44), SC(44), SC(10), mixc(P->panel, P->accent, 0.25f),
-          P->accent, 1.0f);
-    ctx_icon(glyph, bx + SC(13), by + SC(13), SC(18), P->text);
-    text_px(title, bx + SC(60), by + SC(10), L->text_med + SC(5), P->text);
-    text_wrap(body, px + SC(28), py + SC(100), pw - SC(56), L->text_med, P->dim);
+    if (!keys) {
+        // glyph badge
+        int bx = px + SC(28), by = py + SC(30);
+        rrect(bx, by, SC(44), SC(44), SC(10), mixc(P->panel, P->accent, 0.25f),
+              P->accent, 1.0f);
+        ctx_icon(glyph, bx + SC(13), by + SC(13), SC(18), P->text);
+        text_px(title, bx + SC(60), by + SC(10), L->text_med + SC(5), P->text);
+        text_wrap(body, px + SC(28), py + SC(100), pw - SC(56), L->text_med, P->dim);
+    }
     // step dots
     int dw = SC(8), dg = SC(8);
     int dx = px + (pw - (WELCOME_STEPS * dw + (WELCOME_STEPS - 1) * dg)) / 2;
     for (int i = 0; i < WELCOME_STEPS; i++)
-        rrect(dx + i * (dw + dg), py + ph - SC(78), dw, dw, dw / 2,
+        rrect(dx + i * (dw + dg), py + ph - (keys ? SC(37) : SC(78)), dw, dw, dw / 2,
               i == g_welcome_step ? P->accent : P->border, COLOR_BLACK, 0.0f);
     // buttons
     int bh = SC(34), bw = SC(120);
@@ -23206,6 +25226,23 @@ static void draw_welcome(const Layout* L, const InputState* in) {
 static void welcome_key(InputState* in) {
     int k = in->key_code;
     if (g_welcome_step < 0) { ex_chooser_key(k); return; }
+    if (g_welcome_step == WELCOME_NEWS) {
+        if (k == VK_ESCAPE || k == VK_RETURN || k == VK_SPACE) welcome_done(false);
+        if (k == VK_DOWN && g_news_top < g_news_max) g_news_top++;
+        if (k == VK_UP && g_news_top > 0) g_news_top--;
+        return;
+    }
+    if (g_welcome_step == 0) {             // any key shows what it does
+        unsigned held = (in->ctrl_pressed ? M_CTRL : 0) | (in->alt_pressed ? M_ALT : 0) |
+                        (in->shift_pressed ? M_SHIFT : 0);
+        if (sp_mod_of(k)) { g_sp_mod = 0; return; }
+        if (sp_on_board(k) && (held || (k != VK_ESCAPE && k != VK_RETURN && k != VK_SPACE &&
+                                        k != VK_LEFT && k != VK_RIGHT))) {
+            g_sp_mod = held;
+            g_sp_key = k;
+            return;
+        }
+    }
     if (k == VK_ESCAPE) { welcome_done(false); return; }
     if (k == VK_RETURN || k == VK_RIGHT || k == VK_SPACE) {
         if (g_welcome_step >= WELCOME_STEPS - 1) welcome_done(false);
@@ -23217,9 +25254,26 @@ static void welcome_key(InputState* in) {
 }
 
 static void welcome_mouse(InputState* in) {
+    if (g_welcome_step == WELCOME_NEWS && in->wheel) {
+        if (in->wheel < 0 && g_news_top < g_news_max) g_news_top++;
+        if (in->wheel > 0 && g_news_top > 0) g_news_top--;
+    }
     in->wheel = 0;
     if (!in->left_click) return;
     if (g_welcome_step < 0) { ex_chooser_mouse(in); return; }
+    if (g_welcome_step == WELCOME_NEWS && inside(&g_wel_extra, in->x, in->y)) {
+        welcome_done(false);
+        settings_open();
+        sp_go(SP_KEYS);
+        return;
+    }
+    if (g_welcome_step == 0)
+        for (int i = 0; i < s_sp_n; i++)
+            if (inside(&s_sp_hit[i].r, in->x, in->y)) {
+                if (s_sp_hit[i].act == SA_MOD) g_sp_mod ^= (unsigned)s_sp_hit[i].arg;
+                else g_sp_key = s_sp_hit[i].arg;
+                return;
+            }
     if (inside(&g_wel_next, in->x, in->y)) {
         if (g_welcome_step >= WELCOME_STEPS - 1) welcome_done(false);
         else g_welcome_step++;
@@ -23436,7 +25490,7 @@ static bool file_drag_tick(InputState* in) {
     if (dx <= tx && dy <= ty) return false;
     g_fdrag_armed = false;
     g_fdrag_collapse = -1;
-    if (overlay_owns_input() || is_this_pc(g_app.current_path) || g_st_running)
+    if (overlay_owns_input() || no_create(g_app.current_path) || g_st_running)
         return false;
     int n = 0;
     char** ps = sel_paths(&n);
@@ -23729,7 +25783,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
         if (!in->left_down) {
             g_rename_drag = false;
         } else if (!in->left_click) {
-            g_rename_caret = g_rename_sel1 = rename_caret_at(in->x);
+            g_rename_caret = g_rename_sel1 = rename_caret_at(in->x, in->y);
             return;
         }
     }
@@ -23746,7 +25800,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
             g_rename_sel1 = g_rename_caret = (int)strlen(g_rename_txt);
             return;
         } else if (in->left_click) {
-            int best = rename_caret_at(in->x);
+            int best = rename_caret_at(in->x, in->y);
             if (in->shift_pressed) {          // Shift+click extends
                 g_rename_caret = g_rename_sel1 = best;
             } else {
@@ -23794,18 +25848,54 @@ static void handle_mouse(const Layout* L, InputState* in) {
     // the pointer flicker between the two shapes.
     int col_hk = -1;
     if (g_col_drag < 0 && !overlay_owns_input() && !g_set_open &&
+        !overlay_covers(in->x, in->y) &&       // a popup lies over the header
         g_app.view_mode == MODE_DETAILS && !g_drag_split && !g_splitter_drag) {
         Layout CL;
         pane_input_build(&CL, L);
         col_hk = col_divider_at(&CL, in->x, in->y);
     }
-    if (g_col_drag >= 0 || col_hk >= 0) platform_set_cursor(NOVA_CURSOR_COL);
+    // The edge between the left pane and the files: drag to resize it,
+    // double-click for the normal width.
+    g_side_hot = g_side_drag ||
+        (L->side_panel.w > 0 && g_opt_sidebar && g_side_anim == 1.0f && g_col_drag < 0 &&
+         !overlay_owns_input() && !overlay_covers(in->x, in->y) && !g_drag_split &&
+         !g_tab_drag && !g_splitter_drag && !g_size_drag && !g_sb_drag && !g_mq_armed &&
+         !g_fdrag_armed && in->y >= L->side_panel.y &&
+         in->x >= L->sidebar_w - SC(4) && in->x < L->sidebar_w + SC(3));
+    if (g_col_drag >= 0 || col_hk >= 0 || g_side_hot) platform_set_cursor(NOVA_CURSOR_COL);
     else platform_set_cursor(NOVA_CURSOR_ARROW);   // refined below (spec 9)
     // A held header press is a sort waiting to happen: apply it only when
     // the click completes, and never if the press grew into a pane drag.
     if (!in->left_down && g_sort_pending >= 0) {
         if (!g_drag_split) set_sort(g_sort_pending);
         g_sort_pending = -1;
+    }
+
+    if (g_side_drag) {
+        if (in->left_down && g_opt_sidebar) {
+            int ww = 0, wh = 0;
+            platform_window_size(&ww, &wh);
+            int nw = (int)((float)(in->x - g_side_drag_off) / g_dpi + 0.5f);
+            int m = side_w_max(ww);
+            g_side_w = nw < SIDE_W_MIN ? SIDE_W_MIN : nw > m ? m : nw;
+        } else {
+            g_side_drag = g_side_hot = false;
+            if (GetCapture() == (HWND)g_app.hwnd) ReleaseCapture();
+            settings_save();
+        }
+        return;
+    }
+    if (g_side_hot && in->double_click) {
+        g_side_w = SIDEBAR_W;
+        settings_save();
+        return;
+    }
+    if (g_side_hot && in->left_click) {
+        g_side_drag = true;
+        g_side_drag_off = in->x - L->sidebar_w;
+        g_drag_split_armed = false;
+        SetCapture((HWND)g_app.hwnd);          // keep the drag outside too
+        return;
     }
 
     // ---- Details column widths: drag a header divider, like Explorer;
@@ -23819,7 +25909,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
             // keeps its space; the other two columns keep theirs)
             Layout DL;
             pane_input_build(&DL, L);
-            int pad = DL.has_scroll ? DL.scroll_w : 0;
+            int pad = (DL.has_scroll ? DL.scroll_w : 0) + DL.gutter;
             // only what is on screen counts: a dropped Size takes no room,
             // a dropped Type leaves the star's 30 px gutter
             int others = 0;
@@ -23862,7 +25952,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 // to widen a column made it jump narrower instead.
                 Layout DL;
                 pane_input_build(&DL, L);
-                int pad = DL.has_scroll ? DL.scroll_w : 0;
+                int pad = (DL.has_scroll ? DL.scroll_w : 0) + DL.gutter;
                 int right = DL.list.x + DL.list.w - pad;
                 int vis[3] = {DL.col_mod_left - DL.hdr[1].x,
                               DL.col_type_left - DL.col_mod_left,
@@ -23901,8 +25991,11 @@ static void handle_mouse(const Layout* L, InputState* in) {
             g_set_caret = text_caret_from_x(g_set_filter,
                                             s_set_filter_tx,
                                             L->text_h, in->x);
+        if (g_text_drag == 4 && in->left_down)      // the Search page's example
+            g_sp_try_c = text_caret_from_x(g_sp_try, s_sp_try.x + SC(12),
+                                           L->text_h, in->x);
         if (!in->left_down) g_text_drag = 0;
-        if (field_hover_text(&s_set_filter, in))
+        if (sp_text_hover(in))
             platform_set_cursor(NOVA_CURSOR_IBEAM);
         return;
     }
@@ -23929,12 +26022,20 @@ static void handle_mouse(const Layout* L, InputState* in) {
         if (g_addr_popup_open && g_addr_popup_pane) {
             RectI pf = addr_popup_field_rect();
             if (field_hover_text(&pf, in)) platform_set_cursor(NOVA_CURSOR_IBEAM);
+            for (int i = 0; i < ADDR_POPUP_ACT_N; i++) {
+                RectI b = addr_popup_action_rect(i);
+                if (inside(&b, in->x, in->y) && addr_act_on(i)) hand = true;
+            }
         } else if (g_search_popup_open && g_search_popup_pane) {
             RectI pf = search_popup_field_rect();
             RectI ic = {pf.x + SC(4), pf.y, SC(28), pf.h};   // magnifier
+            for (int i = 0; i < SK_N; i++) {
+                RectI kr = search_kind_rect(i);
+                if (inside(&kr, in->x, in->y)) hand = true;
+            }
             RectI cl = search_popup_clear_rect();            // (x) button
-            if (inside(&ic, in->x, in->y) ||
-                (g_app.search_buf[0] && inside(&cl, in->x, in->y)))
+            if (hand || inside(&ic, in->x, in->y) ||
+                (srch_on() && inside(&cl, in->x, in->y)))
                 hand = true;
             else if (field_hover_text(&pf, in))
                 platform_set_cursor(NOVA_CURSOR_IBEAM);
@@ -23948,7 +26049,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
             RectI ic = {s.x + SC(4), s.y, SC(24), s.h};      // magnifier
             RectI cl = L->search_clear;                      // (x) button
             if (s.w > 0 && (inside(&ic, in->x, in->y) ||
-                            (g_app.search_buf[0] && inside(&cl, in->x, in->y))))
+                            (srch_on() && inside(&cl, in->x, in->y))))
                 hand = true;
             else if (field_hover_text(&L->addr_field, in) ||
                      (in->x >= s.x + SC(24) && in->y >= s.y &&
@@ -23964,12 +26065,12 @@ static void handle_mouse(const Layout* L, InputState* in) {
     // so the caret tracks the popup's field, not the small inline one.
     if (g_text_drag && in->left_down) {
         if (g_text_drag == 1 && g_app.addr_focused) {
-            int tx = L->addr_field.x + SC(8);
+            int tx = L->addr_field.x + SC(ADDR_TX);
             int first;
             int px = L->text_med;
             if (g_addr_popup_open && g_addr_popup_pane) {
                 RectI pf = addr_popup_field_rect();
-                tx = pf.x + SC(30);
+                tx = pf.x + SC(POP_TX);
                 first = addr_first_popup(px);
             } else if (addr_strip_editing() && g_active_pane) {
                 RectI fr = pane_title_text_rect(g_active_pane);
@@ -23984,7 +26085,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
             int tx = L->search_field.x + SC(SEARCH_TX);
             if (g_search_popup_open && g_search_popup_pane) {
                 RectI pf = search_popup_field_rect();
-                tx = pf.x + SC(32);
+                tx = pf.x + SC(POP_TX);
             }
             g_app.search_caret = text_caret_from_x(g_app.search_buf, tx,
                                                    L->text_med, in->x);
@@ -24038,6 +26139,17 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 return;                   // other Ctrl keys: the field has them
             }
             g_rename_sel1 = g_rename_caret;
+            return;
+        }
+        // Up / Down walk the lines of a long name (under an icon).
+        if ((k2 == VK_UP || k2 == VK_DOWN) && g_ren_ln_n > 1) {
+            int k = ren_line_of(g_rename_caret), t = k + (k2 == VK_UP ? -1 : 1);
+            if (t < 0 || t >= g_ren_ln_n) return;
+            g_rename_caret = g_rename_sel1 = rename_caret_at(
+                g_ren_lx[k] + ren_width(g_ren_ln[k], g_rename_caret, g_rename_px),
+                g_ren_ln_y + t * g_ren_ln_h);
+            if (!in->shift_pressed) g_rename_sel0 = g_rename_caret;
+            g_ren_last_op = 0;
             return;
         }
         // Shift + arrows / Home / End grow the selection from its anchor.
@@ -24283,7 +26395,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
     // ---- vertical zoom slider: keep following the pointer while held ----
     if (g_size_drag) {
         if (in->left_down) {
-            set_zoom_target(zoom_at_y(L, in->y));
+            nv_slider(L, in->y);
             return;
         }
         g_size_drag = false;
@@ -24333,20 +26445,35 @@ static void handle_mouse(const Layout* L, InputState* in) {
         (in->left_click || in->double_click)) {
         RectI popr = search_popup_rect();       // global: window-centered
         if (inside(&popr, in->x, in->y)) {
+            int keep_c = g_app.search_caret, keep_a = g_app.search_anchor;
             focus_search();                     // type immediately
-            if (g_app.search_buf[0]) {
+            for (int i = 0; i < SK_N; i++) {    // only folders / pictures / ...
+                RectI kr = search_kind_rect(i);
+                if (!inside(&kr, in->x, in->y)) continue;
+                g_app.search_caret = keep_c;
+                g_app.search_anchor = keep_a;
+                g_app.search_kind = g_app.search_kind == i ? SK_ALL : i;
+                rebuild_view();
+                return;
+            }
+            if (srch_on()) {
                 RectI clr = search_popup_clear_rect();
                 if (inside(&clr, in->x, in->y)) {   // clear (x) in the popup
-                    g_app.search_buf[0] = '\0';
+                    srch_clear();
                     g_app.search_caret = g_app.search_anchor = 0;
                     search_changed();
                     return;
                 }
             }
             RectI fld = search_popup_field_rect();
+            if (!inside(&fld, in->x, in->y)) {
+                g_app.search_caret = keep_c;
+                g_app.search_anchor = keep_a;
+                return;
+            }
             field_click_caret(&fld, in, g_app.search_buf,
                               &g_app.search_caret, &g_app.search_anchor,
-                              fld.x + SC(32), L->text_med);
+                              fld.x + SC(POP_TX), L->text_med);
             g_text_drag = 2;                    // drag-select in the popup
             return;
         }
@@ -24370,10 +26497,8 @@ static void handle_mouse(const Layout* L, InputState* in) {
             // new location, exactly like focusing the address bar fresh).
             for (int i = 0; i < ADDR_POPUP_ACT_N; i++) {
                 RectI b = addr_popup_action_rect(i);
-                bool en = (i == 0) ? has_parent() : true;
-                if (en && inside(&b, in->x, in->y)) {
-                    if (i == 0) { go_up(); focus_address(); }
-                    else        { navigate(THIS_PC, true); focus_address(); }
+                if (addr_act_on(i) && inside(&b, in->x, in->y)) {
+                    addr_act(i);
                     return;
                 }
             }
@@ -24388,8 +26513,9 @@ static void handle_mouse(const Layout* L, InputState* in) {
             // buffer (focus_address would discard in-progress edits).
             RectI fld = addr_popup_field_rect();
             if (inside(&fld, in->x, in->y))
-                addr_click_at(in, fld.x + SC(30), L->text_med,
+                addr_click_at(in, fld.x + SC(POP_TX), L->text_med,
                               addr_first_popup(L->text_med));
+            else return;
             g_text_drag = 1;                    // drag-select in the popup
             return;
         }
@@ -24882,7 +27008,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
         // crumb hidden under the text nor throw the edit away.
         if (g_app.addr_focused && !g_addr_popup_open && g_addr_inline == 0 &&
             inside(&NL->addr_field, in->x, in->y)) {
-            addr_click_at(in, NL->addr_field.x + SC(8), NL->text_med,
+            addr_click_at(in, NL->addr_field.x + SC(ADDR_TX), NL->text_med,
                           addr_first_inline(&NL->addr_field, NL->text_med));
             g_text_drag = 1;
             return;
@@ -24915,30 +27041,28 @@ static void handle_mouse(const Layout* L, InputState* in) {
             return;
         }
         if (inside(&NL->addr_field, in->x, in->y)) {
-            focus_address();
-            field_click_caret(&NL->addr_field, in, g_app.addr_buf,
-                              &g_app.addr_caret, &g_app.addr_anchor,
-                              NL->addr_field.x + SC(8), NL->text_med);
-            g_text_drag = 1;
+            focus_address();                      // whole path selected
+            g_text_drag = 0;
             return;
         }
         if (inside(&NL->search_field, in->x, in->y)) {
             // Clicking Search opens the LARGE focused popup overlay on top
             // of this pane (anchored to it) - the same live query, caret
             // and filter, just a bigger, impossible-to-miss place to type.
-            if (g_app.search_buf[0] && inside(&NL->search_clear, in->x, in->y)) {
+            if (srch_on() && inside(&NL->search_clear, in->x, in->y)) {
                 // the (x): clear the query, keep typing focus in the box
-                g_app.search_buf[0] = '\0';
+                srch_clear();
                 g_app.search_caret = g_app.search_anchor = 0;
                 search_changed();
                 g_app.addr_focused = false;
                 g_app.search_focused = true;
             } else {
-                focus_search();
-                field_click_caret(&NL->search_field, in, g_app.search_buf,
+                bool typing = g_exm && g_app.search_focused;
+                focus_search();             // first click: all selected
+                if (typing) field_click_caret(&NL->search_field, in, g_app.search_buf,
                                   &g_app.search_caret, &g_app.search_anchor,
                                   NL->search_field.x + SC(SEARCH_TX), NL->text_med);
-                g_text_drag = 2;
+                g_text_drag = typing ? 2 : 0;
             }
             g_search_popup_open = !g_exm;         // (Explorer: typed in the box)
             g_search_popup_pane = g_exm ? NULL : g_active_pane;
@@ -24976,17 +27100,17 @@ static void handle_mouse(const Layout* L, InputState* in) {
             return;
         }
         // vertical zoom popup: + / - / track (only hit when it is open)
-        if (inside(&L->zoom_pop_up, in->x, in->y)) {
-            adjust_zoom(+0.30f);
+        if (g_zoom_pop_shown && inside(&L->zoom_pop_up, in->x, in->y)) {
+            ex_view_step(1);
             return;
         }
-        if (inside(&L->zoom_pop_dn, in->x, in->y)) {
-            adjust_zoom(-0.30f);
+        if (g_zoom_pop_shown && inside(&L->zoom_pop_dn, in->x, in->y)) {
+            ex_view_step(-1);
             return;
         }
-        if (inside(&L->zoom_pop_track, in->x, in->y)) {
+        if (g_zoom_pop_shown && inside(&L->zoom_pop_track, in->x, in->y)) {
             g_size_drag = true;
-            set_zoom_target(zoom_at_y(L, in->y));
+            nv_slider(L, in->y);
             return;
         }
 
@@ -25170,9 +27294,9 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 if (ei >= 0 && (size_t)ei < g_app.count) {
                     DirEntry* ee = &g_app.entries[ei];
                     if (fav_toggle(ee->path, ee->is_directory))
-                        set_status("Added to Quick Access: %s", ee->name);
+                        set_status("Added to Star: %s", ee->name);
                     else
-                        set_status("Removed from Quick Access: %s", ee->name);
+                        set_status("Removed from Star: %s", ee->name);
                 }
                 return;
             }
@@ -25274,13 +27398,10 @@ static void handle_mouse(const Layout* L, InputState* in) {
 
     if (in->wheel != 0) {
         if (in->ctrl_pressed) {
-            // Ctrl+wheel = size: 20% per notch (was 10%: crossing the
-            // range took ~9 notches - "the wheel has to turn a lot").  Five
-            // notches now go from the smallest to the biggest icons; the
-            // slider and Ctrl +/- still give the fine 10% steps.
-            // Explorer style: the size change walks through the views.
-            if (g_exm) ex_view_step(in->wheel);
-            else adjust_zoom(in->wheel * 0.60f);
+            // Ctrl+wheel: every notch is the next stage - Details, List,
+            // small ... XL icons (EX_VIEW / NV_VIEW), like Windows.  The
+            // slider still gives every icon size in between.
+            ex_view_step(in->wheel);
         } else if (in->y <= SC(TAB_H) && in->x >= L->tabs_x &&
                    in->x <= L->tabs_x + L->tab_area &&
                    L->tab_scroll_max > 0) {
@@ -25361,7 +27482,8 @@ static bool drop_target_at(int x, int y, char* out, size_t cap) {
                 const SideRow* s = &g_side[i];
                 if (s->kind != SIDE_ITEM || s->is_file || !s->path[0]) continue;
                 if (!inside(&s->rect, x, y)) continue;
-                if (is_this_pc(s->path) || !dir_exists(s->path)) return false;
+                if (is_bin(s->path)) { snprintf(out, cap, "$Recycle.Bin"); return true; }
+                if (is_this_pc(s->path) || is_virt(s->path) || !dir_exists(s->path)) return false;
                 snprintf(out, cap, "%s", s->path);
                 return true;
             }
@@ -25376,7 +27498,7 @@ static bool drop_target_at(int x, int y, char* out, size_t cap) {
             if (ei >= 0 && (size_t)ei < g_app.count) {
                 const DirEntry* e = &g_app.entries[ei];
                 if (e->is_directory && e->path[0] && !is_this_pc(e->path) &&
-                    dir_exists(e->path)) {
+                    !is_virt(e->path) && !in_bin(e->path) && dir_exists(e->path)) {
                     snprintf(out, cap, "%s", e->path);
                     return true;
                 }
@@ -25384,7 +27506,7 @@ static bool drop_target_at(int x, int y, char* out, size_t cap) {
         }
     }
     // 3) the open folder of the pane
-    if (!is_this_pc(g_app.current_path) && dir_exists(g_app.current_path))
+    if (!no_create(g_app.current_path) && dir_exists(g_app.current_path))
         snprintf(out, cap, "%s", g_app.current_path);
     return false;
 }
@@ -25451,6 +27573,12 @@ static void drop_apply(char** v, int n, int dx, int dy) {
         bool move = dv[0] && _stricmp(dv, sv) == 0;
         bool ctrl = (in && in->ctrl_pressed) || (GetKeyState(VK_CONTROL) & 0x8000);
         bool shift = (in && in->shift_pressed) || (GetKeyState(VK_SHIFT) & 0x8000);
+        if (g_st_running) {        // tests: not what the person at the PC is holding
+            if (ctrl || shift) printf("[selftest]   (Ctrl/Shift really held: input %d %d, keys %d %d)\n",
+                                      in->ctrl_pressed, in->shift_pressed,
+                                      GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0);
+            ctrl = shift = false;
+        }
         if (ctrl) move = false;
         if (shift) move = true;
         if (paste_start(v, n, move, dst) && on_item)
@@ -25530,7 +27658,7 @@ static void new_snap_clear(void) {
 }
 static void new_snap_take(void) {
     new_snap_clear();
-    if (!g_app.current_path[0] || is_this_pc(g_app.current_path)) return;
+    if (!g_app.current_path[0] || no_create(g_app.current_path)) return;
     g_new_snap = (char**)calloc(g_app.count + 1, sizeof(char*));
     if (!g_new_snap) return;
     for (size_t i = 0; i < g_app.count; i++)
@@ -25661,7 +27789,7 @@ static void fw_collect(Pane* p) {
     if (p->kind != PN_LEAF) { fw_collect(p->left); fw_collect(p->right); return; }
     const char* path = (p == g_active_pane) ? g_app.current_path
                                             : p->folder.current_path;
-    if (!path[0] || is_this_pc(path)) return;
+    if (!path[0] || is_this_pc(path) || is_virt(path)) return;
     if (p != g_active_pane && p->folder.asleep) return;   // read on wake
     if (p != g_active_pane && p->folder.load_state == LOAD_ERROR) return;
     if (p == g_active_pane && g_app.load_state == LOAD_ERROR) return;
@@ -25690,7 +27818,7 @@ static void fw_reload_bg(Pane* p, const char* path) {
         return;
     }
     if (p == g_active_pane || p->folder.view_mode == MODE_TREE ||
-        p->folder.asleep || p->folder.search_buf[0] ||
+        p->folder.asleep || p->folder.search_buf[0] || p->folder.search_kind ||
         _stricmp(p->folder.current_path, path) != 0)
         return;
     pane_reload_bg(p);
@@ -25744,6 +27872,16 @@ static void folder_watch_pump(void) {
     }
 }
 
+// May the list be re-read right now?  (Never under the user's hands.)
+static bool paste_view_quiet(void) {
+    InputState* in = platform_get_input();
+    return g_rename_vi < 0 && g_confirm_kind == CONFIRM_NONE &&
+           g_srch_state == SRCH_IDLE && !g_app.addr_focused &&
+           !search_masking_listing() && !(in && in->left_down);
+}
+
+#include "places.c"
+
 static void handle_input(void) {
     InputState* in = platform_get_input();
     int w = 0, h = 0;
@@ -25753,8 +27891,10 @@ static void handle_input(void) {
     search_pump();                  // finish / progress / retry a folder scan
     update_pump();                  // publish the update worker's status
     paste_pump();                   // background copy: progress / landing
+    bg_pump();                      // hidden for a background copy: show / exit
     ex_zip_pump();
     del_pump();                     // background delete: landing
+    virt_pump();                    // Recycle Bin / Network lists landing
     drop_pump();                    // files dropped in from Explorer
     folder_watch_pump();            // auto-refresh when the folder changes
 
@@ -25767,6 +27907,9 @@ static void handle_input(void) {
     pane_input_build(&paneL, &L);   // fresh tree layout + pane list metrics
     clamp_scroll(&paneL);
 
+    hp_action(in);                  // any action puts the hover card away
+    if (bg_input(in)) return;       // "keep copying in the background?" card
+    if (pb_input(in)) return;       // the paste card took the click
     handle_keys(in, &paneL);
     gesture_tick(in);               // Alt + corner gesture (cheap no-op w/o Alt)
     handle_mouse(&L, in);
@@ -26002,6 +28145,8 @@ static LONG WINAPI nova_on_crash(EXCEPTION_POINTERS* ex) {
             }
         }
     }
+    // a hidden test run fails with its exit code, never with a box on screen
+    if (platform_offscreen_mode()) return EXCEPTION_EXECUTE_HANDLER;
     MessageBoxA(NULL, msg, APP_NAME " - crash", MB_OK | MB_ICONERROR);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -26092,8 +28237,20 @@ static void instance_claim(void) {
     char name[80];
     snprintf(name, sizeof name, "Local\\NovaFile.Main.%016llx",
              tc_hash(p[0] ? p : "novafile"));
+    snprintf(g_show_evt_name, sizeof g_show_evt_name,
+             "Local\\NovaFile.Show.%016llx", tc_hash(p[0] ? p : "novafile"));
     g_primary_mutex = CreateMutexA(NULL, TRUE, name);
     if (g_primary_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        // The main window is only hidden, finishing a copy in the
+        // background: show IT (with the copy's live progress) and leave -
+        // instant, and nothing is loaded twice.
+        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, g_show_evt_name);
+        if (ev) {
+            SetEvent(ev);
+            CloseHandle(ev);
+            CloseHandle(g_primary_mutex);
+            ExitProcess(0);
+        }
         CloseHandle(g_primary_mutex);                // someone else's
         g_primary_mutex = NULL;
         g_primary = false;
@@ -26267,7 +28424,7 @@ static void session_parse_leaf(SESS_WS* sw, const char* path) {
     // renamed folder falls back to home, so one dead path can never
     // break the restore (spec: skip bad folders, sensible defaults).
     snprintf(leaf->folder.current_path, sizeof(leaf->folder.current_path),
-             "%s", dir_exists(path) ? path : platform_get_home_directory());
+             "%s", place_ok(path) ? bin_open(path) : platform_get_home_directory());
     // A snapshot stores PATHS only, and calloc left every view field at 0 -
     // sort_dir 0 made cmp_entry() return 0 for every pair, so a restored
     // pane came up in a random order (and stayed that way until a manual
@@ -26324,6 +28481,8 @@ static void pane_load_restored(Pane* p) {
     DirEntry* entries = NULL;
     if (is_this_pc(path)) {
         entries = make_pc_entries(&count);
+    } else if (is_virt(path)) {
+        entries = virt_entries(path, &count);
     } else if (g_app.platform && g_app.platform->get_directory_entries) {
         entries = g_app.platform->get_directory_entries(path, &count);
     }
@@ -26443,7 +28602,7 @@ static void pane_sleep_tree(Pane* p) {
     // A filtered or tree listing is not a plain re-read of the folder:
     // those panes stay awake (they are rare).
     if (p == g_active_pane || f->asleep || !f->entries ||
-        f->view_mode == MODE_TREE || f->search_buf[0])
+        f->view_mode == MODE_TREE || f->search_buf[0] || f->search_kind)
         return;
     f->sleep_n = (unsigned)f->count;
     free(f->entries);
@@ -26826,21 +28985,6 @@ static bool app_init(void) {
 
     platform_set_paint_callback(paint);
     platform_set_drag_hit(topbar_hit);   // empty top strip = drag region
-
-    // seed bookmarks with this project's own folder (like File Pilot does)
-    char mod[1024];
-    DWORD mn = GetModuleFileNameA(NULL, mod, (DWORD)sizeof(mod));
-    if (mn > 0 && mn < sizeof(mod)) {
-        char* slash = strrchr(mod, '\\');
-        if (slash) {
-            *slash = '\0';                       // ...\build
-            char* slash2 = strrchr(mod, '\\');
-            if (slash2) {
-                *slash2 = '\0';                  // project root
-                if (dir_exists(mod)) add_bookmark(mod);
-            }
-        }
-    }
 
     build_sidebar();
     printf("[OK] Sidebar rows: %d (%d bookmarks)\n", g_side_n, g_bookmark_n);
@@ -27751,6 +29895,147 @@ static void st_explorer_parity(void) {
            f ? "FAILED" : "ok");
 }
 
+// ---- cancel ONE item of a running paste (real worker thread) ----
+static void st_mk_size(const char* p, LONG64 n) {       // instant, reads as zeros
+    HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER li;
+    li.QuadPart = n;
+    SetFilePointerEx(h, li, NULL, FILE_BEGIN);
+    SetEndOfFile(h);
+    CloseHandle(h);
+}
+static LONG64 st_size(const char* p) {                  // -1 = not there
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(p, GetFileExInfoStandard, &fa)) return -1;
+    return ((LONG64)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+}
+static bool st_pick(const char* path) {                 // make it the selected row
+    for (size_t i = 0; i < g_app.view_count; i++)
+        if (_stricmp(g_app.entries[g_app.view[i]].path, path) == 0) {
+            sel_clear();
+            sel_add((int)i);
+            g_app.selected = (int)i;
+            return true;
+        }
+    return false;
+}
+static PJob* st_paste(char** v, int n, bool move, const char* dst) {
+    bool st = g_st_running;
+    g_st_running = false;                               // a real thread
+    bool ok = paste_start(v, n, move, dst);
+    g_st_running = st;
+    for (int k = 0; ok && k < PJ_MAX; k++)
+        if (g_pj[k].state != PJ_FREE) return &g_pj[k];
+    return NULL;
+}
+static bool st_wait_copy(PJob* j, int i) {              // item i is being written
+    DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < 20000) {
+        paste_pump();
+        if (j->state != PJ_RUN) return false;
+        if (j->pi[i].state == PI_COPY && j->pi[i].done > 0 && j->ord) return true;
+        Sleep(1);
+    }
+    return false;
+}
+static void st_paste_end(void) {
+    DWORD t0 = GetTickCount();
+    while (paste_busy() && GetTickCount() - t0 < 30000) { paste_pump(); Sleep(2); }
+}
+static void selftest_paste_skip(void) {
+    int r = 0, f = 0;
+#define K_EXP(cond, what) do { r++; if (!(cond)) { f++; \
+        printf("[selftest] FAIL: paste skip: %s\n", what); } } while (0)
+    char base[MAX_PATH + 64], src[MAX_PATH + 80], dst[MAX_PATH + 80], keep[1024], err[256];
+    char s[5][MAX_PATH + 128], o[5][MAX_PATH + 128], p[MAX_PATH + 160];
+    static const char* nm[5] = {"A.bin", "B.bin", "C.bin", "Dir", "E.txt"};
+    GetTempPathA(MAX_PATH, base);
+    snprintf(base + strlen(base), 40, "nova_skip_%lu", GetCurrentProcessId());
+    snprintf(src, sizeof src, "%s\\src", base);
+    snprintf(dst, sizeof dst, "%s\\dst", base);
+    CreateDirectoryA(base, NULL); CreateDirectoryA(src, NULL); CreateDirectoryA(dst, NULL);
+    snprintf(keep, sizeof keep, "%s", g_app.current_path);
+    char* v[5];
+    for (int i = 0; i < 5; i++) {
+        snprintf(s[i], sizeof s[i], "%s\\%s", src, nm[i]);
+        snprintf(o[i], sizeof o[i], "%s\\%s", dst, nm[i]);
+        v[i] = s[i];
+    }
+    const LONG64 MB = 1024 * 1024;
+    st_mk_size(s[0], 500 * MB); st_mk_size(s[1], MB); st_mk_size(s[2], 40 * MB);
+    CreateDirectoryA(s[3], NULL);
+    for (int i = 0; i < 12; i++) {
+        snprintf(p, sizeof p, "%s\\f%02d.bin", s[3], i);
+        st_mk_size(p, 50 * MB);
+    }
+    st_mk_size(s[4], 5);
+    load_dir(dst);
+    Layout m;
+    compute_layout(&m, 1280, 720);
+    InputState esc;
+    memset(&esc, 0, sizeof esc);
+    esc.key_code = VK_ESCAPE;
+    PJob* j = st_paste(v, 5, false, dst);
+    K_EXP(j && st_wait_copy(j, 0), "the first file is being copied");
+    if (j && j->state == PJ_RUN) {
+        load_dir(dst);
+        sel_clear();
+        g_app.selected = -1;
+        handle_keys(&esc, &m);
+        K_EXP(!j->cancel && j->n_skip == 0, "Esc with nothing selected stops no copy");
+        K_EXP(st_pick(o[1]), "the waiting file is in the list");
+        handle_keys(&esc, &m);
+        K_EXP(!j->cancel && j->pi[1].state == PI_CANCEL && st_size(o[1]) < 0,
+              "Esc cancels the selected waiting file at once");
+        K_EXP(j->pi[0].state == PI_COPY && !j->pi[0].skip, "...and the running one goes on");
+        load_dir(dst);
+        K_EXP(st_pick(o[0]), "the running file is in the list");
+        delete_confirm_mode(false);
+        K_EXP(g_confirm_kind == CONFIRM_NONE && j->pi[0].skip, "Delete cancels a running file");
+        K_EXP(st_wait_copy(j, 3), "the paste went on to the folder");
+        K_EXP(j->pi[0].state == PI_CANCEL && st_size(o[0]) < 0, "the half file is gone");
+        snprintf(p, sizeof p, "%s\\mine.txt", o[3]);
+        load_dir(dst);
+        K_EXP(st_pick(o[3]), "the folder is in the list");
+        handle_keys(&esc, &m);
+    }
+    st_paste_end();
+    K_EXP(GetFileAttributesA(o[3]) == INVALID_FILE_ATTRIBUTES, "the half folder is gone");
+    K_EXP(st_size(o[2]) == 40 * MB && st_size(o[4]) == 5, "the other files arrived whole");
+    K_EXP(st_size(s[0]) == 500 * MB && st_size(s[1]) == MB, "the originals are untouched");
+    snprintf(p, sizeof p, "%s\\f11.bin", s[3]);
+    K_EXP(st_size(p) == 50 * MB, "the original folder is untouched");
+    // a cancelled name can be pasted again
+    j = st_paste(v + 1, 1, false, dst);
+    st_paste_end();
+    K_EXP(st_size(o[1]) == MB, "the cancelled file can be pasted again");
+    // a folder MOVED to another drive (only when a scratch folder is given)
+    const char* vol = getenv("NOVA_ST_VOL");
+    if (vol && vol[0]) {
+        char od[1024];
+        snprintf(od, sizeof od, "%s\\Dir", vol);
+        j = st_paste(v + 3, 1, true, vol);
+        bool run = j && j->state == PJ_RUN;
+        DWORD t0 = GetTickCount();
+        while (run && !(j->pi[0].state == PI_COPY && j->pi[0].done > 0) &&
+               GetTickCount() - t0 < 20000) Sleep(1);
+        run = run && pi_skip(j, &j->pi[0]);
+        st_paste_end();
+        int have = 0;
+        for (int i = 0; i < 12; i++) {
+            snprintf(p, sizeof p, "%s\\f%02d.bin", s[3], i);
+            if (st_size(p) == 50 * MB) have++;
+        }
+        K_EXP(run && have == 12, "a cancelled move keeps every original");
+        K_EXP(GetFileAttributesA(od) == INVALID_FILE_ATTRIBUTES, "...and leaves nothing behind");
+    }
+    load_dir(keep[0] ? keep : platform_get_home_directory());
+    fs_delete_one(base, err, sizeof err);
+#undef K_EXP
+    printf("[selftest] cancel one pasted item: %d/%d check(s) %s\n", r - f, r, f ? "FAILED" : "ok");
+}
+
 // Save the last painted frame as a BMP (visual checks of overlays).
 static bool st_save_frame(const char* path) {
     int w = 0, h = 0;
@@ -27907,6 +30192,10 @@ static void st_system_menu(void) {
               "folder Open navigates in NovaFile");
         M_EXP(st_xm_find("Open in New Tab") >= 0 && st_xm_find("Open in New Pane") >= 0,
               "Open in New Tab / Pane rows");
+        int pins = 0;
+        for (int k = 0; k < g_xroot_n; k++)
+            pins += strstr(g_xn[g_xroot[k]].label, "Quick access") != NULL;
+        M_EXP(pins == 1, "one Quick access row");
         xm_close();
     }
     // 4) background: View / Sort / Group / Refresh / New / Properties
@@ -28130,8 +30419,46 @@ static void st_drop_into_folder(void) {
     printf("[selftest] drop into folder: %d/%d check(s) %s\n", r - f, r, f ? "FAILED" : "ok");
 }
 
+// Holding C and Alt+2..5 are off as shipped and in older settings files.
+// Afterwards they are given back as if the user had chosen them, so every
+// older check of those gestures still runs.
+static void selftest_off_keys(void) {
+    int f = 0;
+    char keep[sizeof g_set_file], tmp[MAX_PATH + 40];
+    snprintf(keep, sizeof keep, "%s", g_set_file);
+    for (int i = CMD_VIEW_2; i <= CMD_VIEW_5; i++) f += g_ents[i].dkey != 0;
+    f += g_ents[CMD_WHEEL].dkey != 0 || g_ents[CMD_WHEEL2].dkey != 'S' || g_ents[CMD_VIEW_1].dkey != '1';
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(tmp + strlen(tmp), 40, "nova_v2_%lu.txt", GetCurrentProcessId());
+    for (int own = 0; own < 2; own++) {
+        FILE* o = fopen(tmp, "wb");
+        if (!o) { f++; break; }
+        fprintf(o, "# NovaFile settings v%d\nwheel\t%d\t0\t1\nview_list\t%d\t%d\t1\nview_xl\t%d\t%d\t1\n",
+                own ? 3 : 2, 'C', '2', (int)M_ALT, '5', (int)M_ALT);
+        fclose(o);
+        g_set_file[0] = '\0';
+        settings_defaults();
+        settings_set_path(tmp);
+        bool on = g_ents[CMD_WHEEL].key == 'C' && g_ents[CMD_VIEW_2].key == '2' && g_ents[CMD_VIEW_5].key == '5';
+        bool off = !g_ents[CMD_WHEEL].key && !g_ents[CMD_VIEW_2].key && !g_ents[CMD_VIEW_5].key;
+        f += !(own ? on : off) || !g_opt_wheel;
+    }
+    DeleteFileA(tmp);
+    g_set_file[0] = '\0';
+    settings_defaults();
+    settings_set_path(keep);
+    printf("[selftest] keys switched off (C, Alt+2..5): %s\n", f ? "FAILED" : "ok");
+    if (f) printf("[selftest] FAIL: keys switched off\n");
+    g_ents[CMD_WHEEL].key = g_ents[CMD_WHEEL].dkey = 'C';
+    for (int i = CMD_VIEW_2; i <= CMD_VIEW_5; i++) {
+        g_ents[i].key = g_ents[i].dkey = '1' + (i - CMD_VIEW_1);
+        g_ents[i].mods = g_ents[i].dmods = M_ALT;
+    }
+}
+
 static void run_selftest(void) {
     g_st_running = true;      // scratch deletes skip the Recycle Bin
+    selftest_off_keys();
     // A verification run must never disturb the Windows clipboard the
     // user is really using; the app's OWN clipboard is fully exercised.
     g_clip_quiet = true;
@@ -28145,7 +30472,9 @@ static void run_selftest(void) {
     printf("[selftest] recents tracked... %d (want >= 1)\n", g_recent_n);
     if (g_recent_n < 1) printf("[selftest] FAIL: no recents\n");
 
-    printf("[selftest] bookmark seeded... %d (want >= 1)\n", g_bookmark_n);
+    add_bookmark(platform_get_home_directory());       // (never saved)
+    build_sidebar();
+    printf("[selftest] pinned folder... %d (want >= 1)\n", g_bookmark_n);
     if (g_bookmark_n < 1) printf("[selftest] FAIL: no bookmark\n");
 
     printf("[selftest] toggling view...\n");
@@ -28194,6 +30523,166 @@ static void run_selftest(void) {
     snprintf(g_app.addr_buf, sizeof(g_app.addr_buf), "%s", g_app.current_path);
     focus_address();
     commit_address();
+
+    printf("[selftest] address row commands (File Explorer style)...\n");
+    {
+        bool sx = g_exm;
+        char was[1024], sub[1100], out[1100], got[1024] = "", dl[1024];
+        snprintf(was, sizeof was, "%s", g_app.current_path);
+        g_exm = true;
+        char tb[MAX_PATH], dir[MAX_PATH + 40];
+        GetTempPathA(sizeof tb, tb);
+        snprintf(dir, sizeof dir, "%snova cmd %lu", tb, GetCurrentProcessId());
+        snprintf(sub, sizeof sub, "%s\\sub", dir);
+        snprintf(out, sizeof out, "%s\\note one.txt", dir);
+        CreateDirectoryA(dir, NULL);
+        CreateDirectoryA(sub, NULL);
+        FILE* fp = fopen(out, "wb");
+        if (fp) fclose(fp);
+        snprintf(out, sizeof out, "%s\\cmd.exe", dir);          // a trap
+        fp = fopen(out, "wb");
+        if (fp) fclose(fp);
+        navigate(dir, false);
+#define A_GO(txt) do { g_ex_run.ran = false; g_ex_run.file[0] = g_ex_run.args[0] = '\0'; \
+        focus_address(); snprintf(g_app.addr_buf, sizeof g_app.addr_buf, "%s", txt); \
+        commit_address(); } while (0)
+#define A_EXP(c, what) do { bool k_ = (c); printf("  %-34s %s\n", what, k_ ? "ok" : "FAILED"); \
+        if (!k_) printf("[selftest] FAIL: address command: %s [%s|%s|%s] at %s\n", what, \
+                        g_ex_run.file, g_ex_run.args, g_ex_run.dir, g_app.current_path); } while (0)
+        g_ex_run.on = true;
+        A_GO("cmd");
+        A_EXP(g_ex_run.ran && strstr(g_ex_run.file, "ystem32\\cmd.exe") && !g_ex_run.args[0] &&
+              _stricmp(g_ex_run.dir, dir) == 0 && !g_app.addr_focused &&
+              _stricmp(g_app.current_path, dir) == 0, "cmd: the real one, in this folder");
+        A_GO("cmd /k dir C:/");
+        A_EXP(g_ex_run.ran && strcmp(g_ex_run.args, "/k dir C:/") == 0, "its text is kept as typed");
+        A_GO("powershell");
+        A_EXP(g_ex_run.ran && strstr(g_ex_run.file, "powershell.exe"), "powershell");
+        A_GO("devmgmt.msc");
+        A_EXP(g_ex_run.ran && strstr(g_ex_run.file, "devmgmt.msc"), "devmgmt.msc");
+        A_GO("note one.txt");
+        A_EXP(g_ex_run.ran && strstr(g_ex_run.file, "\\note one.txt") && !g_ex_run.args[0],
+              "a file of this folder");
+        A_GO("notepad note one.txt");
+        A_EXP(g_ex_run.ran && strstr(g_ex_run.file, "notepad.exe") &&
+              strcmp(g_ex_run.args, "note one.txt") == 0, "notepad + a file");
+        A_GO("https://example.com/a/b");
+        A_EXP(g_ex_run.ran && strcmp(g_ex_run.file, "https://example.com/a/b") == 0, "a web link");
+        A_GO("www.example.com");
+        A_EXP(g_ex_run.ran && strcmp(g_ex_run.file, "https://www.example.com") == 0, "www. link");
+        A_GO("ms-settings:display");
+        A_EXP(g_ex_run.ran && strcmp(g_ex_run.file, "ms-settings:display") == 0, "ms-settings:");
+        A_GO("C:\\no such\\thing.exe");
+        A_EXP(!g_ex_run.ran && g_app.addr_focused, "a wrong path runs nothing");
+        A_GO("sub");
+        A_EXP(!g_ex_run.ran && _stricmp(g_app.current_path, sub) == 0, "a folder in this folder");
+        A_GO("..");
+        A_EXP(_stricmp(g_app.current_path, dir) == 0, ".. = up");
+        A_GO("%windir%/System32");
+        A_EXP(!g_ex_run.ran && strstr(g_app.current_path, "\\System32"), "%windir%");
+        A_GO("shell:startup");
+        A_EXP(!g_ex_run.ran && strstr(g_app.current_path, "\\Startup"), "shell:startup opens in here");
+        A_GO("shell:RecycleBinFolder");
+        A_EXP(!g_ex_run.ran && is_bin(g_app.current_path), "shell:RecycleBinFolder");
+        A_GO("cmd");
+        A_EXP(g_ex_run.ran && dir_exists(g_ex_run.dir), "cmd from the Recycle Bin");
+        A_GO("Downloads");
+        snprintf(dl, sizeof dl, "%s", g_app.current_path);
+        A_EXP(!g_ex_run.ran && !is_bin(dl) && dir_exists(dl), "Downloads");
+        // and for real: a hidden cmd writes the folder it runs in
+        g_ex_run.on = false;
+        navigate(dir, false);
+        A_GO("cmd /c cd > out.txt");
+        snprintf(out, sizeof out, "%s\\out.txt", dir);
+        for (int i = 0; i < 60 && !got[0]; i++) {
+            Sleep(50);
+            if ((fp = fopen(out, "rb"))) {
+                if (!fgets(got, sizeof got, fp)) got[0] = '\0';
+                fclose(fp);
+            }
+        }
+        got[strcspn(got, "\r\n")] = '\0';
+        A_EXP(_stricmp(got, dir) == 0, "really runs, in this folder");
+        A_GO("no_such_program_xyz");
+        A_EXP(g_app.addr_focused && strstr(g_app.status_msg, "cannot find"), "unknown name: a clear message");
+        g_exm = false;
+        g_ex_run.on = true;
+        A_GO("cmd");
+        A_EXP(g_ex_run.ran && strstr(g_ex_run.file, "ystem32\\cmd.exe"), "NovaFile style: cmd too");
+        A_GO("%windir%");
+        A_EXP(_stricmp(path_name(g_app.current_path), "Windows") == 0, "NovaFile style: %windir%");
+        navigate(dir, false);
+        focus_address();
+        A_EXP(g_app.addr_anchor == 0 && g_app.addr_caret == (int)strlen(dir),
+              "click: cursor at the end, all selected");
+        for (int k = 0; k < 4; k++) {          // every way in, both styles
+            g_exm = k >= 2;
+            if (k & 1) focus_address_strip(); else focus_address_inline();
+            A_EXP(g_app.addr_anchor == 0 && g_app.addr_caret == (int)strlen(dir),
+                  "edit in the bar: cursor at the end, all selected");
+            snprintf(g_app.search_buf, sizeof g_app.search_buf, "abc");
+            focus_search();
+            A_EXP(g_app.search_anchor == 0 && g_app.search_caret == 3,
+                  "search: cursor at the end, old text selected");
+            g_app.search_buf[0] = '\0';
+            blur_fields();
+        }
+        g_exm = false;
+        g_ex_run.ran = false;
+        addr_act(5);
+        A_EXP(g_ex_run.ran && _stricmp(g_ex_run.dir, dir) == 0, "the cmd button");
+        focus_address();
+        sug_sync(); sug_pump();
+        int all = sug_count();
+        snprintf(g_app.addr_buf, sizeof g_app.addr_buf, "su");
+        sug_sync();
+        A_EXP(all == 1 && sug_count() == 1, "typing keeps the folder that fits");
+        snprintf(g_app.addr_buf, sizeof g_app.addr_buf, "zz");
+        sug_sync();
+        A_EXP(sug_count() == 0, "... and hides the others");
+        snprintf(g_app.addr_buf, sizeof g_app.addr_buf, "%s", dir);
+        sug_sync();
+        A_EXP(sug_count() == 1, "... until the text is back");
+        blur_fields();
+        load_dir(dir);                                 // sub, cmd.exe, 2 x txt
+        g_app.search_kind = SK_FOLDER; rebuild_view();
+        size_t kf = g_app.view_count;
+        g_app.search_kind = SK_DOC; rebuild_view();
+        size_t kd = g_app.view_count;
+        g_app.search_kind = SK_PIC; rebuild_view();
+        A_EXP(kf == 1 && kd == 2 && g_app.view_count == 0, "kind buttons filter the list");
+        navigate(sub, false);
+        A_EXP(g_app.search_kind == SK_ALL, "another folder starts with All");
+        g_ex_run.on = false;
+        // places where nothing can be made: no dead "New", real Properties
+        static const char* const pl[3][2] = {
+            {THIS_PC, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"},
+            {NET_PATH, "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"},
+            {BIN_PATH, "::{645FF040-5081-101B-9F08-00AA002F954E}"}};
+        for (int i = 0; i < 3; i++) {
+            navigate(pl[i][0], false);
+            sel_clear();
+            g_app.selected = -1;
+            ctx_open_bg(300, 300);
+            bool dead = false, pr = false;
+            for (int k = 0; k < g_m_n; k++) {
+                if (g_m[k].label && !strcmp(g_m[k].label, "New")) dead = true;
+                if (g_m[k].cmd == CTX_CMD_PROPERTIES) pr = true;
+            }
+            g_ctx_open = false;
+            g_props_last[0] = '\0';
+            props_real();
+            A_EXP(!dead && pr && strcmp(g_props_last, pl[i][1]) == 0, pl[i][0]);
+        }
+        blur_fields();
+        g_exm = sx;
+        navigate(was, false);
+        DeleteFileA(out);
+        snprintf(out, sizeof out, "%s\\note one.txt", dir); DeleteFileA(out);
+        snprintf(out, sizeof out, "%s\\cmd.exe", dir); DeleteFileA(out);
+        RemoveDirectoryA(sub);
+        RemoveDirectoryA(dir);
+    }
 
     printf("[selftest] search engine (rank + highlight match + caret)...\n");
     {
@@ -29052,8 +31541,8 @@ static void run_selftest(void) {
             size_t alen = strlen(abuf);
             st_tts(&paneL, "xy");
             tr++;
-            if (strlen(g_app.addr_buf) != alen + 2 ||
-                strncmp(g_app.addr_buf, abuf, alen) != 0) {
+            // (the whole path is selected: typing replaces it)
+            if (alen < 1 || strcmp(g_app.addr_buf, "xy") != 0) {
                 tf++; printf("[selftest] FAIL: addr did not take chars '%s'\n",
                              g_app.addr_buf);
             }
@@ -29873,10 +32362,21 @@ static void run_selftest(void) {
             int saved_sel = g_app.selected;
             set_view_mode(MODE_ICONS, true);       // grid = the screenshot
             g_app.selected = 0;
-            for (int i = 0; i < 8; i++) {          // a few real frames
-                paint();
+            DWORD wt = GetTickCount();
+            int frames = 0;
+            for (bool got = false; !got && GetTickCount() - wt < 3000; frames++) {
+                paint();                           // real frames, until it lands
                 Sleep(15);                         // let the worker run
+                for (size_t i = 0; i < g_app.count && frames >= 7; i++) {
+                    char k[1200];
+                    snprintf(k, sizeof k, "%s|", g_app.entries[i].path);
+                    for (int s = 0; s < THUMB_BMP_CACHE; s++)
+                        if (g_app.entries[i].is_directory && g_tbmps[s].used && g_tbmps[s].hbm &&
+                            strncmp(g_tbmps[s].key, k, strlen(k)) == 0) got = true;
+                }
             }
+            printf("[selftest]   result picture after %d frames, %lu ms\n", frames,
+                   GetTickCount() - wt);
             char pref[1200];
             int dir_found = 0, dir_resolved = 0, any_resolved = 0;
             for (size_t i = 0; i < g_app.count; i++) {
@@ -30713,7 +33213,7 @@ static void run_selftest(void) {
         snprintf(bin, sizeof(bin), "%s\\$Recycle.Bin", sysdrive);
         bool found = false;
         for (int i = 0; i < g_side_n; i++) {
-            if (strcmp(g_side[i].label, "$Recycle.Bin") == 0) { found = true; break; }
+            if (strcmp(g_side[i].label, "Recycle Bin") == 0) { found = true; break; }
         }
         if (!dir_exists(bin)) {
             printf("skipped (folder missing)\n");
@@ -30721,6 +33221,105 @@ static void run_selftest(void) {
             printf("%s\n", found ? "ok" : "FAILED");
             if (!found) printf("[selftest] FAIL: $Recycle.Bin row missing\n");
         }
+    }
+
+    // The Recycle Bin and Network open inside NovaFile (places.c).  The
+    // real bin is used, but only with this test's own two files.
+    printf("[selftest] Recycle Bin and Network inside NovaFile...\n");
+    {
+#define V_EXP(c, what) do { bool k_ = (c); printf("  %-46s %s\n", what, k_ ? "ok" : "FAILED"); \
+        if (!k_) printf("[selftest] FAIL: places: %s\n", what); } while (0)
+        char was[1024], base[MAX_PATH], dir[MAX_PATH + 40], f[MAX_PATH + 80], g[MAX_PATH + 90];
+        char nm[60], err[256] = "", rec[1100], r1[1024] = "";
+        snprintf(was, sizeof was, "%s", g_app.current_path);
+        GetTempPathA(sizeof base, base);
+        snprintf(dir, sizeof dir, "%snovabin_%lu", base, GetCurrentProcessId());
+        snprintf(nm, sizeof nm, "nova bin %lu %lu.txt", GetCurrentProcessId(), GetTickCount());
+        snprintf(f, sizeof f, "%s\\%s", dir, nm);
+        CreateDirectoryA(dir, NULL);
+        char* one[1] = {f};
+        int at = -1;
+        size_t before = 0;
+#define V_MAKE(txt) do { FILE* fp = fopen(f, "wb"); if (fp) { fputs(txt, fp); fclose(fp); } } while (0)
+#define V_BIN() do { bool g1 = false; fs_recycle_many(one, 1, &g1, err, sizeof err); \
+            vl_start(&g_vl[VL_BIN]); navigate(THIS_PC, false); navigate(BIN_PATH, false); at = -1; \
+            for (size_t i = 0; i < g_app.view_count; i++) \
+                if (strcmp(g_app.entries[g_app.view[i]].name, nm) == 0) at = (int)i; } while (0)
+        navigate("C:\\$Recycle.Bin", false);
+        V_EXP(is_bin(g_app.current_path), "C:\\$Recycle.Bin opens the Recycle Bin");
+        before = g_app.count;
+        V_MAKE("one");
+        V_BIN();
+        V_EXP(at >= 0 && g_app.count == before + 1, "a deleted file is listed by its own name");
+        if (at >= 0) {
+            DirEntry* e = &g_app.entries[g_app.view[at]];
+            snprintf(r1, sizeof r1, "%s", e->path);
+            V_EXP(in_bin(r1) && bin_orig(r1) && _stricmp(bin_orig(r1), f) == 0 && e->size == 3 &&
+                      e->modified != 0, "its old place, size and time are known");
+            sel_clear(); sel_add(at); g_app.selected = at;
+            V_EXP(sel_lock() == 3 && no_create(g_app.current_path), "no cut, rename or paste in there");
+            V_MAKE("two");                     // the old name is in use again
+            bin_restore();
+            snprintf(g, sizeof g, "%s", f);
+            strcpy(strrchr(g, '.'), " (2).txt");
+            FILE* a = fopen(f, "rb"), *b = fopen(g, "rb");
+            V_EXP(a && b && fgetc(a) == 't' && fgetc(b) == 'o', "restore never overwrites a file");
+            if (a) fclose(a);
+            if (b) fclose(b);
+            bin_record_path(r1, rec, sizeof rec);
+            V_EXP(GetFileAttributesA(r1) == INVALID_FILE_ATTRIBUTES &&
+                      GetFileAttributesA(rec) == INVALID_FILE_ATTRIBUTES && g_app.count == before,
+                  "a restored file leaves the list");
+            DeleteFileA(g);
+        }
+        V_BIN();
+        V_EXP(at >= 0, "deleted again: listed again");
+        if (at >= 0) {
+            snprintf(r1, sizeof r1, "%s", g_app.entries[g_app.view[at]].path);
+            RemoveDirectoryA(dir);             // its folder is gone too
+            sel_clear(); sel_add(at); g_app.selected = at;
+            bin_restore();
+            V_EXP(GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES, "restore brings its folder back");
+        }
+        V_BIN();
+        if (at >= 0) {
+            snprintf(r1, sizeof r1, "%s", g_app.entries[g_app.view[at]].path);
+            sel_clear(); sel_add(at); g_app.selected = at;
+            delete_confirm_mode(false);
+            bool asked = g_confirm_kind == CONFIRM_DELETE && g_del_permanent && g_del_n == 1 &&
+                         _stricmp(g_del_paths[0], r1) == 0;
+            V_EXP(asked, "delete in the bin asks first");
+            if (asked) delete_do();
+            g_confirm_kind = CONFIRM_NONE;
+            bin_record_path(r1, rec, sizeof rec);
+            V_EXP(GetFileAttributesA(r1) == INVALID_FILE_ATTRIBUTES &&
+                      GetFileAttributesA(rec) == INVALID_FILE_ATTRIBUTES && g_app.count == before,
+                  "deleted forever, everything else still there");
+        }
+        V_EXP(!open_with_shell(r1, "x"), "a file in the bin is not opened");
+        go_up();
+        V_EXP(is_this_pc(g_app.current_path), "up from the bin = This PC");
+        DWORD t0 = GetTickCount();
+        for (int i = 0; i < 20; i++) { navigate(BIN_PATH, false); navigate(THIS_PC, false); }
+        printf("  20 times open bin + This PC: %lu ms (%u items)\n", GetTickCount() - t0,
+               (unsigned)g_vl[VL_BIN].n);
+        RemoveDirectoryA(dir);
+        navigate(NET_PATH, false);
+        bool me = false;
+        char my[80] = "\\\\";
+        DWORD mk = sizeof my - 2;
+        GetComputerNameA(my + 2, &mk);
+        for (size_t i = 0; i < g_app.count; i++)
+            if (_stricmp(g_app.entries[i].path, my) == 0 && g_app.entries[i].is_directory) me = true;
+        V_EXP(is_net(g_app.current_path) && me, "Network lists this computer");
+        navigate(my, false);
+        V_EXP(is_server(g_app.current_path) && no_create(g_app.current_path) &&
+                  g_app.load_state == LOAD_OK, "a computer opens as a list");
+        go_up();
+        V_EXP(is_net(g_app.current_path), "up from a computer = Network");
+        V_EXP(is_server("\\\\PC") && !is_server("\\\\PC\\F") && is_share_root("\\\\PC\\F") &&
+                  !is_share_root("\\\\PC\\F\\x") && !is_unc("\\\\?\\C:"), "network names");
+        navigate(was, false);
     }
 
     // Diagnostic dump: what every sidebar row really is (spacer? label?
@@ -31890,10 +34489,33 @@ static void run_selftest(void) {
             bool keys_ok = true;
             memset(&kf, 0, sizeof kf);
             kf.alt_pressed = true;
-            for (int m = VIEW_MENU_MAX - 1; m >= 0; m--) {
+            for (int m = VIEW_MENU_MAX - 1; m >= 1; m--) {
                 kf.key_code = '1' + m;
                 handle_keys(&kf, &M);
                 if (g_app.view_mode != m) keys_ok = false;
+            }
+            if (!g_exm) {      // Alt+1 walks on from List and comes round
+                kf.key_code = '1';
+                for (int i = 2; i <= VIEW_MENU_MAX + 1; i++) {
+                    handle_keys(&kf, &M);
+                    if (g_app.view_mode != i % VIEW_MENU_MAX) keys_ok = false;
+                }
+                // Ctrl+wheel: all stages up and down, the selection stays
+                set_view_mode(MODE_DETAILS, true);
+                int sel = g_app.view_count > 1 ? 1 : (int)g_app.view_count - 1;
+                g_app.selected = sel;
+                for (int i = 0; i < 9; i++) {
+                    if (ex_view_now() != i || g_app.view_mode != NV_VIEW[i].mode) keys_ok = false;
+                    ex_view_step(1);
+                }
+                if (ex_view_now() != 8) keys_ok = false;
+                for (int i = 8; i >= 0; i--) {
+                    if (ex_view_now() != i) keys_ok = false;
+                    ex_view_step(-1);
+                }
+                if (g_app.view_mode != MODE_DETAILS || g_app.selected != sel) keys_ok = false;
+                set_view_mode(MODE_LIST, true);
+                set_view_mode(MODE_DETAILS, true);
             }
             // closing the maximized pane must leave a normal layout
             bool close_ok = false;
@@ -32022,7 +34644,7 @@ static void run_selftest(void) {
         g_zoom_pop_until = 0;
         tile_hover_clear();
         set_view_mode(MODE_DETAILS, false);
-        set_root(NULL, 0);
+        root_drop();
         load_dir(platform_get_home_directory());
         g_app.scroll = 0;
         g_app.selected = (g_app.view_count > 0) ? 0 : -1;
@@ -32724,6 +35346,54 @@ static void run_selftest(void) {
             while (g_ws_n > 1) ws_close(g_ws_n - 1);
         }
 
+        // ---- (K000) the left pane's edge: drag it, its limits, Ctrl+S
+        {
+            int w0 = g_side_w;
+            blur_fields();
+            compute_layout(&M, w, h);
+            int m = side_w_max(w), e0 = M.sidebar_w;
+            memset(&f, 0, sizeof f);
+            f.x = e0; f.y = M.side_panel.y + SC(200);
+            f.left_click = f.left_down = true;
+            st_input(&M, &f);
+            bool on = g_side_drag;
+            f.left_click = false;
+            f.x = e0 + SC(50);
+            st_input(&M, &f);
+            bool grew = g_side_w == (w0 + 50 < m ? w0 + 50 : m);
+            f.x = 5000; st_input(&M, &f);
+            bool most = g_side_w == m;
+            f.x = 0; st_input(&M, &f);
+            bool least = g_side_w == SIDE_W_MIN;
+            f.left_down = false; st_input(&M, &f);
+            bool off = !g_side_drag;
+            memset(&f, 0, sizeof f);
+            f.key_code = 'S'; f.ctrl_pressed = true;
+            compute_layout(&M, w, h);
+            st_input(&M, &f);
+            g_side_anim = g_opt_sidebar ? 1.0f : 0.0f;
+            compute_layout(&M, w, h);
+            bool hid = !g_opt_sidebar && M.sidebar_w == 0 && M.list.x == 0;
+            st_input(&M, &f);
+            g_side_anim = g_opt_sidebar ? 1.0f : 0.0f;
+            compute_layout(&M, w, h);
+            bool back = g_opt_sidebar && M.sidebar_w == SC(SIDE_W_MIN);
+            // a small window: the pane gives way, the files keep 360
+            g_side_w = SIDE_W_MAX;
+            compute_layout(&M, SC(600), h);
+            bool fits = abs(M.sidebar_w - SC(240)) <= 2 && M.list.w >= SC(358);
+            compute_layout(&M, SC(1400), h);
+            fits = fits && M.sidebar_w == SC(SIDE_W_MAX);
+            back = back && fits;
+            g_side_w = w0;
+            compute_layout(&M, w, h);
+            bool ok = on && grew && most && least && off && hid && back;
+            printf("[selftest]   left pane drag=%d grows=%d most=%d least=%d ends=%d "
+                   "Ctrl+S hides=%d same width back=%d: %s\n",
+                   on, grew, most, least, off, hid, back, ok ? "ok" : "FAILED");
+            if (!ok) printf("[selftest] FAIL: left pane width\n");
+        }
+
         // ---- (K00) Alt+E / Alt+D: address bar open, WHOLE path selected -
         //      also when the bar is already open with the caret elsewhere
         {
@@ -32851,19 +35521,15 @@ static void run_selftest(void) {
             memset(&f, 0, sizeof f);
             f.key_code = VK_RETURN;
             f.alt_pressed = true;
+            int opens0 = g_props_opens;
             st_input(&M, &f);
-            bool open1 = g_confirm_kind == CONFIRM_PROPS;
+            int asked = g_props_opens - opens0;
             memset(&f, 0, sizeof f);
             st_input(&M, &f);                  // a quiet frame after it
-            bool open2 = g_confirm_kind == CONFIRM_PROPS;
-            memset(&f, 0, sizeof f);
-            f.key_code = VK_ESCAPE;
-            st_input(&M, &f);
-            bool closed = g_confirm_kind == CONFIRM_NONE;
-            g_confirm_kind = CONFIRM_NONE;
-            bool ok = open1 && open2 && closed;
-            printf("[selftest]   Alt+Enter properties open=%d stays=%d esc=%d: %s\n",
-                   open1, open2, closed, ok ? "ok" : "FAILED");
+            bool ok = asked == 1 && g_props_opens == opens0 + 1 &&
+                      g_confirm_kind == CONFIRM_NONE;
+            printf("[selftest]   Alt+Enter asks Windows for Properties once: %s\n",
+                   ok ? "ok" : "FAILED");
             if (!ok) printf("[selftest] FAIL: Alt+Enter properties\n");
         }
 
@@ -34481,8 +37147,8 @@ static void run_selftest(void) {
             st_expect(g_ctx_open && st_sane(),
                       "sidebar menu opens and is sane", &fails);
             st_expect(st_has("Open"), "sidebar menu: Open", &fails);
-            st_expect(st_has("Add to Quick Access") ||
-                          st_has("Remove from Quick Access"),
+            st_expect(st_has("Add to Star") ||
+                          st_has("Remove from Star"),
                       "sidebar menu: the star row Settings documents",
                       &fails);
             if (!g_side[sr].is_file) {
@@ -34522,8 +37188,8 @@ static void run_selftest(void) {
             ctx_open_side(pr, 40, 320);
             st_expect(g_ctx_open && st_has("Open") &&
                           st_has("Open in New Tab") &&
-                          !st_has("Add to Quick Access") &&
-                          !st_has("Remove from Quick Access"),
+                          !st_has("Add to Star") &&
+                          !st_has("Remove from Star"),
                       "This PC menu: splits yes, star no", &fails);
             g_ctx_open = false;
             g_m_open = -1;
@@ -35640,6 +38306,7 @@ static void run_selftest(void) {
                 // and the icon / interface size steps (mouse gestures
                 // already cover those)
                 static const char* const UNBOUND_OK[] = {
+                    "view_list", "view_tree", "view_icons", "view_xl",
                     "home", "zoom_in", "zoom_out", "scale_up", "scale_down"
                 };
                 bool unbound_ok = false;
@@ -35827,6 +38494,161 @@ static void run_selftest(void) {
                 kt.shift_pressed = true;
                 S_EXP(cmd_hit(&kt, CMD_CYCLE_TAB),
                       "settings: Shift stays optional where nobody claims it");
+            }
+
+            // Ctrl+T opens a tab, Ctrl+W closes the TAB (never one side of
+            // a split view: that is Ctrl+Shift+W).  Through handle_keys.
+            {
+                InputState kn; memset(&kn, 0, sizeof kn);
+                bool so = g_set_open;
+                int ww = 0, hh = 0;
+                platform_window_size(&ww, &hh);
+                Layout KL;
+                compute_layout(&KL, ww, hh);
+                g_set_open = false;
+                blur_fields();
+                kn.ctrl_pressed = true;
+                int n0 = g_ws_n;
+                kn.key_code = 'T'; handle_keys(&kn, &KL);
+                S_EXP(g_ws_n == n0 + 1, "keys: Ctrl+T opens a new tab");
+                pane_split_right();
+                int panes = pane_count(g_pane_root);
+                kn.key_code = 'W'; kn.shift_pressed = true; handle_keys(&kn, &KL);
+                S_EXP(g_ws_n == n0 + 1 && (panes < 2 || pane_count(g_pane_root) == panes - 1),
+                      "keys: Ctrl+Shift+W closes one side, not the tab");
+                pane_split_right();
+                kn.shift_pressed = false; handle_keys(&kn, &KL);
+                S_EXP(g_ws_n == n0, "keys: Ctrl+W closes the tab with all its sides");
+                g_set_open = so;
+            }
+            // Settings of an older version: untouched old keys move, a key
+            // the user picked stays.
+            {
+                SetEnt sav[CMD_COUNT];
+                memcpy(sav, g_ents, sizeof sav);
+                int sv = g_set_ver;
+                char good[1400], tf[MAX_PATH + 40];
+                snprintf(good, sizeof good, "%s", g_set_file);
+                DWORD tl0 = GetTempPathA(MAX_PATH, tf);
+                snprintf(tf + tl0, sizeof tf - tl0, "nova_v3_%lu.txt", GetCurrentProcessId());
+                for (int t = 0; t < 3; t++) {
+                    FILE* f = fopen(tf, "wb");
+                    if (!f) break;
+                    fprintf(f, "# NovaFile settings v%d\nnew_tab\t%d\t%d\t1\nclose_pane\t87\t%d\t1\n",
+                            t == 2 ? 4 : 3, t == 1 ? 'J' : 'N', (int)M_CTRL, (int)M_CTRL);
+                    fclose(f);
+                    for (int i = 0; i < CMD_COUNT; i++) set_entry_default(i);
+                    settings_set_path(tf);
+                    S_EXP(g_ents[CMD_NEW_TAB].key == (t == 0 ? 'T' : t == 1 ? 'J' : 'N'),
+                          "keys: old settings: New tab");
+                    if (t < 2)
+                        S_EXP(g_ents[CMD_CLOSE_TAB].key == 'W' && g_ents[CMD_CLOSE_TAB].mods == M_CTRL &&
+                              g_ents[CMD_CLOSE_PANE].mods == (M_CTRL | M_SHIFT),
+                              "keys: old settings: Ctrl+W is the tab's now");
+                    else
+                        S_EXP(g_ents[CMD_CLOSE_PANE].mods == M_CTRL && g_ents[CMD_CLOSE_TAB].key == 0,
+                              "keys: a choice made in this version is kept");
+                }
+                settings_set_path(good);
+                DeleteFileA(tf);
+                memcpy(g_ents, sav, sizeof sav);
+                g_set_ver = sv;
+                for (int i = 0; i < CMD_COUNT; i++)
+                    if (sav[i].kind == EK_OPTION && sav[i].var && sav[i].apply) sav[i].apply(*sav[i].var);
+                settings_save();
+            }
+            // First start: the keyboard comes first and answers keys; after an
+            // update "What's new" opens, and its version is remembered.
+            {
+                InputState kn; memset(&kn, 0, sizeof kn);
+                char sv[sizeof g_seen_ver];
+                bool wel = g_opt_welcomed, so = g_set_open;
+                snprintf(sv, sizeof sv, "%s", g_seen_ver);
+                g_set_open = false;
+                g_seen_ver[0] = '\0';
+                g_welcome_open = true;
+                g_welcome_step = 0;
+                tour_keys();
+                paint();
+                kn.key_code = 'E'; kn.ctrl_pressed = true; welcome_key(&kn);
+                S_EXP(g_sp_key == 'E' && g_sp_mod == M_CTRL && g_welcome_step == 0 &&
+                      sp_ent_at(g_sp_key, g_sp_mod) == CMD_SPLIT && s_sp_n > 60,
+                      "tour: Ctrl+E shows what it does");
+                kn.ctrl_pressed = false; kn.key_code = VK_RETURN; welcome_key(&kn);
+                S_EXP(g_welcome_step == 1, "tour: Enter goes on");
+                news_open();
+                paint();
+                memset(&kn, 0, sizeof kn);
+                kn.left_click = true;
+                kn.x = g_wel_extra.x + 5; kn.y = g_wel_extra.y + 5;
+                welcome_mouse(&kn);
+                S_EXP(!g_welcome_open && g_set_open && g_sp_page == SP_KEYS &&
+                      !strcmp(g_seen_ver, NOVA_VERSION), "news: seen once, shortcuts open");
+                g_seen_ver[0] = '\0';
+                settings_load();
+                S_EXP(!strcmp(g_seen_ver, NOVA_VERSION), "news: the version is saved");
+                sp_go(SP_LOOK);
+                g_set_open = so;
+                snprintf(g_seen_ver, sizeof g_seen_ver, "%s", sv);
+                g_opt_welcomed = wel;
+                settings_save();
+            }
+            // The fast sort gives cmp_entry's order for every key, both ways.
+            {
+                enum { SN = 700 };
+                DirEntry* a = (DirEntry*)calloc(SN, sizeof *a);
+                static const char* const ex[] = {"", ".txt", ".TXT", ".jpg", ".longextension",
+                                                 ".longextensioz", ".c", "."};
+                int sk = g_sort_key, sd = g_sort_dir;
+                unsigned rnd = 12345;
+                bool ok = a != NULL;
+                for (int t = 0; ok && t < 8; t++) {
+                    g_sort_key = t & 3;
+                    g_sort_dir = t < 4 ? 1 : -1;
+                    for (int i = 0; i < SN; i++) {
+                        #define RN (rnd = rnd * 1103515245u + 12345u, rnd >> 16)
+                        unsigned r1 = RN % 3, r2 = RN % 90, r3 = RN % 8;
+                        static const char* const st[] = {"Report number ", "report_", "\xD9\x86\xD8\xA7"};
+                        snprintf(a[i].name, sizeof a[i].name, "%s%u%s", st[r1], r2, ex[r3]);
+                        snprintf(a[i].path, sizeof a[i].path, "C:\\x\\%s", a[i].name);
+                        a[i].size = RN % 40;
+                        a[i].modified = RN % 40;
+                        a[i].is_directory = RN % 5 == 0;
+                    }
+                    sort_entries(a, SN);
+                    for (int i = 1; i < SN; i++)
+                        if (cmp_entry(&a[i - 1], &a[i]) > 0 || strcmp(a[i].path + 5, a[i].name)) ok = false;
+                }
+                free(a);
+                g_sort_key = sk;
+                g_sort_dir = sd;
+                S_EXP(ok, "sort: same order as the plain comparison, every key");
+            }
+            // A name of 150 Urdu letters (300 bytes) does not end the listing.
+            {
+                char dir[MAX_PATH + 40];
+                DWORD tl0 = GetTempPathA(MAX_PATH, dir);
+                snprintf(dir + tl0, sizeof dir - tl0, "nova_long_%lu", GetCurrentProcessId());
+                CreateDirectoryA(dir, NULL);
+                WCHAR w[600], nm[3][400];
+                int dn = MultiByteToWideChar(CP_ACP, 0, dir, -1, w, 300);
+                for (int i = 0; i < 3; i++) {
+                    int k = swprintf(nm[i], 400, L"\\\\?\\%ls\\%lc", w, L"amz"[i]);
+                    if (i == 1) for (int q = 0; q < 150; q++) nm[i][k++] = 0x0627;
+                    nm[i][k] = 0;
+                    CloseHandle(CreateFileW(nm[i], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+                }
+                size_t cn = 0;
+                DirEntry* l = g_app.platform->get_directory_entries(dir, &cn);
+                bool ok = dn > 0 && l && cn == 3;
+                for (size_t i = 0; ok && i < cn; i++)
+                    if (strlen(l[i].name) > 1 &&
+                        (MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, l[i].name, -1, NULL, 0) <= 0 ||
+                         strlen(l[i].path) != strlen(dir) + 302)) ok = false;
+                S_EXP(ok, "listing: a very long Urdu name is listed whole, the rest too");
+                free(l);
+                for (int i = 0; i < 3; i++) DeleteFileW(nm[i]);
+                RemoveDirectoryA(dir);
             }
 
             // ---- New Tab duplicates the ACTIVE tab's folder ----
@@ -36341,18 +39163,14 @@ static void run_selftest(void) {
                 real->left_click = true;
                 real->x = 44;
                 real->y = 44;
-                props_show();
-                bool popen = (g_confirm_kind == CONFIRM_PROPS);
-                paint();
-                bool pstay = (g_confirm_kind == CONFIRM_PROPS);
+                int o0 = g_props_opens;
+                props_real();
                 mr++;
-                if (!popen || !pstay) {
+                if (g_props_opens != o0 + 1 || g_confirm_kind != CONFIRM_NONE ||
+                    strcmp(g_props_last, g_app.entries[g_app.view[fvi]].path) != 0) {
                     mf++;
-                    printf("[selftest] FAIL: props open=%d stay-after-paint=%d\n",
-                           (int)popen, (int)pstay);
+                    printf("[selftest] FAIL: Properties of the selected file\n");
                 }
-                printf("[selftest] props click frame: open=%d stays=%d\n",
-                       (int)popen, (int)pstay);
                 g_confirm_kind = CONFIRM_NONE;
             } else {
                 printf("[selftest]   props click frame: (skipped, no file)\n");
@@ -36847,6 +39665,10 @@ static void run_selftest(void) {
     }
 
     st_explorer_parity();
+    selftest_paste_skip();
+#ifdef NOVA_TESTS
+    selftest_settings_pages();
+#endif
     st_system_menu();
     st_drop_into_folder();
     if (g_st_failures == 0) printf("[selftest] all features OK\n");
@@ -37813,6 +40635,7 @@ static FolderView folder_view_from_app(void) {
     fv.fwd_count = g_app.fwd_count;
     memcpy(fv.addr_buf, g_app.addr_buf, sizeof(fv.addr_buf));
     memcpy(fv.search_buf, g_app.search_buf, sizeof(fv.search_buf));
+    fv.search_kind = g_app.search_kind;
     fv.search_focused = g_app.search_focused;
     fv.addr_focused = g_app.addr_focused;
     fv.zoom = g_app.zoom;              // per-pane icon size (live value)
@@ -37851,6 +40674,7 @@ static void app_push_folder(const FolderView* fv) {
     g_app.fwd_count = fv->fwd_count;
     memcpy(g_app.addr_buf, fv->addr_buf, sizeof(g_app.addr_buf));
     memcpy(g_app.search_buf, fv->search_buf, sizeof(g_app.search_buf));
+    g_app.search_kind = fv->search_kind;
     g_app.search_focused = fv->search_focused;
     g_app.addr_focused = fv->addr_focused;
     // Per-pane icon zoom: this pane's stored size becomes the live view.
@@ -38189,7 +41013,7 @@ static void pane_open_in_new_pane(const char* path) {
     g_select_pending[0] = '\0';
     g_scroll_to_sel = false;
     navigate(path, false);                    // load_dir -> syncs the pane
-    set_root(g_app.entries, g_app.count);     // tree reads this flat copy
+    root_drop();     // tree reads this flat copy
     compute_pane_tree_layout(g_pane_root, g_content);
     set_status("Opened in a new pane");
 }
@@ -38324,11 +41148,11 @@ static void activate_pane(Pane* p) {
     g_zoom = g_zoom_target = g_app.zoom;
     g_scroll_to_sel = false;             // one-shot nav flags are per pane
     g_select_pending[0] = '\0';
-    set_root(g_app.entries, g_app.count); // tree ops read this flat copy
+    root_drop(); // tree ops read this flat copy
     session_mark_dirty();                 // the active pane changed (spec 2)
 }
 
-// Menu / Ctrl+W: close the active pane; its sibling subtree expands into
+// Menu / Ctrl+Shift+W: close the active pane; its sibling subtree expands into
 // the freed space, so the layout still tiles. The last pane never closes.
 // Ctrl+Space (Blender's "toggle maximize area"): the active pane fills the
 // whole pane area, the others are hidden but kept exactly as they were.
@@ -38629,7 +41453,7 @@ static void render_pane_view(Pane* p, const Layout* win) {
         }
     }
 
-    if (g_exm && p == g_active_pane && ex_anchor(&L))
+    if (p == g_active_pane && ex_anchor(&L))
         pane_list_metrics(&L, pane_body_rect(p));    // the scrollbar follows
 
     // ICON PHASE: cheap type icons first so the pane shows real icons
@@ -38698,7 +41522,7 @@ static void render_pane_view(Pane* p, const Layout* win) {
             int px = L.text_small, tx = fr.x + SC(4);
             int line_h = renderer_text_height(g_app.renderer, (float)px);
             if (line_h < 1) line_h = px;
-            int ly = fr.y + (fr.h - line_h) / 2;
+            int ly = field_ty(&fr, px);
             int lim = fr.x + fr.w - SC(2);
             if (g_app.addr_buf[0]) {
                 int first = addr_first_strip(&fr, px);
@@ -38758,6 +41582,7 @@ static void render_pane_view(Pane* p, const Layout* win) {
         // denied, not ready) and a listing that is not in yet say so
         // instead - a failure is never reported as a confirmed empty folder.
         const char* raw;
+        char kmsg[80];
         if (g_srch_state == SRCH_DONE && p == g_active_pane)
             raw = "No matches in this folder or any subfolder";
         else if ((g_srch_state == SRCH_RUN || g_srch_auto_on) &&
@@ -38765,6 +41590,13 @@ static void render_pane_view(Pane* p, const Layout* win) {
             raw = "No matches yet - searching all drives";
         else if (g_app.search_buf[0])
             raw = "No matches here - press Enter to search subfolders too";
+        else if (g_app.search_kind && g_app.count > 0) {
+            snprintf(kmsg, sizeof kmsg, "No %s in this folder", k_kind[g_app.search_kind]);
+            for (char* c = kmsg + 3; *c; c++) *c = (char)tolower((unsigned char)*c);
+            raw = kmsg;
+        }
+        else if (virt_empty_text(g_app.current_path))
+            raw = virt_empty_text(g_app.current_path);
         else if (g_app.load_state == LOAD_ERROR)
             raw = g_load_retry_n > 0 ? "Cannot open folder - retrying..."
                                      : "Cannot open folder";
@@ -38778,14 +41610,18 @@ static void render_pane_view(Pane* p, const Layout* win) {
         fit_text(raw, msg, sizeof(msg), L.list.w - SC(56), L.text_h);
         text_px(msg, L.list.x + SC(28), L.list.y + L.list_head_h + SC(8),
                 L.text_h, P->dim);
-    } else if (mode_is_grid()) {
-        if (L.grp_n) ex_draw_groups(&L, in);
-        draw_grid(&L, in);
-    } else if (g_app.view_mode == MODE_TREE) {
-        draw_tree(&L, in);
     } else {
-        if (L.grp_n) ex_draw_groups(&L, in);
-        draw_details(&L, in);
+        g_ren_pane = !swapped;          // only the active pane renames
+        if (mode_is_grid()) {
+            if (L.grp_n) ex_draw_groups(&L, in);
+            draw_grid(&L, in);
+        } else if (g_app.view_mode == MODE_TREE) {
+            draw_tree(&L, in);
+        } else {
+            if (L.grp_n) ex_draw_groups(&L, in);
+            draw_details(&L, in);
+        }
+        g_ren_pane = false;
     }
     if (g_mq_on && p == g_mq_pane) draw_marquee(&L);   // selection box
     renderer_reset_scissor(g_app.renderer);
@@ -39166,7 +42002,6 @@ static bool app_work_busy(void) {
         InterlockedCompareExchange(&g_tc_inflight, 0, 0) > 0)
         return true;                         // icons / thumbnails landing
     if (g_srch_state == SRCH_RUN) return true;               // folder scan
-    if (InterlockedCompareExchange(&g_props_running, 0, 0)) return true;
     if (paste_busy()) return true;                           // copy / move
     if (del_busy()) return true;                             // delete
     if (g_shell_burst > 0) return true;      // catching up on thumbnails
@@ -39186,6 +42021,7 @@ static bool app_anim_busy(void) {
     if (g_sb_drag) return true;
     if (g_side_anim != (g_opt_sidebar ? 1.0f : 0.0f)) return true;   // sliding
     if (g_tip_pending) return true;                                  // tooltip due
+    if (g_it_pending) return true;                                   // info tip due
     return false;
 }
 
@@ -39212,12 +42048,13 @@ static void app_run(bool selftest) {
 #ifdef NOVA_DEMO
     if (!selftest && demo_init()) {
         if (getenv("NOVA_SHOW_WELCOME")) { g_welcome_open = true; g_welcome_step = -1; }
+        if (getenv("NOVA_SHOW_NEWS")) news_open();
         // scripted, invisible recording at a steady 30 frames a second
         LARGE_INTEGER qf, t0, tn;
         QueryPerformanceFrequency(&qf);
         QueryPerformanceCounter(&t0);
         long n = 0;
-        while (g_app.running) {
+        while (g_app.running || (pj_close_veto() && (g_app.running = true))) {
             if (!platform_poll_events()) break;
             if (!demo_tick(platform_get_input())) break;
             handle_input();
@@ -39275,8 +42112,13 @@ static void app_run(bool selftest) {
         ((!g_opt_welcomed && !platform_offscreen_mode()) || getenv("NOVA_SHOW_WELCOME"))) {
         g_welcome_open = true;
         g_welcome_step = -1;              // first: which style?
-    }
-    while (g_app.running) {
+    } else if (!selftest && !g_bench && g_primary && !platform_offscreen_mode() &&
+               strcmp(g_seen_ver, NOVA_VERSION) != 0)
+        news_open();                      // the first start after an update
+    platform_set_close_veto(pj_close_veto);   // closing mid-copy: ask first
+    // A close request while copies run comes back here: the loop goes on
+    // and the "finish in the background?" card asks.
+    while (g_app.running || (pj_close_veto() && (g_app.running = true))) {
         if (!platform_poll_events()) break;
 
         // Close-click guard: after the X is clicked the window stays alive
@@ -39338,7 +42180,7 @@ static void app_run(bool selftest) {
         DWORD now = GetTickCount();
         if (platform_last_activity() > 0 || app_anim_busy()) last_active = now;
         bool hot = selftest || (now - last_active) < HOT_TAIL_MS;
-        bool minimized = platform_window_minimized();
+        bool minimized = platform_window_minimized() || g_bg_hidden;
         int beat = app_beat_ms();
         // Background work: a repaint every work_ms while it lasts, plus
         // one right after any worker's wake-up (the result shows at once).
@@ -39389,6 +42231,8 @@ static void app_shutdown(void) {
     static bool shutting_down = false;
     if (shutting_down) return;
     shutting_down = true;
+    hp_reset();                   // hover card: video + document preview
+    pj_shutdown();                // pastes stop, red stand-ins go
 
     // Stop any folder scan and release the listing a finished search was
     // hiding - the results themselves ride along in the pane arrays below.

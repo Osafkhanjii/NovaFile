@@ -275,34 +275,143 @@ static IDropSourceVtbl g_ds_vtbl = {ds_qi, ds_addref, ds_release, ds_continue,
 // thread.  It needs no context menu, so no shell extension is loaded:
 // the dialog shows at once.  Looked up at run time - old import
 // libraries do not list it.
-bool shell_properties(void* hwnd, char** paths, int n) {
-    (void)hwnd;
-    if (!paths || n <= 0) return false;
-    if (n > 512) n = 512;
+static bool props_of_pidl(HWND hwnd, PCIDLIST_ABSOLUTE pidl) {
+    SHELLEXECUTEINFOW sei;                    // the item's own "Properties" verb
+    memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
+    sei.hwnd = hwnd;
+    sei.lpVerb = L"properties";
+    sei.lpIDList = (void*)pidl;
+    sei.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&sei) != 0;
+}
+// Several items, from one folder or (search results) from many.
+static bool props_of_many(PIDLIST_ABSOLUTE* abs, int n) {
     typedef HRESULT (WINAPI *MultiProps)(IDataObject*, DWORD);
-    MultiProps fn = (MultiProps)(void*)GetProcAddress(
-        GetModuleHandleA("shell32.dll"), "SHMultiFileProperties");
-    if (!fn) return false;
-    PIDLIST_ABSOLUTE* abs = (PIDLIST_ABSOLUTE*)calloc((size_t)n, sizeof *abs);
-    PCUITEMID_CHILD* kids = (PCUITEMID_CHILD*)calloc((size_t)n, sizeof *kids);
+    typedef HRESULT (WINAPI *ArrayOf)(UINT, PCIDLIST_ABSOLUTE*, IShellItemArray**);
+    static const GUID bhid_data = {0xB8C0BD9F, 0xED24, 0x455C,
+                                   {0x83, 0xE6, 0xD5, 0x39, 0x0C, 0x4F, 0xE8, 0xC4}};
+    HMODULE sh = GetModuleHandleA("shell32.dll");
+    MultiProps fn = (MultiProps)(void*)GetProcAddress(sh, "SHMultiFileProperties");
+    ArrayOf mk = (ArrayOf)(void*)GetProcAddress(sh, "SHCreateShellItemArrayFromIDLists");
+    IShellItemArray* arr = NULL;
+    IDataObject* data = NULL;
     bool ok = false;
-    if (abs && kids) {
-        IShellFolder* parent = items_of(paths, n, abs, kids);
-        if (parent) {
-            IDataObject* data = NULL;
-            if (SUCCEEDED(IShellFolder_GetUIObjectOf(parent, (HWND)hwnd,
-                                                     (UINT)n, kids,
-                                                     &IID_IDataObject, NULL,
-                                                     (void**)&data)) && data) {
-                ok = SUCCEEDED(fn(data, 0));
-                IDataObject_Release(data);
-            }
-            IShellFolder_Release(parent);
-        }
-        free_pidls(abs, n);
+    if (!fn || !mk || FAILED(mk((UINT)n, (PCIDLIST_ABSOLUTE*)abs, &arr)) || !arr) return false;
+    if (SUCCEEDED(IShellItemArray_BindToHandler(arr, NULL, &bhid_data, &IID_IDataObject,
+                                                (void**)&data)) && data) {
+        ok = SUCCEEDED(fn(data, 0));
+        IDataObject_Release(data);
     }
+    IShellItemArray_Release(arr);
+    return ok;
+}
+bool shell_properties(void* hwnd, char** paths, int n) {
+    if (!paths || n <= 0) return false;
+    if (n > 20000) n = 20000;
+    PIDLIST_ABSOLUTE* abs = (PIDLIST_ABSOLUTE*)calloc((size_t)n, sizeof *abs);
+    if (!abs) return false;
+    int k = 0;
+    for (int i = 0; i < n; i++)
+        if ((abs[k] = pidl_of(paths[i]))) k++;
+    bool ok = false;
+    if (k == 1) ok = props_of_pidl((HWND)hwnd, abs[0]);
+    else if (k > 1) {
+        ok = props_of_many(abs, k);
+        if (!ok)                              // drives: one window each
+            for (int i = 0; i < k && i < 8; i++) ok |= props_of_pidl((HWND)hwnd, abs[i]);
+    }
+    free_pidls(abs, k);
     free(abs);
-    free(kids);
+    return ok;
+}
+
+// One item of the Recycle Bin, named by its "$R" file.  Windows' window for
+// it (where it was, when it was deleted) belongs to the bin's own item, not
+// to the hidden file.
+static bool bin_props(const char* path) {
+    PIDLIST_ABSOLUTE bin = pidl_of("::{645FF040-5081-101B-9F08-00AA002F954E}");
+    IShellFolder *desk = NULL, *f = NULL;
+    IEnumIDList* en = NULL;
+    bool ok = false;
+    if (!bin) return false;
+    PITEMID_CHILD item = NULL;
+    if (SUCCEEDED(SHGetDesktopFolder(&desk)) && desk) {
+        if (SUCCEEDED(IShellFolder_BindToObject(desk, bin, NULL, &IID_IShellFolder,
+                                                (void**)&f)) && f &&
+            IShellFolder_EnumObjects(f, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS |
+                                     SHCONTF_INCLUDEHIDDEN, &en) == S_OK && en) {
+            PITEMID_CHILD kid = NULL;
+            while (!item && IEnumIDList_Next(en, 1, &kid, NULL) == S_OK) {
+                STRRET sr;
+                char nm[2048] = "";
+                if (SUCCEEDED(IShellFolder_GetDisplayNameOf(f, kid, SHGDN_FORPARSING, &sr)) &&
+                    sr.uType == STRRET_WSTR && sr.pOleStr) {
+                    WideCharToMultiByte(CP_ACP, 0, sr.pOleStr, -1, nm, sizeof nm, NULL, NULL);
+                    CoTaskMemFree(sr.pOleStr);
+                }
+                if (_stricmp(nm, path) == 0) item = kid;
+                else CoTaskMemFree(kid);
+            }
+            IEnumIDList_Release(en);
+        }
+        IContextMenu* cm = NULL;
+        if (item && SUCCEEDED(IShellFolder_GetUIObjectOf(f, NULL, 1,
+                                                      (PCUITEMID_CHILD_ARRAY)&item,
+                                                      &IID_IContextMenu, NULL, (void**)&cm)) && cm) {
+            HMENU m = CreatePopupMenu();
+            CMINVOKECOMMANDINFO ici;
+            memset(&ici, 0, sizeof ici);
+            ici.cbSize = sizeof ici;
+            ici.lpVerb = "properties";
+            ici.nShow = SW_SHOWNORMAL;
+            IContextMenu_QueryContextMenu(cm, m, 0, SHM_FIRST, SHM_LAST, CMF_NORMAL);
+            ok = SUCCEEDED(IContextMenu_InvokeCommand(cm, &ici));
+            DestroyMenu(m);
+            IContextMenu_Release(cm);
+        }
+        CoTaskMemFree(item);
+        if (f) IShellFolder_Release(f);
+        IShellFolder_Release(desk);
+    }
+    CoTaskMemFree(bin);
+    return ok;
+}
+
+// Windows keeps the caller inside that window until it is closed, so it gets
+// a thread of its own and NovaFile stays free.
+static BOOL CALLBACK any_win(HWND h, LPARAM l) {
+    if (IsWindowVisible(h)) *(bool*)l = true;
+    return TRUE;
+}
+static DWORD WINAPI bin_props_thread(void* arg) {
+    char* path = (char*)arg;
+    if (SUCCEEDED(OleInitialize(NULL))) {
+        if (!bin_props(path)) MessageBeep(MB_ICONWARNING);
+        for (bool open = true; open;) {      // a window that did come back early
+            MSG m;
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            open = false;
+            EnumThreadWindows(GetCurrentThreadId(), any_win, (LPARAM)&open);
+            if (open) MsgWaitForMultipleObjects(0, NULL, FALSE, 200, QS_ALLINPUT);
+        }
+        OleUninitialize();
+    }
+    free(path);
+    return 0;
+}
+bool shell_bin_properties(char** paths, int n) {
+    bool ok = false;                         // Windows opens nothing for several
+    for (int i = 0; paths && i < n && i < 8; i++) {        // at once: one each
+        char* p = _strdup(paths[i]);
+        HANDLE t = p ? CreateThread(NULL, 0, bin_props_thread, p, 0, NULL) : NULL;
+        if (t) { CloseHandle(t); ok = true; }
+        else free(p);
+    }
     return ok;
 }
 
@@ -1087,4 +1196,578 @@ bool shell_quick_pin(const char* path, bool pin) {
     }
     IShellItem_Release(it);
     return ok;
+}
+
+
+// ---------------------------------------------------------------------
+// Document preview: the file type's IPreviewHandler in a child window
+// ---------------------------------------------------------------------
+// Looked up exactly like Explorer: .ext\shellex\{IPreviewHandler}, then
+// the ProgID's, then SystemFileAssociations.  The handler is started out
+// of process first (prevhost.exe, as Explorer does), so a crashing
+// third-party handler can never take NovaFile down; in process only if
+// it has no surrogate.
+static const IID kIID_PreviewHandler =
+    {0x8895b1c6, 0xb41f, 0x4c1c, {0xa5, 0x62, 0x0d, 0x56, 0x42, 0x50, 0x83, 0x6f}};
+static const IID kIID_InitFile =
+    {0xb7d14566, 0x0509, 0x4cce, {0xa7, 0x1f, 0x0a, 0x55, 0x42, 0x33, 0xbd, 0x9b}};
+static const IID kIID_InitStream =
+    {0xb824b49d, 0x22ac, 0x4161, {0xac, 0x8a, 0x99, 0x16, 0xe8, 0xfa, 0x3f, 0x7f}};
+static const IID kIID_InitItem =
+    {0x7f73be3f, 0xfb79, 0x493c, {0xa6, 0xc7, 0x7e, 0xe1, 0x4e, 0x24, 0x58, 0x41}};
+static const IID kIID_ShellItem =
+    {0x43826d1e, 0xe718, 0x42ee, {0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}};
+#define PV_KEY L"\\shellex\\{8895b1c6-b41f-4c1c-a562-0d564250836f}"
+
+static bool pv_reg_str(const wchar_t* sub, wchar_t* out, DWORD cap_bytes) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, sub, 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return false;
+    DWORD type = 0, n = cap_bytes - sizeof(wchar_t);
+    LONG r = RegQueryValueExW(k, NULL, NULL, &type, (BYTE*)out, &n);
+    RegCloseKey(k);
+    if (r != ERROR_SUCCESS || type != REG_SZ) return false;
+    out[n / sizeof(wchar_t)] = 0;
+    return out[0] != 0;
+}
+
+static bool pv_clsid(const char* path, CLSID* out) {
+    const char* dot = path ? strrchr(path, '.') : NULL;
+    if (!dot || strchr(dot, '\\') || strlen(dot) > 16) return false;
+    wchar_t ext[24], key[160], val[96];
+    if (!to_wide(dot, ext, 24)) return false;
+    _snwprintf(key, 160, L"%s" PV_KEY, ext);
+    bool got = pv_reg_str(key, val, sizeof(val));
+    if (!got && pv_reg_str(ext, val, sizeof(val)) && wcslen(val) < 100) {
+        _snwprintf(key, 160, L"%s" PV_KEY, val);          // the ProgID's
+        got = pv_reg_str(key, val, sizeof(val));
+    }
+    if (!got) {
+        _snwprintf(key, 160, L"SystemFileAssociations\\%s" PV_KEY, ext);
+        got = pv_reg_str(key, val, sizeof(val));
+    }
+    return got && SUCCEEDED(CLSIDFromString(val, out));
+}
+
+bool shell_preview_has(const char* path) {
+    CLSID c;
+    return pv_clsid(path, &c);
+}
+
+static bool pv_init(IPreviewHandler* ph, const wchar_t* wp) {
+    // Give it the file: by path, else as a stream, else as a shell item.
+    bool init = false;
+    IUnknown* in = NULL;
+    if (SUCCEEDED(IPreviewHandler_QueryInterface(ph, &kIID_InitFile, (void**)&in))) {
+        init = SUCCEEDED(((IInitializeWithFile*)in)->lpVtbl->Initialize(
+            (IInitializeWithFile*)in, wp, STGM_READ));
+        in->lpVtbl->Release(in);
+    }
+    if (!init &&
+        SUCCEEDED(IPreviewHandler_QueryInterface(ph, &kIID_InitStream, (void**)&in))) {
+        typedef HRESULT (WINAPI* StreamFn)(LPCWSTR, DWORD, DWORD, BOOL,
+                                           IStream*, IStream**);
+        HMODULE sl = LoadLibraryA("shlwapi.dll");
+        StreamFn mk = sl ? (StreamFn)(void*)GetProcAddress(sl, "SHCreateStreamOnFileEx") : NULL;
+        IStream* st = NULL;
+        if (mk && SUCCEEDED(mk(wp, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE,
+                               NULL, &st))) {
+            init = SUCCEEDED(((IInitializeWithStream*)in)->lpVtbl->Initialize(
+                (IInitializeWithStream*)in, st, STGM_READ));
+            st->lpVtbl->Release(st);
+        }
+        in->lpVtbl->Release(in);
+    }
+    if (!init &&
+        SUCCEEDED(IPreviewHandler_QueryInterface(ph, &kIID_InitItem, (void**)&in))) {
+        typedef HRESULT (WINAPI* ItemFn)(PCWSTR, IBindCtx*, REFIID, void**);
+        ItemFn mk = (ItemFn)(void*)GetProcAddress(GetModuleHandleA("shell32.dll"),
+                                                  "SHCreateItemFromParsingName");
+        IShellItem* it = NULL;
+        if (mk && SUCCEEDED(mk(wp, NULL, &kIID_ShellItem, (void**)&it))) {
+            init = SUCCEEDED(((IInitializeWithItem*)in)->lpVtbl->Initialize(
+                (IInitializeWithItem*)in, it, STGM_READ));
+            it->lpVtbl->Release(it);
+        }
+        in->lpVtbl->Release(in);
+    }
+    return init;
+}
+
+// ---------------------------------------------------------------------
+// Document page images: the preview handler renders OFF SCREEN, the
+// first page is captured as a picture
+// ---------------------------------------------------------------------
+// A live handler window is slow to appear (0.5 - 1 s) and brings the
+// handler's own toolbars, zoom bar and pop-ups, with the page cut off.
+// Instead worker threads each own a hidden window far off every monitor
+// (tall, so a fit-to-width page is fully inside it), render a document
+// there, capture it with PrintWindow and crop the first page out of the
+// handler's frame.  The app keeps the picture (memory + disk), so every
+// later look is instant, and it queues the documents in view ahead of
+// time.  Handlers stay loaded and are re-used (Unload + Initialize, as
+// Explorer does).  The hovered file always goes first: background work
+// in progress is dropped for it and done again later.
+#define DI_W 640                   // capture window (client px)
+#define DI_H 1180
+#define DI_QMAX 32
+#define DI_RMAX 32
+#define DI_WARM 3
+#define DI_WORKERS 1               // handlers share ONE host process: more
+                                   // workers only queue up inside it (measured)
+
+typedef struct {
+    char path[1024];
+    unsigned char* bits;           // result: top-down BGRA (NULL = failed)
+    int w, h;
+    int now;                       // queue: 1 = the hovered file
+} DiItem;
+
+static CRITICAL_SECTION g_di_cs;
+static INIT_ONCE g_di_once = INIT_ONCE_STATIC_INIT;
+static HANDLE g_di_wake = NULL;    // manual-reset: "the queue has work"
+static DiItem g_di_q[DI_QMAX];     // jobs, hovered first
+static int g_di_qn = 0;
+static DiItem g_di_r[DI_RMAX];     // finished, waiting for the app
+static int g_di_rn = 0;
+static char g_di_busy[DI_WORKERS][1024];   // being rendered now
+static void (*g_di_wakefn)(void) = NULL;
+static volatile LONG g_di_quit = 0;    // app exit: release and stop
+static HANDLE g_di_gone = NULL;        // set when the worker let go
+#define DI_IDLE_MS 15000               // idle this long: handlers released
+
+static bool di_white(const unsigned char* p) {     // page paper, not the desk
+    return p[0] >= 248 && p[1] >= 248 && p[2] >= 248;
+}
+
+// Find the FIRST PAGE in the capture.
+//  1) columns: the page is the widest band of columns that are white in
+//     at least a quarter of all rows (pictures, tables and dark headings
+//     inside the page leave that easily; the grey desk has none);
+//  2) rows: a page row has white paper in its left AND right margin, so
+//     a dark banner or a photo in the middle never cuts the page; the
+//     longest run of such rows is the page (a white toolbar is short and
+//     cut off from it by the desk);
+//  3) a run longer than one A4 page (a handler that shows the text as one
+//     endless sheet) keeps one page.
+static bool di_page_rect(const unsigned char* px, int W, int H, RECT* r) {
+    int bl = -1, br = -2, run0 = -1;
+    for (int x = 0; x <= W; x++) {
+        bool on = false;
+        if (x < W) {
+            int n = 0;
+            for (int y = 0; y < H; y += 2) n += di_white(px + ((size_t)y * W + x) * 4);
+            on = n * 2 * 4 >= H;
+        }
+        if (on && run0 < 0) run0 = x;
+        if (!on && run0 >= 0) {
+            if (x - 1 - run0 > br - bl) { bl = run0; br = x - 1; }
+            run0 = -1;
+        }
+    }
+    if (br - bl < 60) return false;
+    int pw = br - bl + 1;
+    int m = pw / 40 + 2;                   // sample just inside each margin
+    int top = -1, bot = -2;
+    run0 = -1;
+    for (int y = 0; y <= H; y++) {
+        bool on = false;
+        if (y < H) {
+            const unsigned char* row = px + (size_t)y * W * 4;
+            int okl = 0, okr = 0;
+            for (int k = 0; k < 3; k++) {
+                okl += di_white(row + (bl + m + k * 2) * 4);
+                okr += di_white(row + (br - m - k * 2) * 4);
+            }
+            on = okl >= 2 && okr >= 2;
+        }
+        if (on && run0 < 0) run0 = y;
+        if (!on && run0 >= 0) {
+            if (y - 1 - run0 > bot - top) { top = run0; bot = y - 1; }
+            run0 = -1;
+        }
+    }
+    if (bot - top < 60) return false;
+    // trim edge columns that are not clean paper (a scroll bar, a shadow)
+    for (int k = 0; k < 16 && br - bl > 60; k++) {
+        int nl = 0, nr = 0, c = 0;
+        for (int y = top; y <= bot; y += 2, c++) {
+            nl += di_white(px + ((size_t)y * W + bl) * 4);
+            nr += di_white(px + ((size_t)y * W + br) * 4);
+        }
+        bool cl = nl * 100 >= c * 99, cr = nr * 100 >= c * 99;
+        if (cl && cr) break;
+        if (!cl) bl++;
+        if (!cr) br--;
+    }
+    pw = br - bl + 1;
+    if (bot - top + 1 > pw * 1414 / 1000) bot = top + pw * 1414 / 1000 - 1;
+    r->left = bl; r->top = top; r->right = br + 1; r->bottom = bot + 1;
+    return true;
+}
+
+// The page has something on it (text, a picture): not just blank white.
+static bool di_has_ink(const unsigned char* px, int W, const RECT* r) {
+    int ink = 0;
+    for (int y = r->top; y < r->bottom; y += 3) {
+        const unsigned char* row = px + (size_t)y * W * 4;
+        for (int x = r->left; x < r->right; x += 3)
+            if (row[x * 4] < 200 || row[x * 4 + 1] < 200 || row[x * 4 + 2] < 200)
+                if (++ink > 12) return true;
+    }
+    return false;
+}
+
+static void di_pump(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static LRESULT CALLBACK di_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(GRAY_BRUSH));
+        EndPaint(h, &ps);
+        return 0;
+    }
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    return DefWindowProcW(h, m, w, l);
+}
+
+typedef struct { CLSID clsid; IPreviewHandler* ph; DWORD used; } DiWarm;
+
+// Drop the job being rendered?  Yes when a hovered file waits: the
+// mouse moved on, or it is background work (asked again later).
+static bool di_should_abort(int me) {
+    bool a;
+    EnterCriticalSection(&g_di_cs);
+    (void)me;
+    a = g_di_quit != 0;                // closing: drop it
+    for (int i = 0; i < g_di_qn && !a; i++) a = g_di_q[i].now != 0;
+    LeaveCriticalSection(&g_di_cs);
+    return a;
+}
+
+static DWORD WINAPI di_thread(LPVOID arg) {
+    int me = (int)(INT_PTR)arg;
+    OleInitialize(NULL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = di_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"NovaDocPage";
+    RegisterClassW(&wc);                   // (the 2nd / 3rd call just fails)
+    // far beyond every monitor, never activated, not on the taskbar
+    RECT wr = {0, 0, DI_W, DI_H};
+    AdjustWindowRectEx(&wr, WS_POPUP, FALSE, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+    HWND top = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
+                               L"", WS_POPUP, -32000, -32000, wr.right - wr.left,
+                               wr.bottom - wr.top, NULL, NULL, wc.hInstance, NULL);
+    HWND host = top ? CreateWindowExW(WS_EX_NOPARENTNOTIFY, L"STATIC", NULL,
+                                      WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                                      0, 0, DI_W, DI_H, top, NULL, wc.hInstance, NULL)
+                    : NULL;
+    if (top) ShowWindow(top, SW_SHOWNOACTIVATE);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = DI_W;
+    bi.bmiHeader.biHeight = -DI_H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC sdc = GetDC(NULL);
+    HDC mdc = CreateCompatibleDC(sdc);
+    void* cap = NULL;
+    HBITMAP dib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &cap, NULL, 0);
+    ReleaseDC(NULL, sdc);
+    if (dib) SelectObject(mdc, dib);
+    unsigned char* prev = (unsigned char*)malloc((size_t)DI_W * DI_H * 4);
+    DiWarm warm[DI_WARM];
+    memset(warm, 0, sizeof warm);
+    IPreviewHandler* loaded = NULL;    // has a file right now
+
+    for (;;) {
+        DiItem job;
+        bool got = false;
+        EnterCriticalSection(&g_di_cs);
+        if (g_di_quit) g_di_qn = 0;        // closing: no more work
+        // the hovered file first, then the background jobs in order
+        int at = g_di_qn > 0 ? 0 : -1;
+        for (int i = 0; i < g_di_qn; i++)
+            if (g_di_q[i].now) { at = i; break; }
+        if (at >= 0) {
+            job = g_di_q[at];
+            memmove(g_di_q + at, g_di_q + at + 1,
+                    (size_t)(g_di_qn - at - 1) * sizeof(DiItem));
+            g_di_qn--;
+            snprintf(g_di_busy[me], sizeof g_di_busy[me], "%s", job.path);
+            got = true;
+        } else {
+            ResetEvent(g_di_wake);
+        }
+        LeaveCriticalSection(&g_di_cs);
+        if (!got) {
+            if (loaded) {                  // idle: let go of the file
+                IPreviewHandler_Unload(loaded);
+                loaded = NULL;
+            }
+            // Idle a while (or the app is closing): release the handlers
+            // too.  A handler lives in ANOTHER program (prevhost / WPS /
+            // Office, often 300-500 MB) that stays running as long as we
+            // hold it - even after NovaFile itself is gone.
+            for (int i = 0; i < DI_WARM; i++)
+                if (warm[i].ph && (g_di_quit ||
+                                   GetTickCount() - warm[i].used > DI_IDLE_MS)) {
+                    IPreviewHandler_Release(warm[i].ph);
+                    warm[i].ph = NULL;
+                }
+            if (g_di_quit) break;
+            MsgWaitForMultipleObjects(1, &g_di_wake, FALSE, 1000, QS_ALLINPUT);
+            di_pump();
+            continue;
+        }
+        job.bits = NULL;
+        job.w = job.h = 0;
+        bool aborted = false;              // not drawn, not failed either
+        CLSID clsid;
+        wchar_t wp[1024];
+        IPreviewHandler* ph = NULL;
+        if (host && dib && prev && pv_clsid(job.path, &clsid) &&
+            to_wide(job.path, wp, 1024)) {
+            int k = -1, old = 0;
+            for (int i = 0; i < DI_WARM; i++) {
+                if (warm[i].ph && IsEqualCLSID(&warm[i].clsid, &clsid)) k = i;
+                if (warm[i].used < warm[old].used) old = i;
+            }
+            if (k < 0) {                   // start it (once per type)
+                if (warm[old].ph) {
+                    if (loaded == warm[old].ph) {
+                        IPreviewHandler_Unload(loaded);
+                        loaded = NULL;
+                    }
+                    IPreviewHandler_Release(warm[old].ph);
+                    warm[old].ph = NULL;
+                }
+                if (SUCCEEDED(CoCreateInstance(&clsid, NULL, CLSCTX_LOCAL_SERVER,
+                                               &kIID_PreviewHandler, (void**)&ph)) ||
+                    SUCCEEDED(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER,
+                                               &kIID_PreviewHandler, (void**)&ph))) {
+                    warm[old].clsid = clsid;
+                    warm[old].ph = ph;
+                    k = old;
+                }
+            }
+            if (k >= 0) {
+                ph = warm[k].ph;
+                warm[k].used = GetTickCount();
+                if (loaded) {
+                    IPreviewHandler_Unload(loaded);
+                    loaded = NULL;
+                }
+                bool ok = !di_should_abort(me) && pv_init(ph, wp);
+                if (ok) {
+                    RECT rc = {0, 0, DI_W, DI_H};
+                    IPreviewHandler_SetWindow(ph, host, &rc);
+                    ok = SUCCEEDED(IPreviewHandler_DoPreview(ph));
+                    loaded = ph;
+                }
+                // wait for the page to be drawn and to settle: two
+                // captures in a row with the same page (only the page is
+                // compared - the handler's own pop-ups may still animate)
+                DWORD t0 = GetTickCount();
+                RECT pr, last;
+                memset(&pr, 0, sizeof pr);
+                memset(&last, 0, sizeof last);
+                bool have = false;
+                while (ok && GetTickCount() - t0 < 6000) {
+                    di_pump();
+                    Sleep(10);
+                    di_pump();
+                    if (!PrintWindow(top, mdc, 2 /* PW_RENDERFULLCONTENT */)) break;
+                    GdiFlush();
+                    RECT r;
+                    bool page = di_page_rect((unsigned char*)cap, DI_W, DI_H, &r) &&
+                                di_has_ink((unsigned char*)cap, DI_W, &r);
+                    bool same = page && EqualRect(&r, &last);
+                    for (int y = r.top; same && y < r.bottom; y++) {
+                        size_t o = ((size_t)y * DI_W + r.left) * 4;
+                        same = memcmp(prev + o, (unsigned char*)cap + o,
+                                      (size_t)(r.right - r.left) * 4) == 0;
+                    }
+                    memcpy(prev, cap, (size_t)DI_W * DI_H * 4);
+                    last = page ? r : (RECT){0, 0, 0, 0};
+                    if (same) { pr = r; have = true; break; }
+                    if (di_should_abort(me)) { aborted = true; break; }
+                }
+                if (ok && !have && !aborted) aborted = di_should_abort(me);
+                if (have) {
+                    int cw = pr.right - pr.left, ch = pr.bottom - pr.top;
+                    unsigned char* out = (unsigned char*)malloc((size_t)cw * ch * 4);
+                    if (out) {
+                        for (int y = 0; y < ch; y++)
+                            memcpy(out + (size_t)y * cw * 4,
+                                   (unsigned char*)cap + ((size_t)(pr.top + y) * DI_W + pr.left) * 4,
+                                   (size_t)cw * 4);
+                        for (size_t i = 0; i < (size_t)cw * ch; i++) out[i * 4 + 3] = 255;
+                        job.bits = out;
+                        job.w = cw;
+                        job.h = ch;
+                    }
+                }
+            }
+        }
+        EnterCriticalSection(&g_di_cs);
+        g_di_busy[me][0] = '\0';
+        if (aborted && g_di_qn < DI_QMAX) {   // later, behind the rest
+            job.now = 0;
+            g_di_q[g_di_qn++] = job;
+        } else if (!aborted) {
+            if (g_di_rn == DI_RMAX) {      // the app is not collecting
+                free(g_di_r[0].bits);
+                memmove(g_di_r, g_di_r + 1, (DI_RMAX - 1) * sizeof(DiItem));
+                g_di_rn--;
+            }
+            g_di_r[g_di_rn++] = job;
+        }
+        SetEvent(g_di_wake);               // a waiting job may be ours now
+        LeaveCriticalSection(&g_di_cs);
+        if (!aborted && g_di_wakefn) g_di_wakefn();
+    }
+    if (top) DestroyWindow(top);
+    OleUninitialize();
+    SetEvent(g_di_gone);
+    return 0;
+}
+
+static BOOL CALLBACK di_init(PINIT_ONCE o, PVOID a, PVOID* c) {
+    (void)o; (void)a; (void)c;
+    InitializeCriticalSection(&g_di_cs);
+    g_di_wake = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_di_gone = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; g_di_wake && i < DI_WORKERS; i++) {
+        HANDLE th = CreateThread(NULL, 0, di_thread, (LPVOID)(INT_PTR)i, 0, NULL);
+        if (th) CloseHandle(th);
+    }
+    return TRUE;
+}
+
+bool shell_docimg_request(const char* path, bool now, void (*wake)(void)) {
+    CLSID c;
+    if (!path || !path[0] || strlen(path) >= 1024 || !pv_clsid(path, &c))
+        return false;
+    InitOnceExecuteOnce(&g_di_once, di_init, NULL, NULL);
+    if (!g_di_wake) return false;
+    g_di_wakefn = wake;
+    EnterCriticalSection(&g_di_cs);
+    bool dup = false;
+    for (int i = 0; i < DI_WORKERS && !dup; i++)
+        dup = _stricmp(g_di_busy[i], path) == 0;
+    for (int i = 0; i < g_di_rn && !dup; i++)
+        dup = _stricmp(g_di_r[i].path, path) == 0;
+    int at = -1;
+    for (int i = 0; i < g_di_qn; i++)
+        if (_stricmp(g_di_q[i].path, path) == 0) at = i;
+    if (!dup && !(at == 0 && (g_di_q[0].now || !now))) {
+        DiItem it;
+        memset(&it, 0, sizeof it);
+        snprintf(it.path, sizeof it.path, "%s", path);
+        it.now = now ? 1 : 0;
+        if (now) {
+            // the hovered file goes first; an older hovered request is
+            // stale now (the mouse moved on): it becomes background work
+            for (int i = 0; i < g_di_qn; i++) g_di_q[i].now = 0;
+            if (at >= 0) {
+                memmove(g_di_q + 1, g_di_q, (size_t)at * sizeof(DiItem));
+            } else {
+                if (g_di_qn == DI_QMAX) g_di_qn--;
+                memmove(g_di_q + 1, g_di_q, (size_t)g_di_qn * sizeof(DiItem));
+                g_di_qn++;
+            }
+            g_di_q[0] = it;
+        } else if (at < 0 && g_di_qn < DI_QMAX) {
+            g_di_q[g_di_qn++] = it;
+        }
+        SetEvent(g_di_wake);
+    }
+    LeaveCriticalSection(&g_di_cs);
+    return true;
+}
+
+bool shell_docimg_take(char* path, int cap, unsigned char** bits, int* w,
+                       int* h) {
+    if (!g_di_wake) return false;
+    bool got = false;
+    EnterCriticalSection(&g_di_cs);
+    if (g_di_rn > 0) {
+        snprintf(path, (size_t)cap, "%s", g_di_r[0].path);
+        *bits = g_di_r[0].bits;
+        *w = g_di_r[0].w;
+        *h = g_di_r[0].h;
+        memmove(g_di_r, g_di_r + 1, (size_t)(g_di_rn - 1) * sizeof(DiItem));
+        g_di_rn--;
+        got = true;
+    }
+    LeaveCriticalSection(&g_di_cs);
+    return got;
+}
+
+void shell_docimg_drop_queue(void) {
+    if (!g_di_wake) return;
+    EnterCriticalSection(&g_di_cs);
+    g_di_qn = 0;
+    LeaveCriticalSection(&g_di_cs);
+}
+
+// App exit: the worker releases every handler so their programs can quit
+// with us (a render in progress may take its time: wait at most 0.5 s).
+void shell_docimg_shutdown(void) {
+    if (!g_di_wake || !g_di_gone) return;
+    shell_docimg_drop_queue();
+    InterlockedExchange(&g_di_quit, 1);
+    SetEvent(g_di_wake);
+    WaitForSingleObject(g_di_gone, 500);
+}
+
+// ---------------------------------------------------------------------
+// The computers Windows finds on the network ("\\NAME").  Slow (seconds):
+// call it on a worker thread with COM ready.
+// ---------------------------------------------------------------------
+int shell_net_computers(char (*out)[300], int max) {
+    PIDLIST_ABSOLUTE net = NULL;
+    IShellFolder* desk = NULL;
+    IShellFolder* f = NULL;
+    IEnumIDList* en = NULL;
+    int n = 0;
+    if (FAILED(SHParseDisplayName(L"::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", NULL,
+                                  &net, 0, NULL)) || !net) return 0;
+    if (SUCCEEDED(SHGetDesktopFolder(&desk))) {
+        if (SUCCEEDED(IShellFolder_BindToObject(desk, net, NULL, &IID_IShellFolder,
+                                                (void**)&f)) &&
+            IShellFolder_EnumObjects(f, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS,
+                                     &en) == S_OK && en) {
+            PITEMID_CHILD kid = NULL;
+            while (n < max && IEnumIDList_Next(en, 1, &kid, NULL) == S_OK) {
+                STRRET sr;
+                wchar_t* w = NULL;
+                if (SUCCEEDED(IShellFolder_GetDisplayNameOf(f, kid, SHGDN_FORPARSING, &sr)) &&
+                    sr.uType == STRRET_WSTR && (w = sr.pOleStr)) {
+                    if (w[0] == L'\\' && w[1] == L'\\' &&
+                        WideCharToMultiByte(CP_ACP, 0, w, -1, out[n], 300, NULL, NULL) > 0)
+                        n++;
+                    CoTaskMemFree(w);
+                }
+                CoTaskMemFree(kid);
+            }
+            IEnumIDList_Release(en);
+        }
+        if (f) IShellFolder_Release(f);
+        IShellFolder_Release(desk);
+    }
+    CoTaskMemFree(net);
+    return n;
 }

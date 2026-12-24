@@ -90,6 +90,10 @@ bool renderer_is_painting(void);
 void* renderer_last_frame(int* w, int* h);
 bool renderer_blit_last(void* hdc);             // WM_PRINT support       // HBITMAP of the last frame (test seam)
 void* renderer_paint_dc(RendererContext* ctx);   // current draw DC, NULL outside paint
+void* renderer_draw_dc(RendererContext* ctx);   // draws only, clip untouched
+// Blend a premultiplied 32-bit BGRA picture 1:1 at (dx, dy) straight into
+// the frame (no GDI call); false = not possible now, use AlphaBlend.
+bool renderer_blend_bgra(const void* bits, int w, int h, int stride, int dx, int dy);
 
 void renderer_clear(RendererContext* ctx);
 void renderer_present(RendererContext* ctx);

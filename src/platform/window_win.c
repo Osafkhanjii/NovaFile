@@ -211,6 +211,8 @@ DirEntry* get_directory_entries_impl(const char* path, size_t* count);
 char* read_file_impl(const char* path, size_t* size);
 uint64_t get_file_size_impl(const char* path);
 
+static bool (*g_close_veto)(void) = NULL;
+void platform_set_close_veto(bool (*fn)(void)) { g_close_veto = fn; }
 static LRESULT CALLBACK fp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_ERASEBKGND:
@@ -430,6 +432,10 @@ static LRESULT CALLBACK fp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_SYSCHAR:
         return 0;
+
+    case WM_CLOSE:
+        if (g_close_veto && g_close_veto()) return 0;   // the app asks first
+        return DefWindowProcW(hwnd, msg, wp, lp);
 
     case WM_DESTROY:
         g_quit_requested = true;
@@ -906,22 +912,54 @@ DirEntry* get_directory_entries_impl(const char* path, size_t* count) {
     // file system for big batches - the same flags Explorer uses; on a
     // 20,000-item folder the listing is noticeably faster.  Win7+ (older
     // systems reject the flags: fall back to the classic call).
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileExA(search, FindExInfoBasic, &fd,
-                                FindExSearchNameMatch, NULL,
-                                2 /* FIND_FIRST_EX_LARGE_FETCH */);
-    if (h == INVALID_HANDLE_VALUE &&
-        GetLastError() == ERROR_INVALID_PARAMETER)
-        h = FindFirstFileA(search, &fd);
+    // The W calls: the A ones end the listing at the first name that is over
+    // 260 bytes in UTF-8 (a long Urdu or Chinese name), and convert slowly.
+    WCHAR wide[2048];
+    WIN32_FIND_DATAW fd;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (MultiByteToWideChar(CP_ACP, 0, search, -1, wide, 2048) > 0) {
+        h = FindFirstFileExW(wide, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                             NULL, 2 /* FIND_FIRST_EX_LARGE_FETCH */);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER)
+            h = FindFirstFileW(wide, &fd);
+    }
     if (h == INVALID_HANDLE_VALUE) return NULL;
 
-    size_t cap = 256;
-    DirEntry* entries = (DirEntry*)mem_zero(cap * sizeof(DirEntry));
-    if (!entries) {
-        FindClose(h);
-        return NULL;
+    // The names are gathered in one small block first (a DirEntry is ~1.3 KB,
+    // mostly empty name / path room), then the list is made in its exact size:
+    // it never has to grow, which copied and touched all of it again.
+    typedef struct { uint64_t size, modified; uint32_t attr; uint16_t len; } Rec;
+    size_t cap = 16384, used = 0, ec = 0;
+    char* blk = (char*)malloc(cap);
+    while (blk) {
+        const WCHAR* w = fd.cFileName;
+        if (!(w[0] == '.' && (!w[1] || (w[1] == '.' && !w[2])))) {
+            if (used + sizeof(Rec) + 800 > cap) {
+                char* g = (char*)realloc(blk, cap * 2);
+                if (!g) break;
+                blk = g;
+                cap *= 2;
+            }
+            Rec r = {((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow,
+                     ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) |
+                         fd.ftLastWriteTime.dwLowDateTime,
+                     fd.dwFileAttributes, 0};
+            char* nm = blk + used + sizeof r;
+            int n = 0;
+            while (w[n] && w[n] < 128) { nm[n] = (char)w[n]; n++; }
+            if (w[n]) {                       // not plain English letters
+                n = WideCharToMultiByte(CP_ACP, 0, w, -1, nm, 790, NULL, NULL) - 1;
+                if (n < 0) n = 0;
+            }
+            r.len = (uint16_t)n;
+            memcpy(blk + used, &r, sizeof r);
+            if (n > 0) { used += sizeof r + (size_t)n; ec++; }
+        }
+        if (!FindNextFileW(h, &fd)) break;
     }
-    size_t ec = 0;
+    FindClose(h);
+    DirEntry* entries = blk ? (DirEntry*)malloc((ec ? ec : 1) * sizeof(DirEntry)) : NULL;
+    if (!entries) { free(blk); return NULL; }
 
     // The parent may already end in a separator ("D:\"): adding another one
     // produced "D:\\Cache", and the shell (SHCreateItemFromParsingName /
@@ -930,48 +968,39 @@ DirEntry* get_directory_entries_impl(const char* path, size_t* count) {
     const char* sep = path_sep(path);
     const size_t pl = strlen(path), sl = strlen(sep);
 
-    // Speed (a DirEntry is ~1.3 KB, mostly fixed name/path buffers): only
-    // the bytes a row really uses are written.  The old code zeroed every
-    // new half of the array on growth and strncpy() padded each name
-    // buffer to 256 bytes - for a 20,000-item folder that was a large part
-    // of the listing time.  Every field is still set below (the tails past
-    // each string's NUL are never read).
-    do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
-            continue;
-        if (ec >= cap) {
-            size_t new_cap = cap * 2;
-            DirEntry* grown = (DirEntry*)realloc(entries, new_cap * sizeof(DirEntry));
-            if (!grown) break;
-            entries = grown;
-            cap = new_cap;
+    // Only the bytes a row really uses are written (the tails past each
+    // string's NUL are never read).
+    const char* at = blk;
+    for (size_t i = 0; i < ec; i++) {
+        Rec r;
+        memcpy(&r, at, sizeof r);
+        const char* nm = at + sizeof r;
+        at = nm + r.len;
+        DirEntry* e = &entries[i];
+        size_t nl = r.len, k = nl;
+        if (nl > sizeof(e->name) - 1) {       // never cut inside a letter
+            nl = sizeof(e->name) - 1;
+            while (nl && ((unsigned char)nm[nl] & 0xC0) == 0x80) nl--;
         }
-
-        DirEntry* e = &entries[ec];
-        size_t nl = strlen(fd.cFileName);
-        if (nl > sizeof(e->name) - 1) nl = sizeof(e->name) - 1;
-        memcpy(e->name, fd.cFileName, nl);
+        memcpy(e->name, nm, nl);
         e->name[nl] = '\0';
-
-        if (pl + sl + nl < sizeof(e->path)) {
+        if (pl + sl + k >= sizeof(e->path))
+            k = pl + sl < sizeof(e->path) ? sizeof(e->path) - 1 - pl - sl : 0;
+        e->path[0] = '\0';
+        if (pl + sl < sizeof(e->path)) {
             memcpy(e->path, path, pl);
             memcpy(e->path + pl, sep, sl);
-            memcpy(e->path + pl + sl, e->name, nl + 1);
-        } else {
-            snprintf(e->path, sizeof(e->path), "%s%s%s", path, sep, e->name);
+            memcpy(e->path + pl + sl, nm, k);
+            e->path[pl + sl + k] = '\0';
         }
         e->depth = 0;
         e->icon_idx = e->tbmp_idx = e->ct_tbmp_idx = 0;
-
-        e->size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-        e->is_directory = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        e->attributes = fd.dwFileAttributes;   // HIDDEN / SYSTEM filtering
-        e->modified = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) |
-                      fd.ftLastWriteTime.dwLowDateTime;
-        ec++;
-    } while (FindNextFileA(h, &fd));
-
-    FindClose(h);
+        e->size = r.size;
+        e->is_directory = (r.attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        e->attributes = r.attr;                // HIDDEN / SYSTEM filtering
+        e->modified = r.modified;
+    }
+    free(blk);
     *count = ec;
     return entries;
 }

@@ -98,4 +98,28 @@ int  shmsvc_snapshot(int gen, ShmNode** out, int* n);   // caller frees *out
 void shmsvc_invoke(int gen, unsigned id, int sx, int sy);
 void shmsvc_release(int gen);
 
+// ---- Document preview (the hover card) --------------------------------
+// The file type's registered preview handler - the same one Explorer's
+// preview pane uses (Word / WPS, PDF, Excel, PowerPoint, ...).
+// shell_preview_has: is a handler registered for this file's type?
+bool  shell_preview_has(const char* path);
+
+// Document PAGE IMAGES (the hover card): the same handlers render off
+// screen on one worker thread and the first page comes back as a
+// picture, cropped to the page.  request queues a file (now = the
+// hovered one: first in line); take hands back one finished result at a
+// time - bits: malloc'ed top-down BGRA for the caller to free, NULL when
+// the file could not be drawn.  wake() runs on the worker after each.
+bool shell_docimg_request(const char* path, bool now, void (*wake)(void));
+bool shell_docimg_take(char* path, int cap, unsigned char** bits, int* w,
+                       int* h);
+void shell_docimg_drop_queue(void);        // forget queued (not started) jobs
+void shell_docimg_shutdown(void);          // app exit: let go of the handlers
+
+// Computers Windows finds on the network ("\\NAME").  Slow: worker thread.
+int shell_net_computers(char (*out)[300], int max);
+
+// The same for items of the Recycle Bin (paths: their "$R" files).
+bool shell_bin_properties(char** paths, int n);
+
 #endif

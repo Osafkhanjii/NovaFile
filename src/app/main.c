@@ -25392,20 +25392,17 @@ static void wel_button(const RectI* r, const char* label, bool primary,
 // "What's new": shown once after every update.  EVERY RELEASE: write its
 // changes here, newest and most useful first, in very easy words (docs/RELEASE.md).
 static const struct { unsigned glyph; const char *name, *text; int key; } NEWS[] = {
-    {0xE945, "Faster everywhere", "Big folders and new tabs open about twice as fast. "
-     "Moving through long lists is smoother too.", -1},
-    {0xE8A7, "Open and close tabs", "Press %s to open a new tab and Ctrl+W to close it, just like "
-     "in a web browser.", CMD_NEW_TAB},
-    {0xE890, "See files without opening", "Rest the mouse on the small icon of a picture, video or "
-     "document. A big preview opens next to it.", -1},
-    {0xE8C8, "Watch your copy", "A pasted file fills with green while it copies. Click it to see "
-     "the time left or to stop it.", -1},
-    {0xE765, "New Settings", "Press %s to open it. The Shortcuts page shows a keyboard: click a key "
-     "to see what it does or to change it.", CMD_SET_OPEN},
-    {0xE74D, "Recycle Bin and Network", "Both now open inside NovaFile. To get a deleted file back, "
-     "right-click it and choose Restore.", -1},
-    {0xE840, "Quick access", "Your pinned folders are on the left in both styles. Drag the edge of "
-     "that list to make it wider or smaller.", -1},
+    {0xE895, "Updates by itself", "NovaFile now keeps itself up to date. A new update goes in when you "
+     "close the app. You do not have to click anything.", -1},
+    {0xE945, "Faster right-click", "The right-click menu opens at once, also in the NovaFile style.", -1},
+    {0xE8B9, "Next and previous photo", "Open a photo and use the arrow keys to see the others in the same "
+     "folder. It works for all common photo types.", -1},
+    {0xE890, "Better document preview", "Rest the mouse on the icon of a Word or PDF file: the first "
+     "page now shows whole.", -1},
+    {0xE713, "Preview your way", "Press %s to turn the hover preview off or to choose how long it waits.", CMD_SET_OPEN},
+    {0xE897, "Small help on hover", "Rest the mouse on a button to see what it does and its key.", -1},
+    {0xE840, "Panes stay chosen", "Click a pane to keep it chosen while the mouse moves over the others. "
+     "Click again to let it go.", -1},
 };
 #define NEWS_N (int)(sizeof NEWS / sizeof NEWS[0])
 
@@ -25715,16 +25712,16 @@ static void menu_key_tip(int cmd) {
 
 // ---- "Update available" card -------------------------------------------
 // The updater checks in the background (start + every 30 minutes) and
-// downloads + verifies a newer release by itself.  As soon as one is
-// ready this card appears bottom-right: Update now installs it (the app
-// closes, the installer runs silently and reopens NovaFile), Later hides
-// it until the next start.  Nobody has to visit the website.
+// downloads + verifies a newer release by itself, and it installs when
+// NovaFile is closed (update_on_exit): nobody is asked.  Only with the
+// automatic updates switched OFF this card appears after a manual check:
+// Update now installs at once and reopens NovaFile, Later hides it.
 static bool  g_upd_later = false;
 static RectI g_upd_card, g_upd_now, g_upd_btn_later;
 
 static void draw_update_card(const Layout* L, const InputState* in) {
     g_upd_card = (RectI){0, 0, 0, 0};
-    if (g_upd_later || !update_ready() || g_welcome_open || g_help_open ||
+    if (g_update_quiet || g_upd_later || !update_ready() || g_welcome_open || g_help_open ||
         g_set_open || g_xm_open)
         return;
     int ww = 0, hh = 0;
@@ -40143,6 +40140,9 @@ static void run_selftest(void) {
                   "sha256('')");
         }
 
+        U_EXP(nova_manifest_build("{\"version\":\"1.9.1\", \"build\": 12 }") == 12 &&
+              nova_manifest_build("{\"version\":\"1.9.1\"}") == 0, "build number of the manifest");
+
         // the Settings rows themselves
         U_EXP(g_ents[CMD_UPD_AUTO].var != NULL &&
               g_ents[CMD_UPD_AUTO].dval == true, "auto-update defaults ON");
@@ -42618,6 +42618,7 @@ static void app_run(bool selftest) {
         // Wire the live update texts into their Settings rows and, when
         // enabled, kick a background startup check.  Headless runs
         // (NOVA_OFFSCREEN) and NOVA_UPDATE_DISABLE=1 stay offline.
+        g_update_quiet = g_update_auto;
         update_init();
         g_ents[CMD_UPD_SOURCE].how = update_source_text();
         g_ents[CMD_UPD_STATUS].how = update_status_text();
@@ -42884,6 +42885,7 @@ int main(int argc, char* argv[]) {
 
     app_run(selftest);
     app_shutdown();
+    update_on_exit();                   // a waiting update installs itself
 
     if (g_smoke) {                      // the installer's post-install check:
         printf("SMOKE OK\n");           // it started, painted and closed

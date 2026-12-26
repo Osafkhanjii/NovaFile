@@ -9,8 +9,12 @@
 
 #define NOVA_VERSION_MAJOR 1
 #define NOVA_VERSION_MINOR 9
-#define NOVA_VERSION_PATCH 0
-#define NOVA_VERSION       "1.9.0"
+#define NOVA_VERSION_PATCH 1
+#define NOVA_VERSION       "1.9.1"
+// Counts the packages sent out under ONE version number.  Raise it (and
+// leave the version alone) to update everybody without a new version; it
+// starts at 1 again with the next version.
+#define NOVA_BUILD         1
 
 #define NOVA_PRODUCT    "NovaFile Explorer"
 // Publisher shown in the installer and the VERSIONINFO resource - set this

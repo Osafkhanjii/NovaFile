@@ -30,6 +30,8 @@
 bool update_init(void);                     // read config; no network
 void update_shutdown(void);                 // stop the worker thread
 void update_startup(void);                  // auto-check gate (GUI sessions)
+extern bool g_update_quiet;                 // install on exit, no questions
+void update_on_exit(void);                  // app closed: install a waiting update
 void update_pump(void);                     // per-frame poll + status publish
 
 // ---- actions ----
@@ -53,6 +55,7 @@ bool nova_manifest_parse(const char* json,
                          char* sha, size_t sn, long long* size,
                          char* notes, size_t non, char* minv, size_t mn,
                          char* signer, size_t sgn);
+int  nova_manifest_build(const char* json); // "build": package count, 0 = none
 bool nova_cfg_parse(const char* text, char* url, size_t un, bool* reqsig);
 bool nova_sha256_buf(const void* data, size_t n, char out[65]);
 bool nova_sha256_file(const char* path, char out[65], long long* size);

@@ -77,6 +77,11 @@ inside the install dir, so installs/uninstalls/updates never touch it.
 1. Bump the version in `include/version.h` (three numbers + string).
    Then write what changed in the `NEWS` list in `src/app/main.c`: the app
    shows it once after the update ("What's new").
+   **Same version again:** to send a fix without a new number, leave the
+   version alone, raise `NOVA_BUILD` by one and replace the files of the
+   existing release (installer first, then `latest.json`). Copies from
+   1.9.1 on install it by themselves when NovaFile is closed. (1.9.0 and
+   older only see a higher version and ask first.)
 2. Update your changelog/notes (the generated notes page has a placeholder).
 3. Run:
 

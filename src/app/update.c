@@ -60,6 +60,7 @@ static char g_up_notes[640];                // release-notes URL (optional)
 static char g_up_minv[32];                  // min compatible version
 static char g_up_signer[80];                // signer thumbprint (optional)
 static char g_up_pkg[MAX_PATH];             // verified package path
+bool g_update_quiet = false;                // it installs on exit, unasked
 static long long g_up_size = 0;             // expected bytes (0 = unknown)
 static long long g_up_got = 0;              // downloaded bytes
 static char g_up_cfg_url[640];              // configured manifest URL
@@ -230,6 +231,15 @@ bool nova_cfg_parse(const char* text, char* url, size_t un, bool* reqsig) {
             *reqsig = (strcmp(val, "1") == 0 || strcmp(val, "true") == 0);
     }
     return true;
+}
+
+// The manifest's optional "build": the package count within one version.
+// (1.9.0 and older skip the key.)  0 = not given.
+int nova_manifest_build(const char* json) {
+    const char* p = json ? strstr(json, "\"build\"") : NULL;
+    if (!p) return 0;
+    p = jskip(p + 7);
+    return *p == ':' ? atoi(jskip(p + 1)) : 0;
 }
 
 // ------------------------------------------------------------ versioning
@@ -781,6 +791,7 @@ static void up_work(void) {
                                       sha, sizeof sha, &size, notes,
                                       sizeof notes, minv, sizeof minv,
                                       signer, sizeof signer);
+    int build = nova_manifest_build(body);
     free(body);
     if (!parsed) { up_fail("Update manifest rejected (bad format)."); return; }
     {
@@ -815,7 +826,7 @@ static void up_work(void) {
 
     int cmp = nova_ver_cmp(ver, NOVA_VERSION);
     if (cmp == -2) { up_fail("Server sent an unreadable version."); return; }
-    if (cmp <= 0) {
+    if (cmp < 0 || (cmp == 0 && build <= NOVA_BUILD)) {
         SYSTEMTIME st;
         GetLocalTime(&st);
         InterlockedExchange(&g_up_state, UPS_UPTODATE);
@@ -869,8 +880,8 @@ static void up_work(void) {
             up_fail("cannot create the updates folder; update unavailable.");
             return;
         }
-        snprintf(g_up_pkg, sizeof g_up_pkg, "%s\\NovaFile-Setup-%s.exe",
-                 dir, ver);
+        snprintf(g_up_pkg, sizeof g_up_pkg, "%s\\NovaFile-Setup-%s.b%d.exe",
+                 dir, ver, build);
     }
     char part[MAX_PATH + 8];
     snprintf(part, sizeof part, "%s.part", g_up_pkg);
@@ -948,8 +959,11 @@ verified:
     {
         char s[256];
         snprintf(s, sizeof s,
-                 "Update v%s downloaded and verified - click Update Now "
-                 "to install it.", ver);
+                 g_update_quiet
+                     ? "Update v%s is ready. It installs by itself when you "
+                       "close NovaFile."
+                     : "Update v%s downloaded and verified - click Update Now "
+                       "to install it.", ver);
         up_set_status(s);
     }
     if (g_up_echo) printf("nova-update: ready (v%s)\n", ver);
@@ -986,7 +1000,10 @@ static void up_clean_old_packages(void) {
         bool part = strcmp(ext, ".exe.part") == 0;
         if (!part && strcmp(ext, ".exe") != 0) continue;
         *ext = '\0';
+        char* b = strstr(ver, ".b");             // "1.9.1.b2": build 2
+        if (b) *b = '\0';
         int cmp = nova_ver_cmp(ver, NOVA_VERSION);
+        if (cmp == 0 && b && atoi(b + 2) > NOVA_BUILD) cmp = 1;
         if (cmp == -2) continue;                 // not a version: leave it
         if (cmp > 0) continue;   // a newer update (ready or downloading)
         char f[MAX_PATH * 2];
@@ -1106,6 +1123,40 @@ bool update_ready(void) {
                UPS_READY && g_up_pkg[0];
 }
 
+// Start the verified installer (it needs this program closed).
+static bool up_run(const char* pkg, const char* how) {
+    char cmdline[MAX_PATH + 80];
+    snprintf(cmdline, sizeof cmdline,
+             "\"%s\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART %s", pkg, how);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL,
+                        &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// NovaFile was closed: install a waiting update now, unseen, and do not
+// open it again.  Not while another NovaFile window is open (its file is in
+// use: the next close does it) and not while Windows shuts down.
+void update_on_exit(void) {
+    char have[80];
+    if (!g_update_quiet || !update_ready() || GetSystemMetrics(SM_SHUTTINGDOWN))
+        return;
+    for (HWND w = NULL; (w = FindWindowExW(NULL, w, L"NovaFileWindow", NULL)) != NULL;) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        if (pid != GetCurrentProcessId()) return;
+    }
+    if (nova_sha256_file(g_up_pkg, have, NULL) && _stricmp(have, g_up_sha) == 0)
+        up_run(g_up_pkg, "/NOCLOSEAPPLICATIONS");
+}
+
 bool update_apply(void) {
     char pkg[MAX_PATH];
     EnterCriticalSection(&g_up_cs);
@@ -1134,21 +1185,11 @@ bool update_apply(void) {
         up_set_status("No verified update is downloaded yet.");
         return false;
     }
-    char cmdline[MAX_PATH + 48];
-    snprintf(cmdline, sizeof cmdline,
-             "\"%s\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /UPDATE", pkg);
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof si);
-    si.cb = sizeof si;
-    memset(&pi, 0, sizeof pi);
-    if (!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL,
-                        &si, &pi)) {
+    if (!up_run(pkg, "/UPDATE")) {
         up_set_status("Could not launch the installer.");
         return false;
     }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    g_up_pkg[0] = '\0';                      // done: not again on exit
     up_set_status("Installing update... the app will reopen itself.");
     return true;                             // caller: quit the app now
 }

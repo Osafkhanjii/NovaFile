@@ -67,6 +67,7 @@ $Major = [int](Grab '#define\s+NOVA_VERSION_MAJOR\s+(\d+)')
 $Minor = [int](Grab '#define\s+NOVA_VERSION_MINOR\s+(\d+)')
 $Patch = [int](Grab '#define\s+NOVA_VERSION_PATCH\s+(\d+)')
 $Ver   = Grab '#define\s+NOVA_VERSION\s+"([^"]+)"'
+$Build = [int](Grab '#define\s+NOVA_BUILD\s+(\d+)')
 $Publisher = Grab '#define\s+NOVA_PUBLISHER\s+"([^"]+)"'
 Write-Host "=== NovaFile Explorer release $Ver ($Major.$Minor.$Patch.0) ==="
 
@@ -185,6 +186,7 @@ $Manifest = @"
   "schema": "1",
   "product": "NovaFile",
   "version": "$Ver",
+  "build": $Build,
   "url": "$Url",
   "sha256": "$Hash",
   "size": $Size,

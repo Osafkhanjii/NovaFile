@@ -25,6 +25,13 @@ int shell_background_menu(void* hwnd, const char* folder, int sx, int sy,
 bool shell_menu_handle_msg(unsigned msg, uintptr_t wp, intptr_t lp,
                            intptr_t* result);
 
+// Open a picture / video with the user's default app AND tell that app which
+// folder it came from, in which order (key: 0 name, 1 size, 2 date, 3 type;
+// dirn: +1 / -1), so Next / Previous work there.  False = open it plainly
+// (GetLastError says why).
+bool shell_is_media(const char* path);
+bool shell_open_in_folder(void* hwnd, const wchar_t* file, int key, int dirn);
+
 // The REAL Windows Properties dialog for `n` items of ONE folder (one
 // item, a whole selection with its combined size, a folder or a drive) -
 // the very sheet Explorer's Alt+Enter opens.  False = the shell refused.
@@ -96,7 +103,11 @@ bool shell_quick_pin(const char* path, bool pin);
 int  shmsvc_version(int gen);          // 0 pending, 1 top, 2 complete, -1 failed
 int  shmsvc_snapshot(int gen, ShmNode** out, int* n);   // caller frees *out
 void shmsvc_invoke(int gen, unsigned id, int sx, int sy);
+// The same by the row's name ("Send to\tDocuments"): for a row clicked before
+// this request's own rows are known.
+void shmsvc_invoke_named(int gen, const char* way, int sx, int sy);
 void shmsvc_release(int gen);
+void shmsvc_hurry(bool on);            // off: the menu thread steps back
 
 // ---- Document preview (the hover card) --------------------------------
 // The file type's registered preview handler - the same one Explorer's

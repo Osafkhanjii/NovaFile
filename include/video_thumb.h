@@ -37,6 +37,7 @@ void video_play_stop(VideoPlay* v);
 VideoPlay* video_play_start_held(const char* path, int max_w, int max_h);
 void video_play_go(VideoPlay* v);
 int  video_play_live(void);          // player threads still running
+void video_play_rest(void);          // often: gives memory back once none plays
 void video_play_warm(void);          // set up MF + the GPU in the background
 
 #endif // NOVA_VIDEO_THUMB_H

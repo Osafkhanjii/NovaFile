@@ -21,6 +21,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +72,223 @@ static IShellFolder* items_of(char** paths, int n, PIDLIST_ABSOLUTE* abs,
 static void free_pidls(PIDLIST_ABSOLUTE* abs, int n) {
     for (int i = 0; i < n; i++)
         if (abs[i]) CoTaskMemFree(abs[i]);
+}
+
+// ---------------------------------------------------------------------
+// opening a picture / video WITH its folder
+// ---------------------------------------------------------------------
+// The Photos app shows Next / Previous only when it is told which folder
+// the picture was opened from.  Explorer tells it through the "site" of
+// the launch: Windows asks that site for the folder view, and the view for
+// its folder, order and columns.  A bare ShellExecute has no site, so
+// Photos got ONE picture and nothing to step to.  This is the smallest
+// view that answers those questions; everything else is "not implemented",
+// which Windows accepts.  One block, four interfaces, one count.
+typedef struct { void** v; } SiteItf;
+typedef struct {
+    SiteItf sp, fv, pl, cm;    // IServiceProvider, IFolderView2,
+    LONG ref;                  // IPersistIDList, IColumnManager
+    PIDLIST_ABSOLUTE dir, item;
+    int key, dirn;             // 0 name, 1 size, 2 date, 3 type; +1 / -1
+} OpenSite;
+typedef struct { GUID fmtid; DWORD pid; } SiteKey;
+typedef struct { SiteKey k; int dir; } SiteSort;
+
+static const GUID SITE_SFV  = {0xcde725b0, 0xccc9, 0x4519, {0x91, 0x7e, 0x32, 0x5d, 0x72, 0xfa, 0xb4, 0xce}};
+static const GUID SITE_FV   = {0xcde725b0, 0xccc9, 0x4519, {0x91, 0x7e, 0x32, 0x5d, 0x72, 0xfa, 0xb4, 0xce}};
+static const GUID SITE_FV2  = {0x1af3a467, 0x214f, 0x4298, {0x90, 0x8e, 0x06, 0xb0, 0x3e, 0x0b, 0x39, 0xf9}};
+static const GUID SITE_PIDL = {0x1079acfc, 0x29bd, 0x11d3, {0x8e, 0x0d, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5}};
+static const GUID SITE_COLS = {0xd8ec27bb, 0x3f3b, 0x4042, {0xb1, 0x0a, 0x4a, 0xcf, 0xd9, 0x24, 0xd4, 0x53}};
+static const GUID SITE_SP   = {0x6d5140c1, 0x7436, 0x11ce, {0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa}};
+static const GUID SITE_STG  = {0xb725f130, 0x47ef, 0x101a, {0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac}};
+
+#define SITE_OF(t, m) ((OpenSite*)((char*)(t) - offsetof(OpenSite, m)))
+static ULONG site_add(OpenSite* s) { return (ULONG)InterlockedIncrement(&s->ref); }
+static ULONG site_rel(OpenSite* s) {
+    LONG r = InterlockedDecrement(&s->ref);
+    if (r == 0) { CoTaskMemFree(s->dir); CoTaskMemFree(s->item); free(s); }
+    return (ULONG)r;
+}
+static HRESULT site_give(OpenSite* s, SiteItf* i, void** o) { site_add(s); *o = i; return S_OK; }
+static HRESULT WINAPI site_none(void* t) { (void)t; return E_NOTIMPL; }
+
+static HRESULT WINAPI sp_qi(void* t, REFIID r, void** o) {
+    OpenSite* s = SITE_OF(t, sp);
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &SITE_SP)) return site_give(s, &s->sp, o);
+    *o = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI sp_add(void* t) { return site_add(SITE_OF(t, sp)); }
+static ULONG WINAPI sp_rel(void* t) { return site_rel(SITE_OF(t, sp)); }
+// all the view's interfaces are one object: same answers from each
+static HRESULT view_qi(OpenSite* s, REFIID r, void** o) {
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &SITE_FV) || IsEqualIID(r, &SITE_FV2))
+        return site_give(s, &s->fv, o);
+    if (IsEqualIID(r, &SITE_PIDL)) return site_give(s, &s->pl, o);
+    if (IsEqualIID(r, &SITE_COLS)) return site_give(s, &s->cm, o);
+    *o = NULL;
+    return E_NOINTERFACE;
+}
+static HRESULT WINAPI sp_service(void* t, REFGUID sid, REFIID r, void** o) {
+    *o = NULL;
+    return IsEqualGUID(sid, &SITE_SFV) ? view_qi(SITE_OF(t, sp), r, o) : E_NOINTERFACE;
+}
+#define SITE_UNK(m) \
+    static HRESULT WINAPI m##_qi(void* t, REFIID r, void** o) { return view_qi(SITE_OF(t, m), r, o); } \
+    static ULONG WINAPI m##_add(void* t) { return site_add(SITE_OF(t, m)); } \
+    static ULONG WINAPI m##_rel(void* t) { return site_rel(SITE_OF(t, m)); }
+SITE_UNK(fv)
+SITE_UNK(pl)
+SITE_UNK(cm)
+
+static HRESULT site_item(PCIDLIST_ABSOLUTE p, REFIID r, void** o) {
+    typedef HRESULT (WINAPI *Mk)(PCIDLIST_ABSOLUTE, REFIID, void**);
+    Mk mk = (Mk)(void*)GetProcAddress(GetModuleHandleA("shell32.dll"), "SHCreateItemFromIDList");
+    *o = NULL;
+    return mk ? mk(p, r, o) : E_NOTIMPL;
+}
+static HRESULT WINAPI fv_folder(void* t, REFIID r, void** o) { return site_item(SITE_OF(t, fv)->dir, r, o); }
+static HRESULT WINAPI fv_item(void* t, int i, PITEMID_CHILD* o) {
+    *o = i == 0 ? (PITEMID_CHILD)ILClone((PCUIDLIST_RELATIVE)ILFindLastID((PCUIDLIST_RELATIVE)SITE_OF(t, fv)->item)) : NULL;
+    return *o ? S_OK : E_INVALIDARG;
+}
+static HRESULT WINAPI fv_count(void* t, UINT f, int* n) { (void)t; (void)f; *n = 1; return S_OK; }
+static HRESULT WINAPI fv_marked(void* t, int* i) { (void)t; *i = 0; return S_OK; }
+static HRESULT WINAPI fv_group(void* t, SiteKey* k, BOOL* up) {
+    (void)t;
+    memset(k, 0, sizeof *k);
+    if (up) *up = TRUE;
+    return S_OK;
+}
+static HRESULT WINAPI fv_flags(void* t, DWORD* f) { (void)t; *f = 0; return S_OK; }
+static HRESULT WINAPI fv_sortn(void* t, int* n) { (void)t; *n = 1; return S_OK; }
+static HRESULT WINAPI fv_sort(void* t, SiteSort* c, int n) {
+    static const DWORD pid[4] = {10, 12, 14, 4};   // name, size, modified, type
+    OpenSite* s = SITE_OF(t, fv);
+    if (n < 1) return E_INVALIDARG;
+    c->k.fmtid = SITE_STG;
+    c->k.pid = pid[s->key & 3];
+    c->dir = s->dirn < 0 ? -1 : 1;
+    return S_OK;
+}
+static HRESULT WINAPI fv_getitem(void* t, int i, REFIID r, void** o) {
+    *o = NULL;
+    return i == 0 ? site_item(SITE_OF(t, fv)->item, r, o) : E_INVALIDARG;
+}
+static HRESULT WINAPI fv_selected(void* t, int from, int* i) {
+    (void)t;
+    *i = from <= 0 ? 0 : -1;
+    return from <= 0 ? S_OK : S_FALSE;
+}
+static HRESULT WINAPI fv_mode(void* t, int* m, int* px) { (void)t; *m = 4; *px = 16; return S_OK; }
+static HRESULT WINAPI pl_class(void* t, GUID* g) { (void)t; memset(g, 0, sizeof *g); return S_OK; }
+static HRESULT WINAPI pl_get(void* t, PIDLIST_ABSOLUTE* o) {
+    *o = (PIDLIST_ABSOLUTE)ILClone((PCUIDLIST_RELATIVE)SITE_OF(t, pl)->dir);
+    return *o ? S_OK : E_OUTOFMEMORY;
+}
+static HRESULT WINAPI cm_count(void* t, int f, UINT* n) { (void)t; (void)f; *n = 1; return S_OK; }
+static HRESULT WINAPI cm_get(void* t, int f, SiteKey* k, UINT n) {
+    (void)t; (void)f;
+    if (n < 1) return E_INVALIDARG;
+    k->fmtid = SITE_STG;
+    k->pid = 10;
+    return S_OK;
+}
+
+static OpenSite* site_new(const wchar_t* file, int key, int dirn) {
+    static void* vsp[] = {sp_qi, sp_add, sp_rel, sp_service};
+    static void* vpl[] = {pl_qi, pl_add, pl_rel, pl_class, site_none, pl_get};
+    static void* vcm[] = {cm_qi, cm_add, cm_rel, site_none, site_none, cm_count, cm_get, site_none};
+    // IFolderView (3-16) and IFolderView2 (17-41), in the order of the SDK
+    static void* vfv[42] = {fv_qi, fv_add, fv_rel,
+        [5] = fv_folder, [6] = fv_item, [7] = fv_count, [9] = fv_marked, [10] = fv_marked,
+        [18] = fv_group, [25] = fv_flags, [26] = fv_sortn, [28] = fv_sort,
+        [29] = fv_getitem, [31] = fv_selected, [36] = fv_mode};
+    for (int i = 3; i < 42; i++) if (!vfv[i]) vfv[i] = site_none;
+    OpenSite* s = (OpenSite*)calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->ref = 1;
+    s->sp.v = vsp; s->fv.v = vfv; s->pl.v = vpl; s->cm.v = vcm;
+    s->key = key;
+    s->dirn = dirn;
+    if (SUCCEEDED(SHParseDisplayName(file, NULL, &s->item, 0, NULL)) && s->item &&
+        (s->dir = (PIDLIST_ABSOLUTE)ILClone((PCUIDLIST_RELATIVE)s->item)) != NULL && ILRemoveLastID((PUIDLIST_RELATIVE)s->dir))
+        return s;
+    site_rel(s);
+    return NULL;
+}
+
+// Pictures and videos of every format this PC knows (Windows' own "kind" of
+// the extension), plus the ones Windows only learns from an add-on.
+bool shell_is_media(const char* path) {
+    typedef HRESULT (WINAPI *Kind)(LPCWSTR, int*, DWORD*, LPWSTR*);
+    static const char* const more[] = {".webp", ".heic", ".heif", ".avif", ".jxl", ".jfif", ".jpe",
+        ".svg", ".tif", ".tiff", ".ico", ".dds", ".jxr", ".dng", ".cr2", ".cr3", ".nef", ".arw",
+        ".raf", ".orf", ".rw2", ".pef", ".srw", ".mkv", ".webm", ".m4v", NULL};
+    const char* dot = path ? strrchr(path, '.') : NULL;
+    if (!dot || strpbrk(dot, "\\/")) return false;
+    for (int i = 0; more[i]; i++) if (_stricmp(dot, more[i]) == 0) return true;
+    static Kind fn = NULL;
+    if (!fn) {
+        HMODULE h = LoadLibraryA("shlwapi.dll");
+        fn = h ? (Kind)(void*)GetProcAddress(h, "AssocGetPerceivedType") : NULL;
+    }
+    wchar_t w[64];
+    int kind = 0;
+    DWORD fl = 0;
+    return fn && to_wide(dot, w, 64) && SUCCEEDED(fn(w, &kind, &fl, NULL)) &&
+           (kind == 2 || kind == 4);            // image, video
+}
+
+bool shell_open_in_folder(void* hwnd, const wchar_t* file, int key, int dirn) {
+    OpenSite* s = site_new(file, key, dirn);
+    if (!s) return false;
+    SHELLEXECUTEINFOW sei;
+    memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_FLAG_NO_UI | 0x08000000;      // ..._HINST_IS_SITE
+    sei.hwnd = (HWND)hwnd;
+    sei.lpFile = file;
+    sei.nShow = SW_SHOWNORMAL;
+    sei.hInstApp = (HINSTANCE)&s->sp;
+    bool ok = ShellExecuteExW(&sei) != 0;
+    DWORD err = GetLastError();
+    site_rel(s);
+    SetLastError(err);
+    return ok;
+}
+
+// The right-click menu of ONE picture / video gets the same site, so
+// "Open with > Photos" can step through the folder too.
+static void menu_site(IContextMenu* cm, char** paths, int n) {
+    wchar_t w[2048];
+    IObjectWithSite* o = NULL;
+    if (n != 1 || !shell_is_media(paths[0]) || !to_wide(paths[0], w, 2048)) return;
+    if (FAILED(IContextMenu_QueryInterface(cm, &IID_IObjectWithSite, (void**)&o)) || !o) return;
+    OpenSite* s = site_new(w, 0, 1);
+    if (s) {
+        IObjectWithSite_SetSite(o, (IUnknown*)&s->sp);      // the menu keeps it
+        site_rel(s);
+    }
+    IObjectWithSite_Release(o);
+}
+// A command that needs more than this small site knows runs again without it.
+// Only for "not supported": a cancelled command must never run twice.
+static HRESULT menu_invoke(IContextMenu* cm, CMINVOKECOMMANDINFOEX* ici) {
+    HRESULT hr = IContextMenu_InvokeCommand(cm, (LPCMINVOKECOMMANDINFO)ici);
+    IObjectWithSite* o = NULL;
+    if ((hr == E_NOINTERFACE || hr == E_NOTIMPL) &&
+        SUCCEEDED(IContextMenu_QueryInterface(cm, &IID_IObjectWithSite, (void**)&o)) && o) {
+        void* had = NULL;
+        IObjectWithSite_GetSite(o, &IID_IUnknown, &had);
+        IObjectWithSite_SetSite(o, NULL);
+        IObjectWithSite_Release(o);
+        if (had) {
+            IUnknown_Release((IUnknown*)had);
+            hr = IContextMenu_InvokeCommand(cm, (LPCMINVOKECOMMANDINFO)ici);
+        }
+    }
+    return hr;
 }
 
 // ---------------------------------------------------------------------
@@ -153,8 +371,7 @@ static int run_menu(IContextMenu* cm, void* hwnd_v, int sx, int sy,
                 ici.nShow = SW_SHOWNORMAL;
                 ici.ptInvoke.x = sx;
                 ici.ptInvoke.y = sy;
-                if (SUCCEEDED(IContextMenu_InvokeCommand(
-                        cm, (LPCMINVOKECOMMANDINFO)&ici)))
+                if (SUCCEEDED(menu_invoke(cm, &ici)))
                     result = SHELL_MENU_INVOKED;
             }
         }
@@ -178,6 +395,7 @@ int shell_context_menu(void* hwnd, char** paths, int n, int sx, int sy,
                                                      (UINT)n, kids,
                                                      &IID_IContextMenu, NULL,
                                                      (void**)&cm)) && cm) {
+                menu_site(cm, paths, n);
                 r = run_menu(cm, hwnd, sx, sy, extended);
                 IContextMenu_Release(cm);
             }
@@ -510,8 +728,10 @@ ShellMenu* shm_for_items(void* hwnd, char** paths, int n, bool extended) {
             if (SUCCEEDED(IShellFolder_GetUIObjectOf(parent, (HWND)hwnd,
                                                      (UINT)n, kids,
                                                      &IID_IContextMenu, NULL,
-                                                     (void**)&cm)) && cm)
+                                                     (void**)&cm)) && cm) {
+                menu_site(cm, paths, n);
                 m = shm_from_cm(cm, extended);
+            }
             IShellFolder_Release(parent);
         }
         free_pidls(abs, n);
@@ -762,8 +982,7 @@ int shm_invoke(ShellMenu* m, unsigned id, void* hwnd, int sx, int sy) {
     ici.nShow = SW_SHOWNORMAL;
     ici.ptInvoke.x = sx;
     ici.ptInvoke.y = sy;
-    return SUCCEEDED(IContextMenu_InvokeCommand(m->cm,
-                                                (LPCMINVOKECOMMANDINFO)&ici))
+    return SUCCEEDED(menu_invoke(m->cm, &ici))
                ? SHELL_MENU_INVOKED
                : SHELL_MENU_NONE;
 }
@@ -822,6 +1041,7 @@ typedef struct {
     int gen;
     unsigned id;
     int sx, sy;
+    char way[1024];     // the row's name path instead of an id
 } SvcInvoke;
 
 static HANDLE g_svc_thread = NULL;
@@ -831,6 +1051,7 @@ static void* g_svc_hwnd = NULL;
 static void (*g_svc_wake)(void) = NULL;
 static CRITICAL_SECTION g_svc_cs;
 static volatile LONG g_svc_gen = 0;         // newest request id
+static volatile LONG g_svc_keep = 0;        // this one has a click waiting
 static int g_svc_done_gen = 0;              // request the snapshot belongs to
 static int g_svc_ver = 0;                   // 0 none, 1 top level, 2 complete
 static bool g_svc_failed = false;
@@ -841,6 +1062,9 @@ static int g_svc_icon_px = 16;
 // worker-side state
 static ShellMenu* g_svc_menu = NULL;
 static int g_svc_menu_gen = 0;
+static volatile DWORD g_svc_busy = 0;       // tick its present job began, 0 = idle
+static volatile LONG g_svc_inv = 0;         // that job is a command, not a menu
+static bool svc_retired(void) { return g_svc_tid != GetCurrentThreadId(); }
 
 static void svc_publish(int gen, ShmNode* nodes, int n, int ver, bool failed) {
     EnterCriticalSection(&g_svc_cs);
@@ -897,6 +1121,7 @@ static int svc_walk(ShmNode* nodes, int n, void* hm, int parent, int depth,
     }
     if (expand && depth < 5) {
         for (int k = first; k < last && n < SVC_NODES_MAX; k++) {
+            if (gen != (int)g_svc_gen) return n;
             if (nodes[k].kind != SHM_SUB || !nodes[k].hsub) continue;
             shm_prepare_sub(g_svc_menu, nodes[k].hsub, nodes[k].index);
             n = svc_walk(nodes, n, nodes[k].hsub, k, depth + 1, true, gen);
@@ -908,10 +1133,15 @@ static int svc_walk(ShmNode* nodes, int n, void* hm, int parent, int depth,
 static void svc_handle_req(SvcReq* r) {
     if (g_svc_menu) { shm_free(g_svc_menu); g_svc_menu = NULL; }
     g_svc_menu_gen = r->gen;
-    if (r->gen == (int)g_svc_gen) {
-        g_svc_menu = r->folder
+    if (r->gen == (int)g_svc_gen || r->gen == (int)g_svc_keep) {
+        ShellMenu* m = r->folder
                          ? shm_for_folder(g_svc_hwnd, r->paths[0], r->extended)
                          : shm_for_items(g_svc_hwnd, r->paths, r->n, r->extended);
+        if (svc_retired()) {               // it took so long that another
+            shm_free(m);                   // thread has the job by now
+            goto done;
+        }
+        g_svc_menu = m;
         if (!g_svc_menu) {
             svc_publish(r->gen, NULL, 0, 2, true);
         } else {
@@ -936,9 +1166,33 @@ static void svc_handle_req(SvcReq* r) {
             }
         }
     }
+done:
     for (int i = 0; i < r->n; i++) free(r->paths[i]);
     free(r->paths);
     free(r);
+}
+
+// The command id of the row "Menu\tSub\tRow" in the menu held now; 0 = none.
+static unsigned svc_find(char* way) {
+    void* hm = shm_root(g_svc_menu);
+    for (char* s = way; s && hm;) {
+        char* tab = strchr(s, '\t');
+        if (tab) *tab++ = 0;
+        void* next = NULL;
+        int cnt = shm_count(hm);
+        for (int i = 0; i < cnt && !next && !svc_retired(); i++) {
+            ShmItem it;
+            char tx[sizeof ((ShmNode*)0)->text];
+            if (!shm_get(g_svc_menu, hm, i, &it, g_svc_icon_px) || it.sep) continue;
+            snprintf(tx, sizeof tx, "%s", it.text);
+            if (strcmp(tx, s) != 0) continue;
+            if (!tab) { if (!it.sub && !it.disabled) return it.id; }
+            else if (it.sub) { shm_prepare_sub(g_svc_menu, it.sub, i); next = it.sub; }
+        }
+        hm = next;
+        s = tab;
+    }
+    return 0;
 }
 
 static DWORD WINAPI svc_main(LPVOID arg) {
@@ -948,17 +1202,28 @@ static DWORD WINAPI svc_main(LPVOID arg) {
     PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);  // make the queue
     SetEvent(g_svc_ready);
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (msg.hwnd == NULL) {
+        // replaced by a new thread: only the windows a command opened here
+        // are still looked after
+        bool old = svc_retired();
+        if (!old) { g_svc_busy = 0; g_svc_inv = 0; }
+        if (msg.hwnd == NULL && !old) {
             if (msg.message == WM_SVC_QUIT) break;
+            g_svc_inv = msg.message == WM_SVC_INVOKE;
+            g_svc_busy = GetTickCount() | 1;
             if (msg.message == WM_SVC_REQ) {
                 svc_handle_req((SvcReq*)msg.lParam);
+                if (!svc_retired()) g_svc_busy = 0;
                 continue;
             }
             if (msg.message == WM_SVC_INVOKE) {
                 SvcInvoke* iv = (SvcInvoke*)msg.lParam;
-                if (g_svc_menu && iv->gen == g_svc_menu_gen)
+                if (g_svc_menu && iv->gen == g_svc_menu_gen && iv->way[0] &&
+                    !(iv->id = svc_find(iv->way)))
+                    MessageBeep(MB_ICONWARNING);      // not offered for this one
+                else if (g_svc_menu && iv->gen == g_svc_menu_gen)
                     shm_invoke(g_svc_menu, iv->id, g_svc_hwnd, iv->sx, iv->sy);
                 free(iv);
+                if (!svc_retired()) g_svc_busy = 0;
                 if (g_svc_wake) g_svc_wake();
                 continue;
             }
@@ -967,13 +1232,14 @@ static DWORD WINAPI svc_main(LPVOID arg) {
                     shm_free(g_svc_menu);
                     g_svc_menu = NULL;
                 }
+                g_svc_busy = 0;
                 continue;
             }
         }
         TranslateMessage(&msg);       // dialogs a verb opened on this thread
         DispatchMessageW(&msg);
     }
-    if (g_svc_menu) { shm_free(g_svc_menu); g_svc_menu = NULL; }
+    if (g_svc_menu && !svc_retired()) { shm_free(g_svc_menu); g_svc_menu = NULL; }
     OleUninitialize();
     return 0;
 }
@@ -1006,8 +1272,31 @@ void shmsvc_stop(void) {
     g_svc_n = 0;
 }
 
+// A shell add-on that never returns, or a command with its dialog still open,
+// keeps the menu thread busy: a new thread takes over and the menus go on.
+static void svc_heal(void) {
+    static int left = 12;
+    DWORD b = g_svc_busy;
+    if (!b || left <= 0 || GetTickCount() - b < (g_svc_inv ? 1500u : 6000u)) return;
+    left--;
+    ResetEvent(g_svc_ready);
+    DWORD tid = 0;
+    HANDLE h = CreateThread(NULL, 0, svc_main, NULL, CREATE_SUSPENDED, &tid);
+    if (!h) return;
+    CloseHandle(g_svc_thread);
+    g_svc_thread = h;
+    g_svc_tid = tid;                       // from here on the old one is retired
+    g_svc_menu = NULL;                     // (its menu stays with it)
+    g_svc_menu_gen = 0;
+    g_svc_busy = 0;
+    g_svc_inv = 0;
+    ResumeThread(h);
+    WaitForSingleObject(g_svc_ready, 1000);
+}
+
 int shmsvc_request(char** paths, int n, bool folder, bool extended) {
     if (!g_svc_thread || !paths || n <= 0) return 0;
+    svc_heal();
     SvcReq* r = (SvcReq*)calloc(1, sizeof *r);
     if (!r) return 0;
     r->paths = (char**)calloc((size_t)n, sizeof(char*));
@@ -1061,15 +1350,24 @@ int shmsvc_version(int gen) {
     return v;
 }
 
-void shmsvc_invoke(int gen, unsigned id, int sx, int sy) {
+static void svc_invoke(int gen, unsigned id, const char* way, int sx, int sy) {
     if (!g_svc_thread) return;
     SvcInvoke* iv = (SvcInvoke*)calloc(1, sizeof *iv);
     if (!iv) return;
     iv->gen = gen;
     iv->id = id;
+    if (way) { snprintf(iv->way, sizeof iv->way, "%s", way); g_svc_keep = gen; }
     iv->sx = sx;
     iv->sy = sy;
     if (!PostThreadMessageW(g_svc_tid, WM_SVC_INVOKE, 0, (LPARAM)iv)) free(iv);
+}
+
+void shmsvc_invoke(int gen, unsigned id, int sx, int sy) { svc_invoke(gen, id, NULL, sx, sy); }
+void shmsvc_invoke_named(int gen, const char* way, int sx, int sy) { svc_invoke(gen, 0, way, sx, sy); }
+
+void shmsvc_hurry(bool on) {
+    if (g_svc_thread)
+        SetThreadPriority(g_svc_thread, on ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
 }
 
 void shmsvc_release(int gen) {

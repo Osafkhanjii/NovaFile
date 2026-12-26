@@ -66,10 +66,23 @@ static bool ex_icon(int cmd, int x, int y, int s, Color c) {
     ex_glyph(g, (RectI){x, y + SC(2), s, s}, SC(14), c);   // level with the label
     return true;
 }
+// The shadow x, y, w, h of the solid panel r: only what sticks out is drawn.
+static void drop_shadow(const RectI* r, int x, int y, int w, int h, float a) {
+    Color c = {0, 0, 0, a};
+    int m = SC(8), l = r->x + m, rt = r->x + r->w - m, t = r->y + m, b = r->y + r->h - m;
+    if (rt <= l || b <= t || l < x || t < y || rt > x + w || b > y + h) {
+        fill(x, y, w, h, c);
+        return;
+    }
+    fill(x, y, w, t - y, c);
+    fill(x, b, w, y + h - b, c);
+    fill(x, t, l - x, b - t, c);
+    fill(rt, t, x + w - rt, b - t, c);
+}
 static void ex_shadow(const RectI* r) {          // soft, fading outwards
     for (int i = 6; i >= 1; i--)
-        fill(r->x - SC(i) + SC(1), r->y - SC(i) + SC(3), r->w + SC(2 * i - 2),
-             r->h + SC(2 * i - 2), (Color){0, 0, 0, 0.022f});
+        drop_shadow(r, r->x - SC(i) + SC(1), r->y - SC(i) + SC(3), r->w + SC(2 * i - 2),
+              r->h + SC(2 * i - 2), 0.022f);
 }
 
 // ---- theme: follows Windows' own app theme unless the user picked one ----
@@ -104,7 +117,7 @@ static Color ex_band(void) {               // active tab + address + commands
 }
 
 static bool g_qa_asked = false;
-static void ex_resort(void);
+static void ex_resort(bool style);
 // Settings row / pill / chooser all end here (opt_set -> apply).
 static void ex_apply(bool on) {
     (void)on;
@@ -120,7 +133,7 @@ static void ex_apply(bool on) {
         blur_fields();
         g_qa_asked = false;                // ask Windows for its list again
         build_sidebar();
-        ex_resort();
+        ex_resort(true);
     }
 }
 static void ex_set_mode(bool on) {
@@ -681,7 +694,7 @@ static void ex_quick_rows(const char* home, bool demo) {
         if (dup) continue;
         int at = g_side_n;
         side_add(SIDE_ITEM, g_bookmark_labels[i], g_bookmarks[i],
-                 !place_ok(g_bookmarks[i]));
+                 !side_ok(g_bookmarks[i]));
         if (at < g_side_n) g_side[at].pinned = 1;
     }
 }
@@ -1134,18 +1147,22 @@ static bool ex_maybe_grouped(const char* p) {
     return false;
 }
 static void pane_reload_bg(Pane* p);
-static void ex_resort(void) {
+// style: only the style changed.  Downloads is grouped in both styles, so it
+// keeps its rows, its place and its pictures.
+static void ex_resort(bool style) {
     for (int t = 0; t < g_ws_n; t++) {
         Pane* ps[64];
         int n = pane_leaves(t == g_ws_cur ? g_pane_root : g_ws[t].root, ps, 0, 64);
         for (int i = 0; i < n; i++)
             if (ps[i] != g_active_pane && ps[i]->folder.entries &&
-                ex_maybe_grouped(ps[i]->folder.current_path)) {
+                ex_maybe_grouped(ps[i]->folder.current_path) &&
+                !(style && ex_is_downloads(ps[i]->folder.current_path))) {
                 pane_reload_bg(ps[i]);
                 ps[i]->folder.scroll = 0;
             }
     }
-    if (g_app.entries && g_app.current_path[0] && ex_maybe_grouped(g_app.current_path)) {
+    if (g_app.entries && g_app.current_path[0] && ex_maybe_grouped(g_app.current_path) &&
+        !(style && ex_is_downloads(g_app.current_path))) {
         folder_refresh_keep();
         g_app.scroll = 0;
     }
@@ -1174,7 +1191,7 @@ static bool ex_set_group(int g) {
         folder_refresh_keep();
         g_app.scroll = 0;
     } else {
-        ex_resort();
+        ex_resort(false);
     }
     settings_save();
     if (g != 0 && g != 2) return false;        // + the plain sort by that key
@@ -2086,7 +2103,7 @@ static void ex_open_side(int row, int x, int y) {
     g_xm_dir = true;
     g_ctx_onside = true;
     char* one[1] = {g_side_shell};
-    g_xm_gen = shmsvc_request(one, 1, false, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    xm_ask(one, 1, false, (GetKeyState(VK_SHIFT) & 0x8000) != 0, true);
     xm_open_common(x, y);
 }
 

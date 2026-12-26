@@ -285,6 +285,7 @@ struct Pane {
     RectI  rect;              // computed content rect (leaf)
     RectI  region;            // content area this node divides (split nodes)
     FolderView folder;        // leaf content
+    bool   locked;            // clicked: stays the active pane (pane_lock_live)
 };
 
 // Big enough for a FULL zoomed-out screen: at 15% one window holds ~500
@@ -799,6 +800,7 @@ static void ex_glyph(unsigned cp, RectI r, int px, Color c);
 static void ex_text(const char* s, int x, RectI r, int px, Color c);
 static bool ex_icon(int cmd, int x, int y, int s, Color c);
 static void ex_shadow(const RectI* r);
+static void drop_shadow(const RectI* r, int x, int y, int w, int h, float a);
 static bool g_cmp_ex = false;                // cmp_entry: grouped order
 static int  g_exg_key = 2, g_exg_dir = -1;   // its own sort (newest first)
 static bool g_exg_dl = true;                 // Downloads is grouped (saved)
@@ -1446,6 +1448,9 @@ static unsigned long tick_in(unsigned long ms) {
     return t ? t : 1;
 }
 static unsigned long g_zoom_pop_until = 0;
+static bool  g_zoom_pop_shown = false;     // the slider was drawn on the last frame ...
+static RectI g_zoom_pop_r, g_zoom_pop_zone;  // ... here; the zone keeps it open
+#define ZOOM_POP_GRACE 450                 // ms it waits after the mouse left
 
 // Bottom bar counts: every entry of the current folder.
 static unsigned g_folder_count = 0, g_file_count = 0;
@@ -1561,6 +1566,44 @@ static bool in_bin(const char* p) {
 static bool no_create(const char* p) { return is_this_pc(p) || is_virt(p) || in_bin(p); }
 // Is it a place that can be opened?  (never asks a sleeping computer)
 static bool place_ok(const char* p) { return is_this_pc(p) || is_virt(p) || dir_exists(p); }
+// The same for the sidebar, which must never wait: a sleeping computer on
+// the network answers after many seconds.  Its folders are looked at on a
+// thread; the last answer (at first: yes) is used until then.
+static struct { char p[1024]; bool ok; DWORD at; } g_nok[12];
+static int g_nok_i = 0, g_nok_n = 0;               // being asked, how many
+static volatile LONG g_nok_st = 0;                 // 1 running, 2 changed
+static DWORD WINAPI side_ok_thread(void* arg) {
+    (void)arg;
+    bool ok = dir_exists(g_nok[g_nok_i].p), diff = ok != g_nok[g_nok_i].ok;
+    g_nok[g_nok_i].ok = ok;
+    InterlockedExchange(&g_nok_st, diff ? 2 : 0);
+    platform_wake();
+    return 0;
+}
+static bool side_ok(const char* p) {
+    char root[4] = {p[0], ':', '\\', 0};
+    if (!is_unc(p) && (p[0] == 0 || p[1] != ':' || GetDriveTypeA(root) != DRIVE_REMOTE))
+        return place_ok(p);
+    int i = 0;
+    while (i < g_nok_n && _stricmp(g_nok[i].p, p) != 0) i++;
+    if (i == g_nok_n) {
+        if (g_nok_n == 12) return true;
+        snprintf(g_nok[i].p, sizeof g_nok[i].p, "%s", p);
+        g_nok[i].ok = true;
+        g_nok[i].at = 0;
+        g_nok_n++;
+    }
+    DWORD now = GetTickCount();
+    if ((!g_nok[i].at || now - g_nok[i].at > 20000) &&
+        InterlockedCompareExchange(&g_nok_st, 1, 0) == 0) {
+        g_nok[i].at = now | 1;
+        g_nok_i = i;
+        HANDLE h = CreateThread(NULL, 0, side_ok_thread, NULL, 0, NULL);
+        if (h) CloseHandle(h);
+        else InterlockedExchange(&g_nok_st, 0);
+    }
+    return g_nok[i].ok;
+}
 static DirEntry* virt_entries(const char* path, size_t* count);
 static const char* virt_empty_text(const char* path);
 static const char* bin_orig(const char* r);
@@ -1792,6 +1835,11 @@ static void search_start_deep(void);  // Enter / This PC auto: scan the tree
 
 // Feature values behind the option rows (defaults = behaviour today).
 static bool g_opt_thumbs = true;      // draw shell thumbnails in the list
+static bool g_opt_hover_prev = true;  // big preview when the mouse rests on an icon
+static const unsigned char HP_SECS[] = {0, 1, 2, 5, 10, 15, 20};   // its wait, seconds
+#define HP_SECS_N ((int)sizeof HP_SECS)
+static int  g_hp_delay = 0;           // the chosen one (0 = at once, saved)
+static void hover_prev_apply(bool on);
 static bool g_opt_burst = true;       // fast icon preload after navigation
 static bool g_opt_alt_gest = true;    // Alt + corner Back/Forward gesture
 static bool g_opt_pane_hover = true;  // the pane under the mouse is active
@@ -1921,6 +1969,7 @@ enum {                                  // entry ids (index into g_ents)
     CMD_RESTORE_SESSION,
     CMD_SIDEBAR, CMD_HELP, CMD_WELCOMED,
     CMD_USAGE, CMD_EXMODE,
+    CMD_HOVER_PREV,
     CMD_COUNT
 };
 
@@ -2351,7 +2400,7 @@ static SetEnt g_ents[CMD_COUNT] = {
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_PANE_HOVER] = { .id="pane_hover", .name="Select a side by pointing",
         .desc="Move the mouse over a side to use it. No click needed",
-        .how="Off means you click a side to use it.",
+        .how="Click a side to keep it selected. Click the same file or an empty spot to let it go.",
         .cat=SCAT_PANES, .kind=EK_OPTION, .rebindable=true,
         .has_sw=true, .var=&g_opt_pane_hover, .dval=true },
 
@@ -2379,6 +2428,13 @@ static SetEnt g_ents[CMD_COUNT] = {
         .desc="Your starred folders and files are always remembered",
         .how="Click the star next to a file or folder.",
         .cat=SCAT_STARRED, .kind=EK_DOC },
+
+    // ---- Hover preview ----
+    [CMD_HOVER_PREV] = { .id="hover_preview", .name="Preview on hover",
+        .desc="Rest the mouse on a file's icon to see it big. Videos play. No click needed",
+        .how="",
+        .cat=SCAT_THUMBS, .kind=EK_OPTION, .rebindable=true,
+        .has_sw=true, .var=&g_opt_hover_prev, .dval=true, .apply=hover_prev_apply },
 
     // ---- Performance ----
     [CMD_BURST] = { .id="icon_preload", .name="Load icons faster",
@@ -2657,6 +2713,7 @@ static void settings_defaults(void) {
         if (e->kind == EK_OPTION && e->apply && e->var) e->apply(*e->var);
     }
     g_ui_scale = 100;               // Interface Scaling: back to default
+    g_hp_delay = 0;
     ui_scale_refresh();
     settings_save();
 }
@@ -2779,6 +2836,7 @@ static void settings_save(void) {
     // The ACTIVE pane's widths: the next start begins with the layout the
     // user last set up.
     fprintf(f, "side_w\t%d\t0\t1\n", g_side_w);
+    fprintf(f, "hover_delay\t%d\t0\t1\n", g_hp_delay);   // seconds
     fprintf(f, "news_seen\t%s\n", g_seen_ver);
     fprintf(f, "cols\t%d\t%d\t%d\n", col_w_of(0), col_w_of(1), col_w_of(2));
     // Name language: no longer a setting.  Each pane keeps its own in
@@ -2841,6 +2899,11 @@ static void settings_load(void) {
         // Details column widths: "cols<TAB>size<TAB>modified<TAB>type".
         if (strncmp(line, "news_seen\t", 10) == 0) {
             snprintf(g_seen_ver, sizeof g_seen_ver, "%.15s", line + 10);
+            continue;
+        }
+        if (strncmp(line, "hover_delay\t", 12) == 0) {
+            int v = atoi(line + 12);
+            for (int i = 0; i < HP_SECS_N; i++) if (HP_SECS[i] == v) g_hp_delay = v;
             continue;
         }
         if (strncmp(line, "side_w\t", 7) == 0) {
@@ -3053,6 +3116,8 @@ static void settings_init(void) {
 static bool g_set_open = false;
 static int  g_set_cat = SCAT_GENERAL;
 static int  g_sp_page = 0;          // settings_ui.c: the page shown
+static bool g_gd_on = false;        // the guide (guide.c) is moving
+static bool g_sp_demo_on = false;   // ...a moving example is on the screen
 static bool g_sp_list = false;      // ...Shortcuts as a list
 static bool sp_key_input(const InputState* in);
 static bool sp_text_hover(const InputState* in);
@@ -3123,7 +3188,7 @@ static RectI s_set_dd_panel, s_set_dd_item[16];
 // The panel is ONE flat list (search on top, one row per setting, its
 // control on the right).  Three settings carry a value instead of an
 // on/off switch or a shortcut, so they get their own row kinds.
-enum { SROW_THEME = -1, SROW_SCALE = -2, SROW_LANG = -3 };
+enum { SROW_THEME = -1, SROW_SCALE = -2, SROW_LANG = -3, SROW_DELAY = -4 };
 static const struct {
     int id;
     const char* name;
@@ -3132,13 +3197,16 @@ static const struct {
 } SROWS[] = {
     {SROW_THEME, "Colors",
      "The color scheme of the whole window.",
-     "theme midnight dark light palette appearance"},
+     "theme midnight dark light palette appearance colour color night black white"},
     {SROW_SCALE, "Size of everything",
      "Text, icons and buttons. Also Alt + mouse wheel, or hold V and press + / -",
      "ui interface scale scaling zoom font size appearance"},
     {SROW_LANG, "File name language",
      "Shows names translated (online, then cached). The real names on disk never change",
      "translate translation english urdu chinese names"},
+    {SROW_DELAY, "Wait before the preview",
+     "How long the mouse rests on a file first",
+     "delay time timer seconds sec instant slow fast hover preview"},
 };
 #define SROW_N ((int)(sizeof(SROWS) / sizeof(SROWS[0])))
 static int srow_index(int id) {
@@ -3153,33 +3221,177 @@ static int srow_index(int id) {
 static bool set_keyless(const SetEnt* e) {
     return e->rebindable && !e->key && !e->dkey;
 }
+// ---- the search: forgiving, best match first ----
+// Other words people use for a setting (its name and text count too).
+static const char* const SET_WORDS[CMD_COUNT] = {
+    [CMD_HOVER_PREV] = "preview hover hovering mouse over point pointing popup pop up peek quick "
+                       "look big photo picture image video movie clip play autoplay document "
+                       "delay wait time timer seconds",
+    [CMD_THUMBS] = "thumbnail thumb icon image photo picture small preview",
+    [CMD_RESTORE_SESSION] = "remember reopen last session startup start tabs again",
+    [CMD_BURST] = "speed fast faster slow performance quick",
+    [CMD_PANE_HOVER] = "hover pane panel split focus active mouse point",
+    [CMD_USAGE] = "privacy private tracking data statistics telemetry",
+    [CMD_ALTGEST] = "gesture swipe mouse back forward",
+    [CMD_WHEEL] = "favourite favorite star circle radial",
+    [CMD_WHEEL2] = "favourite favorite star circle radial",
+    [CMD_BOOKMARK] = "favourite favorite bookmark pin",
+    [CMD_SIDEBAR] = "sidebar side panel left bar navigation",
+    [CMD_SPLIT] = "split pane panel two double dual side",
+    [CMD_CLOSE_PANE] = "split pane panel side",
+    [CMD_PANE_MAX] = "split pane panel full side",
+    [CMD_SEARCH_CASE] = "find case sensitive capital uppercase lowercase",
+    [CMD_SEARCH_BROAD] = "find anywhere contains",
+    [CMD_SEARCH_WORD] = "find beginning",
+    [CMD_SEARCH_HL] = "find highlight color colour mark",
+    [CMD_UPD_CHECK] = "update upgrade new version latest download",
+    [CMD_UPD_VER] = "about version number",
+    [CMD_DELETE] = "remove trash recycle bin",
+    [CMD_DELETE_PERM] = "remove erase forever permanent",
+    [CMD_NEW_FOLDER] = "create make directory",
+    [CMD_PROPS] = "properties info information size",
+    [CMD_WIN_MAX] = "fullscreen maximize big window",
+    [CMD_UNDO] = "revert back mistake",
+    [CMD_HELP] = "guide keys how",
+};
+static bool set_wch(char c) {              // a letter or digit (or part of one)
+    return (unsigned char)c >= 128 || (c >= '0' && c <= '9') || (set_lc(c) >= 'a' && set_lc(c) <= 'z');
+}
+// Typing mistakes between two words: a wrong, missing, extra or swapped letter.
+static int set_typos(const char* a, int n, const char* b, int m) {
+    int d[26][26];
+    if (n > 24 || m > 24) return 99;
+    for (int i = 0; i <= n; i++) d[i][0] = i;
+    for (int j = 0; j <= m; j++) d[0][j] = j;
+    for (int i = 1; i <= n; i++)
+        for (int j = 1; j <= m; j++) {
+            bool same = set_lc(a[i - 1]) == set_lc(b[j - 1]);
+            int v = d[i - 1][j - 1] + !same;
+            if (d[i - 1][j] + 1 < v) v = d[i - 1][j] + 1;
+            if (d[i][j - 1] + 1 < v) v = d[i][j - 1] + 1;
+            if (i > 1 && j > 1 && set_lc(a[i - 1]) == set_lc(b[j - 2]) &&
+                set_lc(a[i - 2]) == set_lc(b[j - 1]) && d[i - 2][j - 2] + 1 < v)
+                v = d[i - 2][j - 2] + 1;
+            d[i][j] = v;
+        }
+    return d[n][m];
+}
+// How well one typed word fits a text: 4 the word, 3 its start, 2 inside a
+// word, 1 nearly (loose only), 0 not at all.
+static int set_word_fit(const char* t, const char* w, bool loose) {
+    int n = (int)strlen(w), best = 0, ok = n < 4 ? 0 : n < 7 ? 1 : 2;
+    if (!t) return 0;
+    for (const char* p = t; *p; ) {
+        if (!set_wch(*p)) { p++; continue; }
+        int m = 0;
+        while (p[m] && set_wch(p[m])) m++;
+        if (m >= n && _strnicmp(p, w, (size_t)n) == 0) {
+            if (m == n) return 4;
+            best = 3;
+        } else if (loose && ok && !best) {
+            for (int k = n - 1; k <= n + 1 && !best; k++)     // also while still typing it
+                if (k <= m && set_typos(w, n, p, k) <= ok) best = 1;
+            if (!best && set_typos(w, n, p, m) <= ok) best = 1;
+        }
+        p += m;
+    }
+    return best < 2 && set_has_ci(t, w) ? 2 : best;
+}
+// loose: 0 every word must be there, 1 every word nearly, 2 any word nearly.
+static int set_score(const char* q, int loose, const char* name, const char* words,
+                     const char* id, const char* desc, const char* how,
+                     const char* cat, const char* key) {
+    static const char* const SKIP[] = {
+        "a", "the", "to", "of", "in", "on", "off", "is", "it", "i", "my", "for", "and", "when",
+        "how", "do", "not", "dont", "want", "turn", "stop", "disable", "enable", "hide", "show",
+        "remove", "change", "set", "setting", "settings", "option", "ko", "ka", "ki", "ke",
+        "band", "karo", "karna", "kaise", NULL};
+    int sum = 0;
+    if (set_has_ci(name, q)) sum = 200;
+    else if (set_has_ci(id, q) || set_has_ci(desc, q) || set_has_ci(how, q) ||
+             set_has_ci(cat, q) || set_has_ci(key, q)) sum = 1;
+    char b[64], *tok[16];
+    int n = 0, real = 0, hit = 0;
+    bool skip[16];
+    snprintf(b, sizeof b, "%s", q);
+    for (char* p = strtok(b, " "); p && n < 16; p = strtok(NULL, " ")) {
+        tok[n] = p;
+        skip[n] = false;
+        for (int i = 0; SKIP[i]; i++) if (_stricmp(p, SKIP[i]) == 0) skip[n] = true;
+        real += !skip[n++];
+    }
+    int part = 0;
+    for (int i = 0; i < n; i++) {
+        if (skip[i] && real) continue;             // "turn off the preview" = preview
+        int s = 10 * set_word_fit(name, tok[i], loose > 0), v;
+        if ((v = 7 * set_word_fit(words, tok[i], loose > 0)) > s) s = v;
+        if ((v = 3 * set_word_fit(cat, tok[i], false)) > s) s = v;
+        if ((v = 2 * set_word_fit(desc, tok[i], false)) > s) s = v;
+        if ((v = set_word_fit(id, tok[i], false)) > s) s = v;
+        hit += s > 0;
+        part += s;
+    }
+    if (hit && (loose == 2 || hit == (real ? real : n))) sum += part + 1;
+    return sum;
+}
+static bool g_set_near = false;            // the rows are close matches only
+static int set_row_score(int id, const char* q, int loose) {
+    if (id < 0) {
+        int k = srow_index(id);
+        return set_score(q, loose, SROWS[k].name, SROWS[k].keys, NULL, SROWS[k].desc, NULL, NULL, NULL);
+    }
+    const SetEnt* e = &g_ents[id];
+    char b[40];
+    set_binding_of(e, b, sizeof b);
+    int s = set_score(q, loose, e->name, SET_WORDS[id], e->id, e->desc, e->how, SCAT_NAMES[e->cat], b);
+    if (id == CMD_HOVER_PREV) {            // its wait is shown right below it
+        int d = set_row_score(SROW_DELAY, q, loose);
+        if (d > s) s = d;
+    }
+    return s;
+}
 static void set_build_rows(void) {
     g_set_row_n = 0;
+    g_set_near = false;
+    char qb[sizeof g_set_filter];
     const char* q = g_set_filter;
+    while (*q == ' ') q++;                 // spaces around the words never matter
+    snprintf(qb, sizeof qb, "%s", q);
+    for (size_t n = strlen(qb); n && qb[n - 1] == ' '; ) qb[--n] = '\0';
+    q = qb;
     bool keys = !q[0] && g_sp_list && g_sp_page == 3;   // Shortcuts > List
-    for (int k = 0; k < SROW_N && !keys; k++) {
-        if (g_exm && SROWS[k].id == SROW_LANG) continue;   // NovaFile style only
-        if (q[0] && !set_has_ci(SROWS[k].name, q) &&
-            !set_has_ci(SROWS[k].desc, q) && !set_has_ci(SROWS[k].keys, q))
-            continue;
-        g_set_rows[g_set_row_n++] = SROWS[k].id;
-    }
-    for (int i = 0; i < CMD_COUNT && g_set_row_n < CMD_COUNT + 8; i++) {
-        const SetEnt* e = &g_ents[i];
-        if (e->hidden) continue;     // kept for persistence, never listed
-        if ((q[0] || keys) && e->kind == EK_ACTION && set_keyless(e)) continue;
-        if (q[0]) {
-            char b[40];
-            set_binding_of(e, b, sizeof b);
-            if (set_has_ci(e->name, q) || set_has_ci(e->id, q) ||
-                set_has_ci(e->desc, q) || set_has_ci(e->how, q) ||
-                set_has_ci(SCAT_NAMES[e->cat], q) || set_has_ci(b, q))
-                g_set_rows[g_set_row_n++] = i;
-            continue;
+    int score[CMD_COUNT + 8];
+    for (int loose = 0; loose < 3 && !g_set_row_n; loose++) {
+        g_set_near = loose > 0;
+        for (int r = -SROW_N; r < CMD_COUNT; r++) {
+            int id = r < 0 ? SROWS[r + SROW_N].id : r, s = 0;
+            if (id == SROW_DELAY) continue;                    // added below
+            if (id < 0 && (keys || (g_exm && id == SROW_LANG))) continue;   // NovaFile style only
+            if (id >= 0) {
+                const SetEnt* e = &g_ents[id];
+                if (e->hidden) continue;     // kept for persistence, never listed
+                if ((q[0] || keys) && e->kind == EK_ACTION && set_keyless(e)) continue;
+                if (keys && (!e->rebindable || set_keyless(e))) continue;   // shortcuts only
+            }
+            if (q[0] && (s = set_row_score(id, q, loose)) <= 0) continue;
+            int at = g_set_row_n++;
+            for (; q[0] && at > 0 && score[at - 1] < s; at--) {      // the best one first
+                g_set_rows[at] = g_set_rows[at - 1];
+                score[at] = score[at - 1];
+            }
+            g_set_rows[at] = id;
+            score[at] = s;
         }
-        if (keys && (!e->rebindable || set_keyless(e))) continue;   // shortcuts only
-        g_set_rows[g_set_row_n++] = i;          // one flat list
+        if (!q[0]) break;
     }
+    if (!g_set_row_n) g_set_near = false;
+    for (int i = 0; i < g_set_row_n && g_opt_hover_prev; i++)
+        if (g_set_rows[i] == CMD_HOVER_PREV) {
+            memmove(&g_set_rows[i + 2], &g_set_rows[i + 1], (size_t)(g_set_row_n - i - 1) * sizeof g_set_rows[0]);
+            g_set_rows[i + 1] = SROW_DELAY;
+            g_set_row_n++;
+            break;
+        }
     if (g_set_focus >= g_set_row_n)
         g_set_focus = g_set_row_n ? g_set_row_n - 1 : 0;
     if (g_set_focus < 0) g_set_focus = 0;
@@ -3187,6 +3399,12 @@ static void set_build_rows(void) {
         g_set_scroll = g_set_row_n ? g_set_row_n - 1 : 0;
     if (g_set_scroll < 0) g_set_scroll = 0;
     if (g_set_scroll > g_set_focus) g_set_scroll = g_set_focus;
+}
+
+// The switch was used: the wait below it comes and goes with it.
+static void hover_prev_apply(bool on) {
+    (void)on;
+    if (g_set_open) set_build_rows();
 }
 
 static void set_focus_move(int d) {
@@ -3364,6 +3582,11 @@ static void srow_activate(int id) {
         int next = g_ui_scale >= UI_SCALE_MAX ? UI_SCALE_MIN
                                               : (g_ui_scale / 25 + 1) * 25;
         ui_scale_set(next);
+        settings_save();
+    } else if (id == SROW_DELAY) {           // Enter: the next wait
+        int i = 0;
+        while (i < HP_SECS_N - 1 && HP_SECS[i] != g_hp_delay) i++;
+        g_hp_delay = HP_SECS[(i + 1) % HP_SECS_N];
         settings_save();
     } else if (id == SROW_LANG) {
         g_set_dd_open = !g_set_dd_open;
@@ -6627,7 +6850,7 @@ static void build_sidebar(void) {
     for (int i = 0; i < g_recent_n && shown < RECENT_MAX; i++) {
         if (!g_recents[i][0]) continue;          // never show empty slots
         side_add(SIDE_ITEM, path_name(g_recents[i]), g_recents[i],
-                 !place_ok(g_recents[i]));
+                 !side_ok(g_recents[i]));
         shown++;
     }
     // Always reserve RECENT_MAX slots: rows below (Quick access, Storage,
@@ -14920,6 +15143,7 @@ static char g_hp_rowvid[1024];
 static bool hp_is_video(const char* name);
 static void hp_note(const DirEntry* e, int x, int s, int ry, int rh,
                     const InputState* in) {
+    if (!g_opt_hover_prev) return;            // Settings: switched off
     if (!e->is_directory && g_hp_vids_n < HP_VID_MAX && hp_is_video(e->name) &&
         !pj_path_busy(e->path)) {
         video_play_warm();                     // MF + GPU ready before a hover
@@ -14939,6 +15163,7 @@ static void hp_note(const DirEntry* e, int x, int s, int ry, int rh,
     if (in->left_down || in->x < hx - pad || in->x >= hx + hw + pad ||
         in->y < ry || in->y >= ry + rh)
         return;
+    if (g_zoom_pop_shown && inside(&g_zoom_pop_r, in->x, in->y)) return;
     if (!hp_kind(e) || pj_path_busy(e->path)) return;   // still being copied
     g_hp_e = *e;
     g_hp_icon = (RectI){x, ry + (rh - s) / 2, s, s};
@@ -14959,6 +15184,25 @@ static void hp_action(const InputState* in) {
     snprintf(g_hp_dis, sizeof g_hp_dis, "%s", g_hp_on ? g_hp_e.path : "");
     g_hp_dis_x = in->x;
     g_hp_dis_y = in->y;
+}
+// The wait chosen in Settings: true once the mouse has been on this file
+// that long.  NULL = on no file; every file starts its own wait.
+static bool g_hp_soon = false;         // due in a moment: keep frames coming
+static bool g_hp_tip = false;          // a long wait: the small info tip may show
+static bool hp_due(const char* path, DWORD now) {
+    static char on[1024];
+    static DWORD since;
+    g_hp_soon = g_hp_tip = false;
+    if (!path) { on[0] = '\0'; return false; }
+    if (_stricmp(on, path) != 0) {
+        snprintf(on, sizeof on, "%s", path);
+        since = now;
+    }
+    int left = g_hp_delay * 1000 - (int)(now - since);
+    if (left <= 0) return true;
+    g_hp_soon = left <= 600;           // (an idle window repaints every 500 ms)
+    g_hp_tip = g_hp_delay >= 5;
+    return false;
 }
 static bool hp_dismissed(const InputState* in) {
     if (!g_hp_dis_on) return false;
@@ -16698,15 +16942,23 @@ static void draw_settings(const Layout* L, const InputState* in);   // settings_
 
 // The vertical zoom slider pops up while the pointer is on the view / zoom
 // controls, while it is dragged, and for ~100 frames after a wheel zoom.
-// Its own empty spot never opens it: the pointer there only KEEPS an
-// already open slider up (moving from the buttons onto it).
-static bool g_zoom_pop_shown = false;   // drawn on the last frame
+// Like a player's volume bar: once open it stays while the pointer is on the
+// buttons, on the slider, or on the way between them (the zone, with some
+// room at the sides), and waits a moment after the pointer left.  Its empty
+// spot alone never opens it.
 static bool zoom_pop_visible(const Layout* L, const InputState* in) {
-    return g_size_drag ||
-           tick_before(g_zoom_pop_until) ||
-           inside(&L->view_btn, in->x, in->y) ||
-           inside(&L->zoom_lbl, in->x, in->y) ||
-           (g_zoom_pop_shown && inside(&L->zoom_pop, in->x, in->y));
+    const RectI* r = &L->zoom_pop;
+    int m = SC(16);
+    g_zoom_pop_r = *r;
+    g_zoom_pop_zone = (RectI){r->x - m, r->y - m, r->w + 2 * m,
+                              L->status.y + L->status.h - (r->y - m)};
+    bool on = g_size_drag || inside(&L->view_btn, in->x, in->y) ||
+              inside(&L->zoom_lbl, in->x, in->y) ||
+              (g_zoom_pop_shown && inside(&g_zoom_pop_zone, in->x, in->y));
+    static bool was_on = false;
+    if (was_on && !on) g_zoom_pop_until = tick_in(ZOOM_POP_GRACE);
+    was_on = on;
+    return on || tick_before(g_zoom_pop_until);
 }
 
 static void draw_zoom_pop(const Layout* L, const InputState* in) {
@@ -17020,6 +17272,14 @@ static FolderView folder_view_from_app(void);
 static void app_push_folder(const FolderView* fv);
 static void pane_sync_active(void);
 static void activate_pane(Pane* p);
+static Pane* pane_lock_live(void);                // the pane a click holds
+static void pane_lock_set(Pane* p);
+static Pane* g_lock_press = NULL;   // this press began in the held pane ...
+static bool  g_lock_free = false;   // ... on an empty spot or on the file that
+                                    // was selected already: release lets go
+static int   g_lock_x = 0, g_lock_y = 0;
+static Pane* g_lock_gone = NULL;    // let go by the last click (a double click
+static DWORD g_lock_gone_t = 0;     // that follows takes it back)
 static void pane_wake_tree(Pane* p);
 static void render_pane_tree(Pane* p, RectI content, const Layout* win);
 static void draw_search_popup(const Layout* L, const InputState* in);
@@ -17768,7 +18028,7 @@ static DWORD WINAPI fs_size_thread(LPVOID arg) {
 }
 static void draw_info_tip(const Layout* L, const InputState* in) {
     g_it_pending = false;
-    bool ok = g_it_cand && !g_hp_on && !in->left_down &&
+    bool ok = g_it_cand && (!g_hp_on || g_hp_tip) && !in->left_down &&
               !overlay_owns_input() && g_rename_vi < 0 && cursor_in_app() &&
               !is_this_pc(g_app.current_path);
     if (!ok) { g_it_path[0] = '\0'; return; }
@@ -17855,6 +18115,7 @@ static void draw_hover_preview(const Layout* L, const InputState* in) {
     if (show && !platform_offscreen_mode() && GetCursorPos(&cp) &&
         GetAncestor(WindowFromPoint(cp), GA_ROOT) != (HWND)g_app.hwnd)
         show = false;
+    if (!hp_due(show ? g_hp_e.path : NULL, GetTickCount())) show = false;
     if (!show) {
         g_hp_last[0] = '\0';
         goto out;
@@ -18024,6 +18285,7 @@ static void paint(void) {
     if (w <= 0 || h <= 0 || !g_app.renderer) return;
 
     if (g_exm) ex_theme_tick();
+    if (InterlockedCompareExchange(&g_nok_st, 0, 2) == 2) build_sidebar();
     else ex_qa_pump();
     Layout L;
     compute_layout(&L, w, h);
@@ -20458,6 +20720,20 @@ static bool open_with_shell(const char* path, const char* name) {
     sei.lpFile  = wp;
     sei.lpDirectory = NULL;
     sei.nShow   = SW_SHOWNORMAL;
+
+    // 0. a picture / video: the same launch, plus the folder it is in, so
+    //    the photo app can step to the next and previous one.
+    if (shell_is_media(path)) {
+        char par[1024];
+        bool here = parent_path(path, par, sizeof par) &&
+                    _stricmp(par, g_app.current_path) == 0;
+        if (shell_open_in_folder(g_app.hwnd, wp, here ? g_app.sort_key : SORT_NAME,
+                                 here ? g_app.sort_dir : 1)) {
+            printf("[open] ok '%s' (with its folder)\n", path);
+            return true;
+        }
+        printf("[open] with folder failed: win32=%lu\n", (unsigned long)GetLastError());
+    }
 
     // 1. default verb = Explorer double-click
     sei.lpVerb = NULL;
@@ -23676,12 +23952,14 @@ static ShmNode* g_xm_shell = NULL;    // that snapshot (icons owned by svc)
 static int    g_xm_shell_n = 0;
 static char   g_xm_q[96];             // search query
 static unsigned long g_xm_opened = 0; // tick it opened
-#define XM_WAIT_MS 3000                // longest wait for the system rows
+static bool   g_xm_kept = false;      // those are remembered rows (menu_cache.c)
+#include "menu_cache.c"
+#define XM_WAIT_MS 400                 // longest wait for the system rows
 // Visible yet?  Only once the shell's rows are known (or it failed / took
 // too long / there is no shell request): the menu then appears ONCE, in
 // its final shape - never a short menu that is swapped for the full one.
 static bool xm_ready(void) {
-    if (!g_xm_gen || g_xm_ver != 0) return true;
+    if (!g_xm_gen || g_xm_ver != 0 || g_xm_kept) return true;
     // Explorer's short menu shows at once; late system rows join it
     return GetTickCount() - g_xm_opened > (g_exm && !g_ex_more ? 250 : XM_WAIT_MS);
 }
@@ -24215,6 +24493,7 @@ static int xm_row_at(int k, int x, int y) {
 }
 
 static void xm_free_shell(void) {
+    g_xm_kept = false;
     free(g_xm_shell);
     g_xm_shell = NULL;
     g_xm_shell_n = 0;
@@ -24230,6 +24509,17 @@ static void xm_close(void) {
     if (g_xm_gen) shmsvc_release(g_xm_gen); // then let the service free them
     g_xm_gen = 0;
     g_xm_ver = 0;
+}
+
+// Ask Windows for the rows; the remembered ones show meanwhile.
+static void xm_ask(char** ps, int n, bool bg, bool ext, bool dir) {
+    g_xm_gen = shmsvc_request(ps, n, bg, ext);
+    if (!g_xm_gen) return;
+    shmsvc_hurry(true);
+    xc_key(ps, n, bg, ext, dir, g_xm_key, sizeof g_xm_key, g_xm_name, sizeof g_xm_name);
+    xm_free_shell();
+    g_xm_shell = xc_get(g_xm_key, g_xm_name, &g_xm_shell_n);
+    g_xm_kept = g_xm_shell != NULL;
 }
 
 static void xm_open_common(int x, int y) {
@@ -24263,7 +24553,7 @@ static void xm_open_items(int view_idx, bool is_dir, int x, int y) {
     bool ext = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     // (drives in This PC too: Eject, Format, BitLocker... come from the shell)
     if (n > 0)
-        g_xm_gen = shmsvc_request(ps, n, false, ext);
+        xm_ask(ps, n, false, ext, g_xm_dir);
     sel_paths_free(ps, n);
     xm_open_common(x, y);
 }
@@ -24278,7 +24568,7 @@ static void xm_open_bg(int x, int y) {
     g_xm_dir = false;
     bool ext = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     char* one[1] = {(char*)shell_name(g_app.current_path)};   // This PC too
-    g_xm_gen = shmsvc_request(one, 1, true, ext);
+    xm_ask(one, 1, true, ext, false);
     xm_open_common(x, y);
 }
 
@@ -24287,6 +24577,7 @@ static void xm_pump(void) {
     if (!g_xm_open || !g_xm_gen) return;
     int v = shmsvc_version(g_xm_gen);
     if (v == 0 || v == g_xm_ver) return;
+    if (v == 1 && g_xm_kept) return;        // the kept rows are complete: wait
     if (v < 0) {                            // the shell had nothing: ours only
         g_xm_ver = -1;
         xm_free_shell();
@@ -24301,11 +24592,33 @@ static void xm_pump(void) {
     g_xm_shell = nodes;
     g_xm_shell_n = n;
     g_xm_ver = got;
-    // keep the open submenu chain: node ids of shell rows are stable across
-    // versions (phase 2 only appends), app rows come first and never move
+    if (got == 2) xc_store(g_xm_key, g_xm_name, nodes, n);
+    // keep the open submenu chain and the marked rows, by their names
+    char sub[XP_MAX][128], hov[XP_MAX][128];
+    for (int k = 0; k < g_xp_n; k++) {
+        const XPanel* p = &g_xp[k];
+        bool on = p->hover >= 0 && p->hover < p->nrows && p->rows[p->hover] < g_xn_n;
+        snprintf(hov[k], sizeof hov[k], "%s", on ? g_xn[p->rows[p->hover]].label : "");
+        snprintf(sub[k], sizeof sub[k], "%s", k && p->node < g_xn_n ? g_xn[p->node].label : "");
+    }
     xm_rebuild();
-    for (int k = 1; k < g_xp_n; k++)
-        if (g_xp[k].node >= g_xn_n) { g_xp_n = k; break; }
+    for (int k = 0; k < g_xp_n; k++) {
+        XPanel* p = &g_xp[k];
+        if (k) {
+            const XPanel* up = &g_xp[k - 1];
+            int at = -1;
+            for (int r = 0; r < up->nrows && at < 0; r++)
+                if (g_xn[up->rows[r]].kind == XK_SUB && !strcmp(g_xn[up->rows[r]].label, sub[k]))
+                    at = up->rows[r];
+            if (at < 0) { g_xp_n = k; break; }
+            p->node = at;
+        }
+        xm_panel_rows(p);
+        if (!hov[k][0]) continue;
+        p->hover = -1;
+        for (int r = 0; r < p->nrows && p->hover < 0; r++)
+            if (!strcmp(g_xn[p->rows[r]].label, hov[k])) p->hover = r;
+    }
 }
 
 static void xm_run_node(int node);
@@ -24326,6 +24639,16 @@ static void xm_run_node(int node) {
         return;
     }
     int gen = g_xm_gen;
+    // a remembered row has no live id yet: "7-Zip" TAB "CRC SHA" TAB "SHA-1"
+    char way[1024] = "";
+    if (g_xm_kept && nd.act == XA_SHELL) {
+        int ch[12], c = 0;
+        for (int j = node; j >= 0 && c < 12; j = g_xn[j].parent) ch[c++] = j;
+        while (c-- > 0) {
+            size_t u = strlen(way);
+            snprintf(way + u, sizeof way - u, "%s%s", u ? "\t" : "", g_xn[ch[c]].label);
+        }
+    }
     POINT sp = {g_xm_x, g_xm_y};
     ClientToScreen((HWND)g_app.hwnd, &sp);
     g_xm_open = false;
@@ -24339,7 +24662,8 @@ static void xm_run_node(int node) {
         new_snap_take();
         g_new_snap_rename = nd.parent >= 0 && nd.parent < g_xn_n &&
                             _stricmp(g_xn[nd.parent].label, "New") == 0;
-        shmsvc_invoke(gen, nd.sid, sp.x, sp.y);
+        if (way[0]) shmsvc_invoke_named(gen, way, sp.x, sp.y);
+        else shmsvc_invoke(gen, nd.sid, sp.x, sp.y);
         shmsvc_release(gen);                // runs after the invoke (FIFO)
         folder_watch_poke();                // whatever it changed shows up
         set_status("%s", nd.label);
@@ -24587,8 +24911,8 @@ static void xm_draw_panel(int k, const Layout* L) {
     const RectI* r = &p->r;
     if (g_exm) ex_shadow(r);
     else {
-        fill(r->x + SC(3), r->y + SC(4), r->w, r->h, (Color){0, 0, 0, 0.22f});
-        fill(r->x + SC(1), r->y + SC(2), r->w + SC(2), r->h + SC(2), (Color){0, 0, 0, 0.18f});
+        drop_shadow(r, r->x + SC(3), r->y + SC(4), r->w, r->h, 0.22f);
+        drop_shadow(r, r->x + SC(1), r->y + SC(2), r->w + SC(2), r->h + SC(2), 0.18f);
     }
     rrect(r->x, r->y, r->w, r->h, SC(8), P->panel, P->border, 1.0f);
     int pad = SC(5);
@@ -24696,7 +25020,7 @@ static void xm_draw(const Layout* L, const InputState* in) {
     xm_pump();
     if (!g_xm_open || !xm_ready()) return;
     static bool was_fallback = false;     // rebuild once when the wait ends
-    if (g_xm_ver == 0 && !was_fallback) { was_fallback = true; xm_rebuild(); }
+    if (g_xm_ver == 0 && !g_xm_kept && !was_fallback) { was_fallback = true; xm_rebuild(); }
     if (g_xm_ver != 0) was_fallback = false;
     xm_layout();
     for (int k = 0; k < g_xp_n; k++) xm_draw_panel(k, L);
@@ -24715,23 +25039,30 @@ static void xm_draw(const Layout* L, const InputState* in) {
 //   - Running a command from the right-click menu tells the user, once,
 //     which key does the same.
 // ============================================================
+// Help rows that are no command (the guide acts them out too).
+enum { GD_TYPE = CMD_COUNT, GD_MENU, GD_WHEEL, GD_ALTWHEEL, GD_MIDDLE, GD_SIDEBTN,
+       GD_OUT, GD_IN, GD_TAB };
+static void guide_begin(void);
+static void guide_note(int id, RectI r, const char* keys, const char* name, const InputState* in);
+static void guide_draw(const Layout* L, RectI box);
 static bool g_help_open = false;
 static char g_help_q[64];
 static int  g_help_scroll = 0;
 static RectI g_help_panel, g_help_settings_link, g_help_close;
 static int  g_help_content_h = 0, g_help_view_h = 0;
 
-typedef struct { char grp[48]; char keys[64]; char what[128]; } HelpRow;
+typedef struct { char grp[48]; char keys[64]; char what[128]; int id; } HelpRow;
 #define HELP_MAX 200
 static HelpRow* g_help_rows = NULL;
 static int g_help_n = 0;
 
-static void help_add(const char* grp, const char* keys, const char* what) {
+static void help_add(const char* grp, const char* keys, const char* what, int id) {
     if (!g_help_rows || g_help_n >= HELP_MAX || !keys || !keys[0]) return;
     HelpRow* r = &g_help_rows[g_help_n++];
     snprintf(r->grp, sizeof r->grp, "%s", grp);
     snprintf(r->keys, sizeof r->keys, "%s", keys);
     snprintf(r->what, sizeof r->what, "%s", what);
+    r->id = id;
 }
 
 // The CURRENT binding of a registry command as text ("Ctrl+E").
@@ -24765,25 +25096,25 @@ static void help_build(void) {
                 size_t l = strlen(k);
                 snprintf(k + l, sizeof k - l, "  /  %s", k2);
             }
-            help_add(SCAT_NAMES[c], k, e->name);
+            help_add(SCAT_NAMES[c], k, e->name, i);
         }
     }
     // 2) what is not a keyboard shortcut row: Escape, typing, the mouse
     //    and the held-key gestures (every real shortcut is listed above
     //    with the key the user chose)
     const char* G1 = "Moving around";
-    help_add(G1, "Esc", "Close what is open");
-    help_add(G1, "Type a name", "Jump to that file");
-    help_add(G1, "Type in a menu", "Find a command in it");
+    help_add(G1, "Esc", "Close what is open", CMD_ESCAPE);
+    help_add(G1, "Type a name", "Jump to that file", GD_TYPE);
+    help_add(G1, "Type in a menu", "Find a command in it", GD_MENU);
     const char* G3 = "View and window";
-    help_add(G3, "Ctrl+Wheel", "Make icons bigger / smaller");
-    help_add(G3, "Alt+Wheel  /  Hold V + / -", "Make everything bigger / smaller");
+    help_add(G3, "Ctrl+Wheel", "Make icons bigger / smaller", GD_WHEEL);
+    help_add(G3, "Alt+Wheel  /  Hold V + / -", "Make everything bigger / smaller", GD_ALTWHEEL);
     const char* G4 = "Mouse";
-    help_add(G4, "Middle-click a folder", "Open it in a new tab");
-    help_add(G4, "Side buttons", "Back / Forward");
-    help_add(G4, "Drag files out", "Put them in any other app");
-    help_add(G4, "Drop files in", "Bring them into this folder");
-    help_add(G4, "Drag a tab into the files", "Show it side by side");
+    help_add(G4, "Middle-click a folder", "Open it in a new tab", GD_MIDDLE);
+    help_add(G4, "Side buttons", "Back / Forward", GD_SIDEBTN);
+    help_add(G4, "Drag files out", "Put them in any other app", GD_OUT);
+    help_add(G4, "Drop files in", "Bring them into this folder", GD_IN);
+    help_add(G4, "Drag a tab into the files", "Show it side by side", GD_TAB);
 }
 
 static void help_open(void) {
@@ -24828,7 +25159,7 @@ static int help_chips(const char* keys, int x, int y, int px, bool draw) {
 }
 
 static void draw_help(const Layout* L, const InputState* in) {
-    (void)in;
+    guide_begin();
     int ww = 0, hh = 0;
     platform_window_size(&ww, &hh);
     fill(0, 0, ww, hh, (Color){0, 0, 0, 0.55f});
@@ -24842,7 +25173,7 @@ static void draw_help(const Layout* L, const InputState* in) {
     rrect(px, py, pw, ph, SC(10), P->panel, P->border, 1.0f);
     // header
     text_px("Keyboard shortcuts", px + SC(24), py + SC(18), L->text_med + SC(4), P->text);
-    text_px("Everything NovaFile can do from the keyboard and the mouse.  "
+    text_px("Rest the mouse on a line to see what it does.  "
             "Press F1 anytime.", px + SC(24), py + SC(46), L->text_small, P->dim);
     g_help_close = (RectI){px + pw - SC(40), py + SC(14), SC(26), SC(26)};
     {
@@ -24917,6 +25248,12 @@ static void draw_help(const Layout* L, const InputState* in) {
             last = r->grp;
         }
         if (y + rowh >= top - rowh && y <= bot) {
+            RectI row = {x - SC(6), y, colw + SC(12), rowh};
+            if (in->y >= top && in->y < bot) {
+                if (inside(&row, in->x, in->y))
+                    rrect(row.x, row.y, row.w, row.h, SC(5), P->row_hover, COLOR_BLACK, 0.0f);
+                guide_note(r->id, row, r->keys, r->what, in);
+            }
             help_chips(r->keys, x, y + (rowh - (L->text_small + SC(8))) / 2,
                        L->text_small, true);
             char fw2[160];
@@ -24935,6 +25272,7 @@ static void draw_help(const Layout* L, const InputState* in) {
     int maxs = g_help_content_h - g_help_view_h;
     if (maxs < 0) maxs = 0;
     if (g_help_scroll > maxs) g_help_scroll = maxs;
+    guide_draw(L, g_help_panel);
 }
 
 static void help_key(InputState* in) {
@@ -25513,7 +25851,9 @@ static bool file_drag_tick(InputState* in) {
                 g_self_drop_t = GetTickCount();
                 platform_discard_dropped();      // an echo already parked
                 set_status("%s", "");
+                Pane* held = pane_lock_live();   // the hold stays where it is
                 drop_apply(ps, n, cp.x, cp.y);
+                if (held && held != g_active_pane) activate_pane(held);
                 folder_watch_poke();
                 sel_paths_free(ps, n);
                 return true;
@@ -25730,10 +26070,36 @@ static void draw_marquee(const Layout* L) {
 // Focus follows the mouse between panes (see the call in handle_mouse).
 // L = the WINDOW layout (the pane rects are fresh from this frame).
 static int g_ph_x = -1, g_ph_y = -1;
+
+// A CLICK keeps a pane: until it is let go, the mouse can travel over the
+// other panes (and scroll them) without taking the focus away.  Let go = a
+// second click: on the file that is selected already or on an empty spot.
+// A click in another pane moves the hold there.  Only one pane of a tab is held.
+static Pane* locked_leaf(Pane* p) {
+    if (!p) return NULL;
+    if (p->kind == PN_LEAF) return p->locked ? p : NULL;
+    Pane* a = locked_leaf(p->left);
+    return a ? a : locked_leaf(p->right);
+}
+static Pane* pane_lock_live(void) {
+    if (!g_opt_pane_hover || !g_pane_root || g_pane_root->kind == PN_LEAF) return NULL;
+    return locked_leaf(g_pane_root);
+}
+static void pane_lock_set(Pane* p) {           // NULL = let go
+    Pane* old;
+    while ((old = locked_leaf(g_pane_root)) != NULL) old->locked = false;
+    if (p) p->locked = true;
+}
 static void pane_hover_tick(const Layout* L, const InputState* in) {
     bool moved = in->x != g_ph_x || in->y != g_ph_y;
     g_ph_x = in->x;
     g_ph_y = in->y;
+    Pane* held = pane_lock_live();
+    if (held) {                     // a shortcut / menu went to another pane
+        if (g_active_pane && held != g_active_pane) pane_lock_set(g_active_pane);
+        return;
+    }
+    if (g_zoom_pop_shown && inside(&g_zoom_pop_zone, in->x, in->y)) return;
     if (!moved || !g_opt_pane_hover || !g_pane_root) return;
     if (pane_count(g_pane_root) < 2) return;
     if (in->left_down || in->left_click || in->right_click || in->middle_click)
@@ -25756,11 +26122,46 @@ static void pane_hover_tick(const Layout* L, const InputState* in) {
     if (hit && hit->kind == PN_LEAF && hit != g_active_pane) activate_pane(hit);
 }
 
+// The wheel over ANOTHER pane while one is held: scroll that pane where it
+// is, without making it the active one.  Its state is swapped in for the
+// moment, the way render_pane_view draws it.
+static bool pane_wheel_other(const Layout* L, const InputState* in) {
+    if (!pane_lock_live() || pane_max_live() || in->x < g_content.x ||
+        in->x >= g_content.x + g_content.w || in->y < g_content.y ||
+        in->y >= g_content.y + g_content.h) return false;
+    Pane* p = pane_at_point(g_pane_root, in->x, in->y);
+    if (!p || p->kind != PN_LEAF || p == g_active_pane) return false;
+    FolderView keep = folder_view_from_app();
+    app_push_folder(&p->folder);
+    Layout O = *L;
+    pane_list_metrics(&O, pane_body_rect(p));
+    g_app.scroll -= in->wheel * (ex_compact() ? (O.hlist ? 1 : 4) : mode_is_grid() ? 2 : 6);
+    clamp_scroll(&O);
+    p->folder.scroll = g_app.scroll;
+    app_push_folder(&keep);
+    return true;
+}
+
+// The release of a "second click" in the held pane (never of a drag).
+static void pane_lock_tick(const InputState* in) {
+    if (!g_lock_free || in->left_click) return;
+    int dx = in->x - g_lock_x, dy = in->y - g_lock_y;
+    if (dx * dx + dy * dy > 16) g_lock_free = false;
+    if (!g_lock_free || in->left_down) return;
+    g_lock_free = false;
+    if (!g_lock_press || g_lock_press != pane_lock_live()) return;
+    pane_lock_set(NULL);
+    g_lock_gone = g_lock_press;
+    g_lock_gone_t = GetTickCount();
+    set_status("Side let go");
+}
+
 static void handle_mouse(const Layout* L, InputState* in) {
     // A close is pending (X just clicked): the window is inert for one
     // double-click interval so the trailing click of a double-click is
     // absorbed here instead of falling through to the window behind.
     if (g_close_pending) return;
+    pane_lock_tick(in);
     if (file_drag_tick(in)) return;       // a row press grew into a drag
     if (g_mq_armed) {                     // empty-space press: the box
         Layout ml;
@@ -26408,7 +26809,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
     RectI content = L->list;
     g_content = content;
     compute_pane_tree_layout(g_pane_root, content);
-    bool zoom_pop_open = tick_before(g_zoom_pop_until);
+    bool zoom_pop_open = g_zoom_pop_shown;
     // Clicking a divider is NOT a click on either pane (spec: grabbing the
     // bar away from its handle does nothing at all - not even a focus flip).
     // A press INSIDE an open centered popup is likewise NOT a pane click:
@@ -26422,7 +26823,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
     if (!g_drag_split && !g_splitter_drag && !g_tab_drag && g_active_pane &&
         g_active_pane->kind == PN_LEAF &&
         (in->left_click || in->double_click || in->middle_click ||
-         (in->wheel != 0 && !in->ctrl_pressed)) &&
+         (in->wheel != 0 && !in->ctrl_pressed && !pane_lock_live())) &&
         !(zoom_pop_open && inside(&L->zoom_pop, in->x, in->y)) &&
         !on_divider && !on_popup &&
         in->x >= content.x && in->x < content.x + content.w &&
@@ -26430,6 +26831,22 @@ static void handle_mouse(const Layout* L, InputState* in) {
         Pane* hit = pane_at_point(g_pane_root, in->x, in->y);
         if (hit && hit != g_active_pane && hit->kind == PN_LEAF)
             activate_pane(hit);
+        if (in->left_click) {
+            Pane* held = pane_lock_live();
+            g_lock_free = false;
+            g_lock_press = hit == held ? held : NULL;
+            g_lock_x = in->x;
+            g_lock_y = in->y;
+            // a double click opens something: it is not "click again"
+            if (in->double_click && !held && hit && hit == g_lock_gone &&
+                GetTickCount() - g_lock_gone_t <= GetDoubleClickTime() + 100)
+                pane_lock_set(hit);
+            if (hit && hit != held && hit->kind == PN_LEAF && !in->double_click &&
+                g_opt_pane_hover && pane_count(g_pane_root) > 1) {
+                pane_lock_set(hit);
+                set_status("Side selected. Click again to let it go");
+            }
+        }
     }
     // ---- SEARCH POPUP overlay: it floats over the ACTIVE pane's body, so
     //      while it is open it takes the press FIRST. A press inside the
@@ -27113,6 +27530,8 @@ static void handle_mouse(const Layout* L, InputState* in) {
             nv_slider(L, in->y);
             return;
         }
+        // its edge: never a click on the file behind it
+        if (g_zoom_pop_shown && inside(&L->zoom_pop, in->x, in->y)) return;
 
         // nav icons: back | forward | up | refresh (same order they draw)
         for (int i = 0; i < NAV_BTN_COUNT; i++) {
@@ -27308,6 +27727,9 @@ static void handle_mouse(const Layout* L, InputState* in) {
                           g_app.view_mode == MODE_LIST || ex_compact()) && !ex_tiles() &&
                          !in->ctrl_pressed && !in->shift_pressed &&
                          in->x > row_name_right(L, idx) + SC(8);
+            g_lock_free = g_lock_press && g_app.selected == idx && g_sel_n <= 1 &&
+                          !in->ctrl_pressed && !in->shift_pressed &&
+                          !in->double_click && g_app.view_mode != MODE_TREE;
             // Multi-selection: Ctrl toggles the row, Shift takes the range
             // from the current anchor, a plain click makes it the only one.
             if (blank) {
@@ -27392,6 +27814,7 @@ static void handle_mouse(const Layout* L, InputState* in) {
                 g_app.selected = -1;
             }
             if (!in->double_click) mq_arm(L, in);
+            g_lock_free = g_mq_armed && g_lock_press && !in->ctrl_pressed;
         }
         return;
     }
@@ -27417,6 +27840,8 @@ static void handle_mouse(const Layout* L, InputState* in) {
             if (g_side_scroll > L->side_scroll_max)
                 g_side_scroll = L->side_scroll_max;
             if (g_side_scroll < 0) g_side_scroll = 0;
+        } else if (pane_wheel_other(L, in)) {
+            // a held pane keeps the focus: the one under the mouse scrolled
         } else {
             int step = mode_is_grid() ? 2 : 6;            // 2x faster
             if (ex_compact()) step = L->hlist ? 1 : 4;
@@ -27521,7 +27946,9 @@ static void drop_pump(void) {
     int dx = 0, dy = 0;
     int n = platform_take_dropped(&v, &dx, &dy);
     if (n <= 0) return;
+    Pane* held = pane_lock_live();       // dropping into a pane does not move the hold
     if (!self_drop_echo(v, n)) drop_apply(v, n, dx, dy);
+    if (held && held != g_active_pane) activate_pane(held);
     for (int i = 0; i < n; i++) free(v[i]);
     free(v);
 }
@@ -33076,6 +33503,28 @@ static void run_selftest(void) {
         platform_window_size(&w, &h);
         Layout L;
         compute_layout(&L, w, h);
+        {   // the slider survives the way from the % up to it
+            InputState z;
+            memset(&z, 0, sizeof z);
+            int zx = L.zoom_lbl.x + L.zoom_lbl.w / 2, bad = 0;
+            g_zoom_pop_until = 0;
+            g_zoom_pop_shown = false;
+            z.x = zx; z.y = L.zoom_pop_track.y + SC(20);
+            if (zoom_pop_visible(&L, &z)) bad |= 1;          // never opens by itself
+            for (z.y = L.zoom_lbl.y + L.zoom_lbl.h / 2; z.y >= L.zoom_pop.y; z.y--) {
+                g_zoom_pop_shown = zoom_pop_visible(&L, &z);
+                g_zoom_pop_until = 0;                        // no help from the timer
+                if (!g_zoom_pop_shown) bad |= 2;
+            }
+            z.x = L.zoom_pop.x - SC(80);
+            g_zoom_pop_shown = zoom_pop_visible(&L, &z);
+            if (!g_zoom_pop_shown) bad |= 4;                 // waits a moment
+            g_zoom_pop_until = 0;
+            g_zoom_pop_shown = zoom_pop_visible(&L, &z);
+            if (g_zoom_pop_shown) bad |= 8;                  // then it goes
+            printf("[selftest] zoom slider stays under the mouse: %s\n", bad ? "FAILED" : "ok");
+            if (bad) printf("[selftest] FAIL: zoom slider hover (%d)\n", bad);
+        }
         float lo = zoom_at_y(&L, L.zoom_pop_track.y + L.zoom_pop_track.h);
         float hi = zoom_at_y(&L, L.zoom_pop_track.y);
         float mid = zoom_at_y(&L, y_for_zoom(&L, 1.5f));
@@ -35627,6 +36076,57 @@ static void run_selftest(void) {
                 handle_mouse(&M, &f);
                 PH_EXPECT(g_active_pane == A, "switched off = click to activate");
                 g_opt_pane_hover = true;
+                // a click holds a pane: the mouse no longer takes it away
+                InputState c;
+                RectI bb = pane_body_rect(B);
+                int ey = bb.y + PANE_TITLE_H / 2;
+                #define PH_CLICK(px, py) do { memset(&c, 0, sizeof c); c.x = (px); c.y = (py); \
+                    c.left_click = c.left_down = true; handle_mouse(&M, &c); \
+                    c.left_click = c.left_down = false; handle_mouse(&M, &c); \
+                    g_addr_popup_open = false; blur_fields(); } while (0)
+                pane_lock_set(NULL);
+                PH_CLICK(bb.x + SC(10), ey);
+                PH_EXPECT(g_active_pane == B && pane_lock_live() == B, "a click holds the pane");
+                f.x = ax; f.y = ay; handle_mouse(&M, &f);
+                f.x = ax + 5; handle_mouse(&M, &f);
+                PH_EXPECT(g_active_pane == B, "a held pane ignores hovering");
+                int s0 = B->folder.scroll;
+                f.wheel = -1; handle_mouse(&M, &f); f.wheel = 0;
+                PH_EXPECT(g_active_pane == B && g_app.scroll == s0,
+                          "the wheel over another pane keeps the hold");
+                RectI ab = pane_body_rect(A);
+                PH_CLICK(ab.x + SC(10), ab.y + PANE_TITLE_H / 2);
+                PH_EXPECT(g_active_pane == A && pane_lock_live() == A && !B->locked,
+                          "a click in another pane moves the hold");
+                // empty spot: the strip right of the rows
+                Layout pl;
+                pane_input_build(&pl, &M);
+                int gx = pl.list.x + pl.list.w - SC(4), gy = pl.list.y + pl.list.h - SC(6);
+                if (pl.has_scroll) gx = pl.scroll_track.x - SC(4);
+                if (item_at(&pl, gx, gy) < 0) {
+                    PH_CLICK(gx, gy);
+                    PH_EXPECT(g_active_pane == A && !pane_lock_live(), "a second click lets go");
+                    f.x = bx; f.y = by; handle_mouse(&M, &f);
+                    PH_EXPECT(g_active_pane == B, "after that hovering works again");
+                    // the same file twice = hold, let go; a double click keeps it
+                    pane_lock_set(NULL);
+                    activate_pane(B);
+                    pane_input_build(&pl, &M);
+                    int rx = pl.list.x + SC(60), ry = pl.list.y + pl.list_head_h + SC(6);
+                    if (item_at(&pl, rx, ry) >= 0) {
+                        sel_clear(); g_app.selected = -1;
+                        PH_CLICK(rx, ry);
+                        PH_EXPECT(pane_lock_live() == B, "a click on a file holds its pane");
+                        PH_CLICK(rx, ry);
+                        PH_EXPECT(!pane_lock_live(), "the same file again lets go");
+                        PH_CLICK(rx, ry);
+                        PH_CLICK(rx, ry + pl.row_h);
+                        PH_EXPECT(pane_lock_live() == B, "another file keeps the hold");
+                    }
+                    g_fdrag_armed = false;
+                } else printf("[selftest]   (no empty spot at %d,%d)\n", gx, gy);
+                pane_lock_set(NULL);
+                #undef PH_CLICK
             }
             #undef PH_EXPECT
             printf("[selftest]   pane follows the mouse %d/%d: %s\n", hc - hf, hc,
@@ -41270,6 +41770,8 @@ static void pane_close_active(void) {
     // and pane_free() then releases the victim's exactly once.
     activate_pane(next);
     pane_free(victim);
+    if (g_pane_root->kind == PN_LEAF)     // one pane left: nothing to hold, and
+        g_pane_root->locked = false;      // a later split starts free
 
     compute_pane_tree_layout(g_pane_root, g_content);
     printf("[tile] close pane -> %d panes\n", pane_count(g_pane_root));
@@ -41643,6 +42145,14 @@ static void render_pane_view(Pane* p, const Layout* win) {
         dim.a = 0.42f;
         fill(b.x, b.y + PANE_TITLE_H, b.w, b.h - PANE_TITLE_H, dim);
     }
+    if (total > 1 && p->locked && p == pane_lock_live()) {   // held: a frame
+        RectI b = pane_body_rect(p);
+        int t = SC(2);
+        fill(b.x, b.y, b.w, t, P->accent);
+        fill(b.x, b.y + b.h - t, b.w, t, P->accent);
+        fill(b.x, b.y, t, b.h, P->accent);
+        fill(b.x + b.w - t, b.y, t, b.h, P->accent);
+    }
 
     if (swapped) app_push_folder(&keep);   // hand g_app back to the active pane
 }
@@ -42001,6 +42511,8 @@ static bool app_work_busy(void) {
         g_tc_rn > 0 ||
         InterlockedCompareExchange(&g_tc_inflight, 0, 0) > 0)
         return true;                         // icons / thumbnails landing
+    if (g_set_open && g_sp_demo_on) return true;             // the moving example
+    if ((g_set_open || g_help_open) && g_gd_on) return true; // the guide
     if (g_srch_state == SRCH_RUN) return true;               // folder scan
     if (paste_busy()) return true;                           // copy / move
     if (del_busy()) return true;                             // delete
@@ -42022,6 +42534,7 @@ static bool app_anim_busy(void) {
     if (g_side_anim != (g_opt_sidebar ? 1.0f : 0.0f)) return true;   // sliding
     if (g_tip_pending) return true;                                  // tooltip due
     if (g_it_pending) return true;                                   // info tip due
+    if (g_hp_soon) return true;                                      // hover preview due
     return false;
 }
 
@@ -42035,6 +42548,8 @@ static int app_beat_ms(void) {
         return BEAT_CARET_MS;
     return BEAT_IDLE_MS;
 }
+
+#include "self_care.c"
 
 #ifdef NOVA_DEMO
 #include "demo_record.c"   // product-video recorder: separate build only
@@ -42059,6 +42574,8 @@ static void app_run(bool selftest) {
             if (!demo_tick(platform_get_input())) break;
             handle_input();
             sug_pump();
+            xc_warm(!platform_get_input()->left_down);
+            care_tick();
             platform_invalidate();
             paint();
             demo_capture();
@@ -42158,24 +42675,11 @@ static void app_run(bool selftest) {
                 update_kick_check(false);
             }
         }
-        // Warm the shell extensions once, in the background, ~3 s after
-        // start: the FIRST right-click then opens with its system rows
-        // in a blink instead of waiting ~1.5 s for the DLLs to load.
-        {
-            static bool warmed = false;
-            static DWORD t_start = 0;
-            if (!t_start) t_start = GetTickCount();
-            if (!warmed && !selftest && !g_bench &&
-                GetTickCount() - t_start > 3000) {
-                warmed = true;
-                const char* home = platform_get_home_directory();
-                if (home && home[0]) {
-                    char* one[1] = {(char*)home};
-                    int wg = shmsvc_request(one, 1, false, false);
-                    if (wg) shmsvc_release(wg);
-                }
-            }
-        }
+        // Learn the right-click menus of what is on screen (menu_cache.c):
+        // the FIRST right-click is then as quick as every later one.
+        if (!selftest) care_tick();
+        if (!selftest && !g_bench)
+            xc_warm(!g_set_open && !g_help_open && !platform_get_input()->left_down);
 
         DWORD now = GetTickCount();
         if (platform_last_activity() > 0 || app_anim_busy()) last_active = now;

@@ -9,7 +9,7 @@
 enum { SP_LOOK = 0, SP_FILES, SP_SEARCH, SP_KEYS, SP_MOUSE, SP_UPD, SP_ABOUT, SP_N };
 enum { SA_NONE = 0, SA_PAGE, SA_SWITCH, SA_STYLE, SA_THEME, SA_SCALE,
        SA_SCALE_RST, SA_LANG, SA_MOD, SA_KEY, SA_KEYVIEW, SA_REBIND, SA_RESET,
-       SA_RUN, SA_RESETALL, SA_TRY, SA_LINK, SA_NEWS };
+       SA_RUN, SA_RESETALL, SA_TRY, SA_LINK, SA_NEWS, SA_DELAY };
 typedef struct { RectI r; int act, arg; } SpHit;
 static SpHit s_sp_hit[128];            // this frame's controls, in Tab order
 static int   s_sp_n = 0;
@@ -119,6 +119,8 @@ static void sp_choice(const Layout* L, RectI r, const char* n, const char* d,
 static void sp_switch(const Layout* L, int id, int x, int y, int w, bool line, const InputState* in) {
     if (line) hline(x + 1, x + w - 1, y, sp_line());
     sp_name(L, g_ents[id].name, g_ents[id].desc, x + SC(16), y, SP_ROW, w - SC(100));
+    if (inside(&s_sp_area, in->x, in->y) && g_set_cap < 0 && !g_set_dd_open)
+        guide_note(id, (RectI){x, y, w, SP_ROW}, NULL, NULL, in);
     RectI sw = {x + w - SC(16) - SC(44), y + (SP_ROW - SC(24)) / 2, SC(44), SC(24)};
     sp_hit(&sw, SA_SWITCH, id, in);
     set_draw_switch(&sw, *g_ents[id].var, true, in);
@@ -236,6 +238,161 @@ static int sp_look(const Layout* L, int x, int y, int w, const InputState* in) {
     return y + 2 * SP_ROW;
 }
 
+// ---- Preview on hover: the wait, and a moving example of what it does ----
+static RectI s_dm_a;                   // the rows it explains (never covered)
+static bool  s_dm_hot = false;         // the mouse is on one of them
+static int   s_dm_secs = 0;            // the wait it shows
+static void sp_demo_note(RectI r, const InputState* in) {
+    if (!s_dm_a.w) s_dm_a = r;
+    else {
+        int y1 = s_dm_a.y + s_dm_a.h > r.y + r.h ? s_dm_a.y + s_dm_a.h : r.y + r.h;
+        if (r.y < s_dm_a.y) s_dm_a.y = r.y;
+        s_dm_a.h = y1 - s_dm_a.y;
+    }
+    if (inside(&r, in->x, in->y) && inside(&s_sp_area, in->x, in->y) && g_set_cap < 0 && !g_set_dd_open)
+        s_dm_hot = true;
+}
+static Color sp_on_accent(void) {
+    return P->accent.r * 0.3f + P->accent.g * 0.59f + P->accent.b * 0.11f > 0.5f
+               ? (Color){0.02f, 0.08f, 0.14f, 1.0f} : COLOR_WHITE;
+}
+// One strip of choices; returns its left edge.
+static int sp_delay(const Layout* L, int right, int y, int h, bool small, const InputState* in) {
+    int c0 = small ? SC(54) : SC(64), cw = small ? SC(34) : SC(50);
+    int w = c0 + (HP_SECS_N - 1) * cw, x = right - w;
+    rrect(x, y, w, h, SC(6), P->field, mixc(sp_line(), P->text, 0.25f), 1.0f);
+    for (int i = 0; i < HP_SECS_N; i++) {
+        RectI c = {i ? x + c0 + (i - 1) * cw : x, y, i ? cw : c0, h};
+        bool on = HP_SECS[i] == g_hp_delay, hv = sp_hit(&c, SA_DELAY, HP_SECS[i], in);
+        if (hv) s_dm_secs = HP_SECS[i];
+        if (on || hv)
+            rrect(c.x + SC(2), c.y + SC(2), c.w - SC(4), c.h - SC(4), SC(5),
+                  on ? P->accent : P->btn_hover, COLOR_BLACK, 0.0f);
+        char b[16];
+        snprintf(b, sizeof b, !i ? "Instant" : small ? "%ds" : "%d sec", HP_SECS[i]);
+        sp_mid(b, c, L->text_small, on ? sp_on_accent() : P->text);
+    }
+    return x;
+}
+static void sp_play_mark(int x, int y, int s, Color c) {     // a triangle
+    for (int i = 0; i < s; i++) {
+        int d = i < s / 2 ? i : s - 1 - i;
+        fill(x, y + i, d * 2 * 9 / 10 + 1, 1, c);
+    }
+}
+static void sp_pointer(int x, int y) {                       // the mouse arrow
+    static const char* const A[] = {
+        "X", "XX", "X.X", "X..X", "X...X", "X....X", "X.....X", "X......X", "X.......X",
+        "X........X", "X.....XXXXX", "X..X..X", "X.X X..X", "XX  X..X", "X    X..X",
+        "     X..X", "      XX"};
+    for (int r = 0; r < (int)(sizeof A / sizeof A[0]); r++)
+        for (int c = 0; A[r][c]; c++)
+            if (A[r][c] != ' ')
+                fill(x + SC(c), y + SC(r), SC(c + 1) - SC(c), SC(r + 1) - SC(r),
+                     A[r][c] == 'X' ? COLOR_BLACK : COLOR_WHITE);
+}
+static void sp_demo_video(RectI r, int t, int len) {         // a car drives past hills
+    sp_clip(&r);
+    fill(r.x, r.y, r.w, r.h, (Color){0.53f, 0.80f, 0.96f, 1});
+    int s = r.h / 5, gy = r.y + r.h * 3 / 4;
+    rrect(r.x + r.w * 3 / 4, r.y + s / 2, s, s, s / 2, (Color){1.0f, 0.85f, 0.30f, 1}, COLOR_BLACK, 0.0f);
+    for (int i = 0; i < 4; i++) {
+        int d = r.h * (i & 1 ? 9 : 7) / 10, hx = r.x + i * r.w * 2 / 5 - r.w * t / len / 3;
+        rrect(hx, gy - d / 2, d * 3 / 2, d * 3 / 2, d * 3 / 4,
+              i & 1 ? (Color){0.36f, 0.66f, 0.36f, 1} : (Color){0.45f, 0.74f, 0.42f, 1}, COLOR_BLACK, 0.0f);
+    }
+    fill(r.x, gy, r.w, r.h, (Color){0.33f, 0.35f, 0.39f, 1});
+    for (int i = 0; i < 9; i++)
+        fill(r.x + i * r.w / 6 - r.w * t / len, gy + r.h / 9, r.w / 12, r.h / 40 + 1, (Color){0.9f, 0.9f, 0.9f, 1});
+    int cw = r.w / 4, ch = r.h / 9, cx = r.x + r.w / 10 + (r.w * 6 / 10) * t / len, cy = gy - ch / 2;
+    Color red = {0.86f, 0.22f, 0.20f, 1};
+    rrect(cx + cw / 5, cy - ch, cw / 2, ch * 3 / 2, ch / 2, red, COLOR_BLACK, 0.0f);
+    rrect(cx, cy, cw, ch, ch / 3, red, COLOR_BLACK, 0.0f);
+    for (int i = 0; i < 2; i++)
+        rrect(cx + cw / 8 + i * cw / 2, cy + ch / 2, ch, ch, ch / 2, (Color){0.10f, 0.10f, 0.12f, 1}, COLOR_WHITE, 1.0f);
+    fill(r.x, r.y + r.h - SC(3), r.w, SC(3), (Color){0, 0, 0, 0.35f});
+    fill(r.x, r.y + r.h - SC(3), r.w * t / len, SC(3), red);
+    sp_clip(NULL);
+}
+static void sp_demo_draw(const Layout* L) {
+    static DWORD t0;
+    static int secs = -1;
+    bool was = g_sp_demo_on;
+    DWORD now = GetTickCount();
+    g_sp_demo_on = s_dm_hot;
+    if (!s_dm_hot) return;
+    if (!was || secs != s_dm_secs) { t0 = now; secs = s_dm_secs; }   // from the start
+    int w = SC(348), h = SC(214), x = s_dm_a.x + s_dm_a.w - w, y = s_dm_a.y + s_dm_a.h + SC(8);
+    if (y + h > s_set_panel.y + s_set_panel.h - SC(6)) y = s_dm_a.y - SC(8) - h;
+    if (y < s_set_panel.y + SC(6)) y = s_set_panel.y + SC(6);
+    fill(x + SC(4), y + SC(6), w, h, (Color){0, 0, 0, 0.16f});
+    rrect(x, y, w, h, SC(10), P->panel, P->accent, 1.5f);
+    char cap[80];
+    if (!g_opt_hover_prev) snprintf(cap, sizeof cap, "It is off now. Turn it on to get this");
+    else if (!secs) snprintf(cap, sizeof cap, "Point at an icon: it opens big at once");
+    else snprintf(cap, sizeof cap, "Point at an icon: it opens big after %d second%s", secs, secs == 1 ? "" : "s");
+    sp_fit(cap, x + SC(14), y + SC(11), L->text_small, w - SC(28), P->text);
+    RectI in = {x + SC(12), y + SC(34), w - SC(24), h - SC(46)};
+    rrect(in.x, in.y, in.w, in.h, SC(6), P->bg, sp_line(), 1.0f);
+
+    // move, wait, play, a short rest - and again
+    int mv = 900, wt = secs ? 1500 : 60, pl = 3000, t = (int)((now - t0) % (DWORD)(mv + wt + pl + 300));
+    static const char* const N[] = {"Beach.jpg", "Trip.mp4", "Notes.txt", "Zoo.png"};
+    int rh = in.h / 4, is = SC(22);
+    for (int i = 0; i < 4; i++) {
+        int ry = in.y + i * rh, ix = in.x + SC(12), iy = ry + (rh - is) / 2;
+        if (i == 1 && t >= mv) rrect(in.x + SC(4), ry + SC(3), in.w - SC(8), rh - SC(6), SC(4), P->row_hover, COLOR_BLACK, 0.0f);
+        Color c = i == 0 ? (Color){0.30f, 0.65f, 0.90f, 1} : i == 1 ? (Color){0.20f, 0.22f, 0.28f, 1}
+                : i == 2 ? (Color){0.96f, 0.96f, 0.96f, 1} : (Color){0.45f, 0.72f, 0.42f, 1};
+        rrect(ix, iy, is, is, SC(3), c, sp_mute(), 1.0f);
+        if (i == 1) sp_play_mark(ix + SC(8), iy + SC(6), SC(11), COLOR_WHITE);
+        else if (i == 2)
+            for (int k = 0; k < 3; k++) fill(ix + SC(5), iy + SC(6) + k * SC(4), SC(12), SC(1), (Color){0.5f, 0.5f, 0.5f, 1});
+        else rrect(ix + SC(12), iy + SC(4), SC(6), SC(6), SC(3), (Color){1.0f, 0.88f, 0.40f, 1}, COLOR_BLACK, 0.0f);
+        text_px(N[i], ix + is + SC(10), ry + (rh - L->text_small) / 2, L->text_small, P->text);
+    }
+    int px1 = in.x + SC(24), py1 = in.y + rh + rh / 2, px0 = in.x + in.w * 3 / 5, py0 = in.y + in.h - SC(26);
+    float p = t < mv ? (float)t / (float)mv : 1.0f;
+    p = p * p * (3.0f - 2.0f * p);
+    int px = px0 + (int)((float)(px1 - px0) * p), py = py0 + (int)((float)(py1 - py0) * p);
+    int left = t - mv - wt;
+    if (t >= mv && left < 0 && secs) {                       // the wait, counted
+        RectI b = {px + SC(20), py + SC(12), SC(92), SC(26)};
+        rrect(b.x, b.y, b.w, b.h, SC(6), P->panel, P->accent, 1.0f);
+        char s[24];
+        snprintf(s, sizeof s, "%d of %d sec", 1 + (secs * (t - mv)) / (wt + 1), secs);
+        sp_mid(s, (RectI){b.x, b.y, b.w, b.h - SC(4)}, L->text_small, P->text);
+        fill(b.x + SC(6), b.y + b.h - SC(5), (b.w - SC(12)) * (t - mv) / wt, SC(2), P->accent);
+    }
+    if (left >= 0 && left < pl) {                            // the preview, playing
+        int g = left < 180 ? 60 + 40 * left / 180 : 100;
+        int cw = SC(180) * g / 100, ch = SC(136) * g / 100, cx = in.x + SC(118), cy = in.y + (in.h - ch) / 2;
+        fill(cx + SC(3), cy + SC(4), cw, ch, (Color){0, 0, 0, 0.28f});
+        rrect(cx, cy, cw, ch, SC(6), P->btn, P->border, 1.0f);
+        sp_demo_video((RectI){cx + SC(6), cy + SC(6), cw - SC(12), ch - SC(30)}, left, pl);
+        if (g == 100) sp_mid(N[1], (RectI){cx, cy + ch - SC(22), cw, SC(20)}, L->text_small, P->text);
+    }
+    sp_pointer(px, py);
+}
+#include "guide.c"
+
+// The option on the "Files and tabs" page: the switch, then its wait.
+static int sp_hover(const Layout* L, int x, int y, int w, const InputState* in) {
+    bool on = g_opt_hover_prev, low = w < SC(620);          // narrow: the strip goes below
+    int dh = !on ? 0 : low ? SP_ROW + SC(38) : SP_ROW;
+    sp_box(x, y, w, SP_ROW + dh);
+    sp_switch(L, CMD_HOVER_PREV, x, y, w, false, in);
+    if (on) {
+        int dy = y + SP_ROW, sh = SC(30), k = srow_index(SROW_DELAY);
+        hline(x + 1, x + w - 1, dy, sp_line());
+        int left = sp_delay(L, x + w - SC(16), low ? dy + SP_ROW - SC(4) : dy + (SP_ROW - sh) / 2, sh,
+                            w < SC(400), in);
+        sp_name(L, SROWS[k].name, SROWS[k].desc, x + SC(16), dy, SP_ROW, (low ? x + w : left) - x - SC(28));
+    }
+    sp_demo_note((RectI){x, y, w, SP_ROW + dh}, in);
+    return y + SP_ROW + dh + SC(14);
+}
+
 static int sp_files(const Layout* L, int x, int y, int w, const InputState* in) {
     static const short R[] = {
         CMD_RESTORE_SESSION,
@@ -243,6 +400,7 @@ static int sp_files(const Layout* L, int x, int y, int w, const InputState* in) 
         CMD_BURST,
         CMD_PANE_HOVER,
     };
+    y = sp_hover(L, x, y, w, in);
     y = sp_group(L, R, 4, x, y, w, in);
     if (!g_exm) {                              // (NovaFile style only)
         sp_box(x, y, w, SP_ROW);
@@ -416,6 +574,13 @@ static int sp_keys_page(const Layout* L, int x, int y, int w, const InputState* 
             bool hv = sp_hit(&c, mb ? SA_MOD : SA_KEY, mb ? (int)mb : vk, in);
             Color bg = held ? P->accent : id >= 0 && !dead ? sp_soft() : sp_card();
             if (hv && !held) bg = mixc(bg, P->text, 0.10f);
+            if (hv && id >= 0 && !g_sp_tour) {
+                char gk[24], gm[24], gb[56];
+                set_keyname(vk, gk, sizeof gk);
+                set_mods_str(mods, gm, sizeof gm);
+                snprintf(gb, sizeof gb, "%s%s", gm, gk);
+                guide_note(id, c, gb, NULL, in);
+            }
             Color tc = held ? mixc(P->accent, P->accent.g > 0.55f ? COLOR_BLACK : COLOR_WHITE, 0.92f)
                             : id >= 0 || mb ? P->text : sp_mute();
             rrect(c.x, c.y, c.w, c.h, SC(5), bg, sel ? P->accent : mb ? sp_mute() : sp_line(),
@@ -632,6 +797,7 @@ static void sp_run(int act, int arg) {
     case SA_TRY:       g_sp_try_on = true; break;
     case SA_RESETALL:  set_reset_all_click(); break;
     case SA_LINK:      sp_open_link(arg); break;
+    case SA_DELAY:     g_hp_delay = arg; settings_save(); break;
     }
 }
 
@@ -832,6 +998,9 @@ static void sp_list(const Layout* L, const InputState* in, bool click_ok,
             set_draw_dropdown(L, &dd, TR_LANGS[pane_name_lang()].name,
                               g_set_dd_open, in);
             cxr = dd.x - SC(8);
+        } else if (id == SROW_DELAY) {
+            cxr = sp_delay(L, cxr, cy, ch, cw < SC(640), in) - SC(8);
+            sp_demo_note(r, in);
         } else if (id == SROW_SCALE) {
             RectI tr = {cxr - SC(150), cy + ch / 2 - SC(3), SC(150), SC(6)};
             s_scale_track = tr;
@@ -943,6 +1112,8 @@ static void sp_list(const Layout* L, const InputState* in, bool click_ok,
             }
         }
 
+        if (id == CMD_HOVER_PREV) sp_demo_note(r, in);
+        else if (g_set_cap < 0 && !g_set_dd_open) guide_note(id, r, NULL, NULL, in);
         // ---- name + one-line description ----
         const char* nm = e ? e->name : SROWS[srow_index(id)].name;
         const char* ds = e ? e->desc : SROWS[srow_index(id)].desc;
@@ -957,7 +1128,8 @@ static void sp_list(const Layout* L, const InputState* in, bool click_ok,
         text_px(db, tx0, ny + L->text_med + SC(2), L->text_small, P->dim);
         // the full text on hover when the line had to be cut (or there is
         // a usage note to add)
-        if (row_hov && in->x < tx0 + tw && !tip_buf[0] && ds) {
+        if (row_hov && in->x < tx0 + tw && !tip_buf[0] && ds &&
+            id != CMD_HOVER_PREV && id != SROW_DELAY && !guide_has(id)) {   // (these show an example)
             bool cut = (int)measure_px(ds, L->text_small) > tw;
             const char* how = (e && e->how && !(id == CMD_UPD_SOURCE ||
                                id == CMD_UPD_VER || id == CMD_UPD_STATUS))
@@ -1092,6 +1264,10 @@ static void draw_settings(const Layout* L, const InputState* in) {
     s_set_empty_clear = s_set_clear = s_sp_lang = (RectI){0};
     s_set_sb_track = s_set_sb_thumb = (RectI){0};
     s_sp_n = 0;
+    s_dm_a = (RectI){0};
+    s_dm_hot = false;
+    guide_begin();
+    s_dm_secs = g_hp_delay;
     if (!tick_before(g_set_reset_arm)) g_set_reset_arm = 0;
 
     int mg = SC(12), x = mg, y = mg, w = ww - 2 * mg, h = hh - 2 * mg;
@@ -1158,7 +1334,7 @@ static void draw_settings(const Layout* L, const InputState* in) {
         "Choose how NovaFile looks. The small window shows it",
         "What you see in a folder, and what opens first",
         "Type a word below and see what each switch finds",
-        "Click a colored key to see what it does. Click Ctrl, Alt or Shift for more",
+        "Point at a colored key to see what it does. Click Ctrl, Alt or Shift for more",
         "Two fast ways to move around",
         "Get the newest version, or start again",
         "Who made NovaFile",
@@ -1170,10 +1346,11 @@ static void draw_settings(const Layout* L, const InputState* in) {
         rrect(s_set_close.x, s_set_close.y, s_set_close.w, s_set_close.h, SC(5), P->btn_hover, COLOR_BLACK, 0.0f);
     ex_glyph(0xE8BB, s_set_close, SC(12), P->text);
     char t[80];
-    snprintf(t, sizeof t, "%d setting%s found", g_set_row_n, g_set_row_n == 1 ? "" : "s");
+    if (g_set_near) snprintf(t, sizeof t, "Nothing with exactly these words. These are close");
+    else snprintf(t, sizeof t, "%d setting%s found", g_set_row_n, g_set_row_n == 1 ? "" : "s");
     text_px(g_set_filter[0] ? "Results" : SP_PAGES[g_sp_page].name, cx, y + SC(16), SC(22), P->text);
     bool views = !g_set_filter[0] && g_sp_page == SP_KEYS;
-    sp_fit(g_set_filter[0] ? t : lst ? "Click a key to change it. Use the switch to turn it off" : SUB[g_sp_page],
+    sp_fit(g_set_filter[0] ? t : lst ? "Rest the mouse on a line to see what it does. Click a key to change it" : SUB[g_sp_page],
            cx, y + SC(46), L->text_med, cw - (views ? SC(190) : 0), sp_mute());
     s_sp_area = (RectI){cx - SC(6), y + SC(74), cw + SC(12), h - SC(74) - foot};
     RectI lang = {0};
@@ -1225,6 +1402,8 @@ static void draw_settings(const Layout* L, const InputState* in) {
         lang = s_sp_lang;
     }
     sp_lang_list(L, in, lang, y, h);
+    sp_demo_draw(L);
+    guide_draw(L, s_set_panel);
     sp_fit(g_set_msg[0] ? g_set_msg : "Esc closes this page",
            cx, y + h - foot + (foot - L->text_small) / 2, L->text_small, cw,
            g_set_msg[0] ? P->accent : sp_mute());
@@ -1358,7 +1537,7 @@ static void selftest_settings_pages(void) {
             P_EXP(sp_t_click(SA_THEME, k) && theme_idx() == k, "a colour card is applied");
         static const struct { int page, id; } SW[] = {
             {SP_LOOK, CMD_SIDEBAR}, {SP_FILES, CMD_RESTORE_SESSION}, {SP_FILES, CMD_THUMBS},
-            {SP_FILES, CMD_BURST}, {SP_FILES, CMD_PANE_HOVER}, {SP_SEARCH, CMD_SEARCH_BROAD},
+            {SP_FILES, CMD_BURST}, {SP_FILES, CMD_HOVER_PREV}, {SP_FILES, CMD_PANE_HOVER}, {SP_SEARCH, CMD_SEARCH_BROAD},
             {SP_SEARCH, CMD_SEARCH_WORD}, {SP_SEARCH, CMD_SEARCH_CASE}, {SP_SEARCH, CMD_SEARCH_HL},
             {SP_MOUSE, CMD_ALTGEST}, {SP_MOUSE, CMD_WHEEL}, {SP_UPD, CMD_USAGE}};
         for (int i = 0; i < (int)(sizeof SW / sizeof SW[0]); i++) {
@@ -1375,6 +1554,145 @@ static void selftest_settings_pages(void) {
             for (int k = 0; k < (int)(sizeof SW / sizeof SW[0]); k++) have = have || SW[k].id == i;
             P_EXP(have, g_ents[i].name);
         }
+        // The guide: every command acts itself out, beside what it explains
+        for (int i = 0; i < GD_TAB + 1; i++) {
+            if (i < CMD_COUNT && (g_ents[i].hidden || i == CMD_HOVER_PREV || i == CMD_GESTDOC || i == CMD_STORE ||
+                                  i == CMD_USAGE || g_ents[i].cat == SCAT_UPDATE)) continue;
+            P_EXP(guide_has(i), i < CMD_COUNT ? g_ents[i].name : "a mouse row of the F1 page");
+        }
+        g_opt_hover_prev = true;
+        sp_t_click(SA_PAGE, SP_KEYS);
+        sp_t_click(SA_KEYVIEW, 1);
+        for (int i = 0; i < g_set_row_n; i++) {
+            int id = g_set_rows[i];
+            g_set_scroll = g_set_focus = i;
+            paint();
+            int v = i - g_set_scroll;
+            in->x = s_set_row[v].x + SC(40); in->y = s_set_row[v].y + SC(20);
+            paint();
+            if (!guide_has(id)) continue;
+            P_EXP(g_gd_on && !s_gd_card.w, "it waits a moment first");
+            for (int k = 0; k < 8; k++) { s_gd_t0 -= k ? 450 : GD_WAIT + 100; paint(); }
+            RectI q = s_gd_card, o = s_set_row[v], b = s_set_panel;
+            bool apart = q.y >= o.y + o.h || q.y + q.h <= o.y || q.x >= o.x + o.w || q.x + q.w <= o.x;
+            P_EXP(q.w && apart && q.x >= b.x && q.y >= b.y && q.x + q.w <= b.x + b.w && q.y + q.h <= b.y + b.h,
+                  g_ents[id].name);
+        }
+        s_gd_t0 -= 60000;
+        paint();
+        P_EXP(!g_gd_on && s_gd_card.w, "after some rounds it stands still");
+        in->x = in->y = 2;
+        paint();
+        P_EXP(!g_gd_on && !s_gd_card.w, "it goes when the mouse leaves");
+        sp_t_click(SA_KEYVIEW, 0);
+        const SpHit* kt = sp_t_find(SA_KEY, VK_F2);
+        if (kt) { in->x = kt->r.x + 5; in->y = kt->r.y + 5; }
+        paint();
+        s_gd_t0 -= 1500;
+        paint();
+        P_EXP(kt && s_gd_id == CMD_RENAME && s_gd_card.w, "a key of the keyboard shows it");
+        {
+            LARGE_INTEGER q0, q1, qf;
+            QueryPerformanceFrequency(&qf);
+            double ms[2];
+            for (int k = 0; k < 2; k++) {
+                if (k) in->x = in->y = 2;
+                paint();
+                QueryPerformanceCounter(&q0);
+                for (int j = 0; j < 30; j++) paint();
+                QueryPerformanceCounter(&q1);
+                ms[k] = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart / 30.0;
+            }
+            printf("[selftest] guide frame: %.2f ms with it, %.2f ms without (style %d)\n", ms[0], ms[1], (int)g_exm);
+        }
+        g_set_open = false;
+        help_open();
+        paint();
+        P_EXP(g_help_n > 40, "the F1 page has its rows");
+        in->x = g_help_panel.x + SC(60); in->y = g_help_panel.y + SC(118) + SC(45);
+        paint();
+        s_gd_t0 -= 1500;
+        paint();
+        P_EXP(s_gd_id >= 0 && s_gd_card.w, "a line of the F1 page shows it");
+        g_help_open = false;
+        in->x = in->y = 2;
+        settings_open();
+        paint();
+        // Preview on hover: the waits, the moving example, the forgiving search
+        int hd = g_hp_delay;
+        g_opt_hover_prev = true;
+        sp_t_click(SA_PAGE, SP_FILES);
+        for (int k = HP_SECS_N - 1; k >= 0; k--)
+            P_EXP(sp_t_click(SA_DELAY, HP_SECS[k]) && g_hp_delay == HP_SECS[k] && g_sp_demo_on,
+                  "a wait is chosen and its example plays");
+        in->x = in->y = 2;
+        paint();
+        P_EXP(!g_sp_demo_on, "the example goes when the mouse leaves");
+        sp_t_click(SA_SWITCH, CMD_HOVER_PREV);
+        P_EXP(!g_opt_hover_prev && !sp_t_find(SA_DELAY, 5), "off: no wait to choose");
+        sp_t_click(SA_SWITCH, CMD_HOVER_PREV);
+        static const char* const Q[] = {
+            "preview", "Preview ", "previw", "priview", "perview", "hover", "hovr", "hoover",
+            "popup", "quick look", "video", "vidoe", "delay", "dealy", "seconds",
+            "turn off preview", "stop video preview", "preview band karo", "photo big",
+            "disable hover preveiw", "autoplay video"};
+        for (int k = 0; k < (int)(sizeof Q / sizeof Q[0]); k++) {
+            snprintf(g_set_filter, sizeof g_set_filter, "%s", Q[k]);
+            set_filter_apply();
+            char what[80];
+            snprintf(what, sizeof what, "searching '%s' (first: %s)", Q[k],
+                     g_set_row_n < 1 ? "none" : g_set_rows[0] < 0 ? "value row" : g_ents[g_set_rows[0]].name);
+            P_EXP(g_set_row_n >= 2 && g_set_rows[0] == CMD_HOVER_PREV && g_set_rows[1] == SROW_DELAY, what);
+        }
+        P_EXP(sp_t_click(SA_DELAY, 10) && g_hp_delay == 10 && g_sp_demo_on, "the wait works in the results too");
+        int rn = g_set_row_n;
+        set_toggle(CMD_HOVER_PREV);
+        P_EXP(g_set_row_n == rn - 1 && g_set_rows[0] == CMD_HOVER_PREV, "off in the results: the wait row goes");
+        set_toggle(CMD_HOVER_PREV);
+        static const struct { const char* q; int id; } Q2[] = {
+            {"them", SROW_THEME}, {"colour", SROW_THEME}, {"siderbar", CMD_SIDEBAR}, {"updaet", CMD_UPD_CHECK},
+            {"thumbnial", CMD_THUMBS}, {"privacy", CMD_USAGE}, {"zoom", SROW_SCALE}, {"copy", CMD_COPY},
+            {"Ctrl+C", CMD_COPY}, {"gestur", CMD_ALTGEST}};
+        for (int k = 0; k < (int)(sizeof Q2 / sizeof Q2[0]); k++) {
+            snprintf(g_set_filter, sizeof g_set_filter, "%s", Q2[k].q);
+            set_filter_apply();
+            bool have = false;
+            for (int i = 0; i < g_set_row_n && i < 5; i++) have = have || g_set_rows[i] == Q2[k].id;
+            P_EXP(have, Q2[k].q);
+        }
+        snprintf(g_set_filter, sizeof g_set_filter, "qzxvkj");
+        set_filter_apply();
+        P_EXP(g_set_row_n == 0, "nonsense finds nothing");
+        // the wait itself, on a made-up clock
+        g_hp_delay = 0;
+        P_EXP(hp_due("a", 1000), "Instant opens at once");
+        hp_due(NULL, 1000);
+        g_hp_delay = 5;
+        P_EXP(!hp_due("a", 1000) && !hp_due("a", 5900) && g_hp_soon && hp_due("a", 6000), "5 seconds are 5 seconds");
+        P_EXP(!hp_due("b", 6100) && !hp_due("b", 11000) && hp_due("b", 11100), "the next file waits again");
+        hp_due(NULL, 12000);
+        P_EXP(!hp_due("b", 12001), "coming back waits again");
+        hp_due(NULL, 0);
+        {   // saved and loaded; a strange number in the file is ignored
+            char td[400];
+            GetTempPathA(sizeof td, td);
+            snprintf(g_set_file, sizeof g_set_file, "%snova_hover_test.txt", td);
+            g_hp_delay = 15; g_opt_hover_prev = false;
+            settings_save();
+            g_hp_delay = 0; g_opt_hover_prev = true;
+            settings_load();
+            P_EXP(g_hp_delay == 15 && !g_opt_hover_prev, "the choice is remembered");
+            FILE* sf = fopen(g_set_file, "ab");
+            if (sf) { fputs("hover_delay\t9999\t0\t1\n", sf); fclose(sf); }
+            settings_load();
+            P_EXP(g_hp_delay == 15, "a broken number is ignored");
+            DeleteFileA(g_set_file);
+            g_set_file[0] = '\0';
+        }
+        g_hp_delay = hd;
+        g_opt_hover_prev = true;
+        set_filter_clear();
+        set_filter_apply();
         // the keyboard: Ctrl, then C = Copy; every default key is on it
         sp_t_click(SA_PAGE, SP_KEYS);
         P_EXP(sp_t_click(SA_MOD, M_CTRL) && sp_t_click(SA_KEY, 'C') &&

@@ -244,6 +244,7 @@ typedef HRESULT (WINAPI* PFN_D3D11Create)(void*, int, HMODULE, UINT, const int*,
 typedef HRESULT (WINAPI* PFN_DxgiMgr)(UINT*, IUnknown**);
 static INIT_ONCE g_gpu_once = INIT_ONCE_STATIC_INIT;
 static IUnknown* g_gpu_mgr = NULL;     // IMFDXGIDeviceManager
+static ID3D11Device* g_gpu_dev = NULL; // its device
 
 static BOOL CALLBACK gpu_init(PINIT_ONCE o, PVOID a, PVOID* c) {
     (void)o; (void)a; (void)c;
@@ -273,8 +274,39 @@ static BOOL CALLBACK gpu_init(PINIT_ONCE o, PVOID a, PVOID* c) {
         else
             mgr->lpVtbl->Release(mgr);
     }
-    dev->lpVtbl->Release(dev);         // the manager keeps it
+    if (g_gpu_mgr) g_gpu_dev = dev;
+    else dev->lpVtbl->Release(dev);
     return TRUE;
+}
+
+// No video plays any more: the driver keeps the memory of every closed one
+// (~200 MB after a few) until it is asked to let go.
+static DWORD WINAPI vp_rest_thread(LPVOID a) {
+    static const GUID dxgi3 = {0x6007896c, 0x3244, 0x4afd, {0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23}};
+    (void)a;
+    ID3D11DeviceContext* cx = NULL;
+    g_gpu_dev->lpVtbl->GetImmediateContext(g_gpu_dev, &cx);
+    if (cx) {
+        if (!g_vp_live) cx->lpVtbl->ClearState(cx);
+        cx->lpVtbl->Flush(cx);
+        cx->lpVtbl->Release(cx);
+    }
+    IUnknown* d3 = NULL;
+    if (!g_vp_live && SUCCEEDED(g_gpu_dev->lpVtbl->QueryInterface(g_gpu_dev, &dxgi3, (void**)&d3)) && d3) {
+        ((void (STDMETHODCALLTYPE*)(IUnknown*))((void**)d3->lpVtbl)[17])(d3);   // Trim
+        d3->lpVtbl->Release(d3);
+    }
+    HeapCompact(GetProcessHeap(), 0);
+    return 0;
+}
+void video_play_rest(void) {
+    static bool owed = false;
+    static DWORD at = 0;
+    if (g_vp_live) { owed = true; at = GetTickCount(); return; }
+    if (!owed || !g_gpu_dev || GetTickCount() - at < 6000) return;
+    owed = false;
+    HANDLE th = CreateThread(NULL, 0, vp_rest_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
 }
 
 // Opens the reader with RGB32 output, scaled by MF when it can: on the

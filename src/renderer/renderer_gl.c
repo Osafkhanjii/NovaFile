@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <intrin.h>
+#include <emmintrin.h>
 
 static Theme g_current_theme;
 
@@ -469,6 +470,10 @@ static bool sw_clip(const RECT* want, RECT* out) {
     if (!IntersectRect(out, &b, want)) SetRectEmpty(out);
     return true;
 }
+// x / 255 for eight 16-bit numbers, exact for every value
+static inline __m128i div255(__m128i v) {
+    return _mm_srli_epi16(_mm_mulhi_epu16(v, _mm_set1_epi16((short)0x8081)), 7);
+}
 // a = 255: plain fill; else constant-alpha blend, as AlphaBlend does
 static bool sw_fill(const RECT* r, COLORREF cr, int a) {
     RECT c;
@@ -482,7 +487,18 @@ static bool sw_fill(const RECT* r, COLORREF cr, int a) {
         } else {
             int ia = 255 - a;
             DWORD sr = ((px >> 16) & 255) * a, sg = ((px >> 8) & 255) * a, sb = (px & 255) * a;
-            for (int x = 0; x < w; x++) {
+            int x = 0;
+            const __m128i z = _mm_setzero_si128();     // four pixels at a time
+            const __m128i mul = _mm_set_epi16(0, (short)ia, (short)ia, (short)ia, 0, (short)ia, (short)ia, (short)ia);
+            const __m128i add = _mm_set_epi16(0, (short)(sr + 127), (short)(sg + 127), (short)(sb + 127),
+                                              0, (short)(sr + 127), (short)(sg + 127), (short)(sb + 127));
+            for (; x + 4 <= w; x += 4) {
+                __m128i v = _mm_loadu_si128((__m128i*)(d + x));
+                __m128i lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(v, z), mul), add);
+                __m128i hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(v, z), mul), add);
+                _mm_storeu_si128((__m128i*)(d + x), _mm_packus_epi16(div255(lo), div255(hi)));
+            }
+            for (; x < w; x++) {
                 DWORD v = d[x];
                 DWORD rr = (sr + ((v >> 16) & 255) * ia + 127) / 255;
                 DWORD gg = (sg + ((v >> 8) & 255) * ia + 127) / 255;
@@ -502,7 +518,24 @@ bool renderer_blend_bgra(const void* bits, int w, int h, int stride, int dx, int
         const unsigned char* s = (const unsigned char*)bits + (size_t)(y - dy) * stride +
                                  (size_t)(c.left - dx) * 4;
         DWORD* d = g_bb_bits + (size_t)y * g_bb_w + c.left;
-        for (int x = c.left; x < c.right; x++, s += 4, d++) {
+        int x = c.left;
+        const __m128i z = _mm_setzero_si128(), rgb = _mm_set1_epi32(0xFFFFFF);
+        const __m128i ff = _mm_set1_epi16(255), half = _mm_set1_epi16(127);
+        for (; x + 4 <= c.right; x += 4, s += 16, d += 4) {     // four at a time
+            __m128i v = _mm_loadu_si128((const __m128i*)s), a = _mm_srli_epi32(v, 24);
+            __m128i none = _mm_cmpeq_epi32(a, z);
+            if (_mm_movemask_epi8(none) == 0xFFFF) continue;
+            __m128i o = _mm_loadu_si128((const __m128i*)d);
+            a = _mm_or_si128(a, _mm_slli_epi32(a, 16));         // in every channel
+            __m128i al = _mm_unpacklo_epi32(a, a), ah = _mm_unpackhi_epi32(a, a);
+            __m128i lo = _mm_mullo_epi16(_mm_unpacklo_epi8(o, z), _mm_sub_epi16(ff, al));
+            __m128i hi = _mm_mullo_epi16(_mm_unpackhi_epi8(o, z), _mm_sub_epi16(ff, ah));
+            lo = div255(_mm_add_epi16(lo, half));
+            hi = div255(_mm_add_epi16(hi, half));
+            v = _mm_adds_epu8(_mm_packus_epi16(lo, hi), _mm_andnot_si128(none, v));
+            _mm_storeu_si128((__m128i*)d, _mm_and_si128(v, rgb));
+        }
+        for (; x < c.right; x++, s += 4, d++) {
             unsigned a = s[3];
             if (a == 0) continue;
             if (a == 255) { *d = ((DWORD)s[2] << 16) | ((DWORD)s[1] << 8) | s[0]; continue; }

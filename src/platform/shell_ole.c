@@ -1606,8 +1606,8 @@ static bool pv_init(IPreviewHandler* ph, const wchar_t* wp) {
 // time.  Handlers stay loaded and are re-used (Unload + Initialize, as
 // Explorer does).  The hovered file always goes first: background work
 // in progress is dropped for it and done again later.
-#define DI_W 640                   // capture window (client px)
-#define DI_H 1180
+#define DI_W 900                   // capture window (client px): a whole
+#define DI_H 1500                  // A4 page at 100% fits, sides too
 #define DI_QMAX 32
 #define DI_RMAX 32
 #define DI_WARM 3
@@ -1638,6 +1638,53 @@ static bool di_white(const unsigned char* p) {     // page paper, not the desk
     return p[0] >= 248 && p[1] >= 248 && p[2] >= 248;
 }
 
+static bool di_near(const unsigned char* a, const unsigned char* b) {
+    return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) < 12;
+}
+// A row of nothing but desk, from the paper's left edge on.
+static bool di_desk_row(const unsigned char* p, int n, const unsigned char* desk) {
+    int k = 0;
+    for (int x = 0; x < n; x++, p += 4) {
+        bool on = di_near(p, desk);
+        if (!on && x > 2 && x < 8) return false;   // (corners may be round)
+        k += on;
+    }
+    return k * 10 >= n * 9;
+}
+
+// A page that is nearly all photo has no white columns: take what lies
+// between the desk left and right of the middle, up to the desk above and
+// below.
+static bool di_photo_page(const unsigned char* px, int W, int H, RECT* r) {
+    int l = W, q = -1, y0 = H / 2, y1 = H / 2;
+    const unsigned char* desk = px + ((size_t)(H / 2) * W + 1) * 4;
+    if (di_white(desk)) return false;
+    for (int i = 1; i < 4; i++) {
+        const unsigned char* row = px + (size_t)(H * i / 4) * W * 4;
+        int a = 1, b = W - 2;
+        while (a < b && di_near(row + a * 4, desk)) a++;
+        while (b > a && di_near(row + b * 4, desk)) b--;
+        if (a < l) l = a;
+        if (b > q) q = b;
+    }
+    int w = q - l + 1;
+    if (w < W * 2 / 3) return false;
+    while (y0 >= 0 && !di_desk_row(px + ((size_t)y0 * W + l) * 4, w, desk)) y0--;
+    while (y1 < H && !di_desk_row(px + ((size_t)y1 * W + l) * 4, w, desk)) y1++;
+    if (y0 < 0 || y1 >= H || y1 - y0 < W / 3) return false;
+    if (y1 > y0 + w * 1414 / 1000) y1 = y0 + w * 1414 / 1000;
+    *r = (RECT){l, y0 + 1, q + 1, y1};
+    return true;
+}
+
+// A column of one colour from top to bottom: desk, a border.
+static bool di_flat_col(const unsigned char* px, int W, int H, int x) {
+    int n = 0;
+    for (int y = 0; y < H; y += 2)
+        n += di_near(px + ((size_t)y * W + x) * 4, px + ((size_t)(H / 2) * W + x) * 4);
+    return n * 2 * 10 >= H * 9;
+}
+
 // Find the FIRST PAGE in the capture.
 //  1) columns: the page is the widest band of columns that are white in
 //     at least a quarter of all rows (pictures, tables and dark headings
@@ -1663,7 +1710,11 @@ static bool di_page_rect(const unsigned char* px, int W, int H, RECT* r) {
             run0 = -1;
         }
     }
+    if (br - bl < W / 2 && di_photo_page(px, W, H, r)) return true;
     if (br - bl < 60) return false;
+    // (a tinted side of the first page is page too)
+    while (bl > 0 && !di_flat_col(px, W, H, bl - 1)) bl--;
+    while (br < W - 1 && !di_flat_col(px, W, H, br + 1)) br++;
     int pw = br - bl + 1;
     int m = pw / 40 + 2;                   // sample just inside each margin
     int top = -1, bot = -2;
@@ -1685,11 +1736,31 @@ static bool di_page_rect(const unsigned char* px, int W, int H, RECT* r) {
             run0 = -1;
         }
     }
-    if (bot - top < 60) return false;
+    if (bot - top < 60) return di_photo_page(px, W, H, r);
+    // 2b) a coloured band or a table up to the paper's edge ended the run
+    //     too early: go on, up and down, to where the desk really begins
+    int a4 = pw * 1414 / 1000, t0 = top, b0 = bot, out = bl >= 2 ? bl - 2 : br + 2 < W ? br + 2 : -1;
+    const unsigned char* desk = out < 0 ? NULL : px + ((size_t)((top + bot) / 2) * W + out) * 4;
+    for (int d = -1; desk && !di_white(desk) && d < 2; d += 2) {
+        int y = d < 0 ? top : bot;
+        while (y >= 0 && y < H && !di_desk_row(px + ((size_t)y * W + bl) * 4, pw, desk)) y += d;
+        if (y < 0 || y >= H) continue;       // none: the run was right
+        if (d > 0) { bot = y - 1; continue; }
+        top = y + 1;
+        // a whole page above this one (tinted paper: it made no run)?
+        for (;;) {
+            while (y >= 0 && di_desk_row(px + ((size_t)y * W + bl) * 4, pw, desk)) y--;
+            int e = y;
+            while (y >= 0 && !di_desk_row(px + ((size_t)y * W + bl) * 4, pw, desk)) y--;
+            if (y < 0 || e - y < W / 3) break;      // the toolbar
+            top = y + 1;
+            bot = e;
+        }
+    }
     // trim edge columns that are not clean paper (a scroll bar, a shadow)
     for (int k = 0; k < 16 && br - bl > 60; k++) {
         int nl = 0, nr = 0, c = 0;
-        for (int y = top; y <= bot; y += 2, c++) {
+        for (int y = t0; y <= b0; y += 2, c++) {
             nl += di_white(px + ((size_t)y * W + bl) * 4);
             nr += di_white(px + ((size_t)y * W + br) * 4);
         }
@@ -1698,8 +1769,7 @@ static bool di_page_rect(const unsigned char* px, int W, int H, RECT* r) {
         if (!cl) bl++;
         if (!cr) br--;
     }
-    pw = br - bl + 1;
-    if (bot - top + 1 > pw * 1414 / 1000) bot = top + pw * 1414 / 1000 - 1;
+    if (bot - top + 1 > a4) bot = top + a4 - 1;
     r->left = bl; r->top = top; r->right = br + 1; r->bottom = bot + 1;
     return true;
 }
@@ -1891,6 +1961,11 @@ static DWORD WINAPI di_thread(LPVOID arg) {
                     RECT r;
                     bool page = di_page_rect((unsigned char*)cap, DI_W, DI_H, &r) &&
                                 di_has_ink((unsigned char*)cap, DI_W, &r);
+                    if (page && GetTickCount() - t0 < 1500) {
+                        RECT in = r;       // only the handler's own tip over
+                        in.top += 50;      // blank paper: not drawn yet
+                        page = di_has_ink((unsigned char*)cap, DI_W, &in);
+                    }
                     bool same = page && EqualRect(&r, &last);
                     for (int y = r.top; same && y < r.bottom; y++) {
                         size_t o = ((size_t)y * DI_W + r.left) * 4;

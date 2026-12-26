@@ -17348,8 +17348,8 @@ static unsigned char* g_hp_vp_buf = NULL;      // its pixels, top-down BGRA
 static size_t         g_hp_vp_cap = 0;
 static int            g_hp_vp_w = 0, g_hp_vp_h = 0;
 
-#define HP_DOC_KEY 7701                        // disk-cache size key: pages
-#define HP_DOC_MAX 16                          // ~2 MB each; the rest: disk
+#define HP_DOC_KEY 7703                        // disk-cache size key: pages
+#define HP_DOC_MAX 8                           // ~4 MB each; the rest: disk
 typedef struct {
     char path[1024];
     HBITMAP hbm;                               // NULL + failed: no page
@@ -18115,18 +18115,19 @@ static void draw_hover_preview(const Layout* L, const InputState* in) {
     if (show && !platform_offscreen_mode() && GetCursorPos(&cp) &&
         GetAncestor(WindowFromPoint(cp), GA_ROOT) != (HWND)g_app.hwnd)
         show = false;
-    if (!hp_due(show ? g_hp_e.path : NULL, GetTickCount())) show = false;
+    if (!hp_due(show ? g_hp_e.path : NULL, GetTickCount())) {
+        // the card opens in a moment: the page is made meanwhile
+        if (g_hp_soon && hp_is_doc(g_hp_e.path)) (void)hp_doc_get(g_hp_e.path, true);
+        show = false;
+    }
     if (!show) {
         g_hp_last[0] = '\0';
         goto out;
     }
     if (_stricmp(g_hp_last, g_hp_e.path) != 0) {
-        // the card opened on a new file: queue the documents in view
+        // the card opened on a document: hp_doc_prefetch_view may start
         snprintf(g_hp_last, sizeof g_hp_last, "%s", g_hp_e.path);
         if (hp_is_doc(g_hp_e.path)) g_hp_doc_seen = true;
-        for (int i = 0; g_hp_doc_seen && i < g_hp_vis_n; i++)
-            if (_stricmp(g_hp_vis[i], g_hp_e.path) != 0 && hp_is_doc(g_hp_vis[i]))
-                (void)hp_doc_get(g_hp_vis[i], false);
     }
 
     bool doc = hp_is_doc(g_hp_e.path);

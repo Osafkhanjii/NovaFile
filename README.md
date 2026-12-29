@@ -228,8 +228,9 @@ is in this repository. Output: `build\NovaFile.exe` (~690 KB).
 | Up / Down                  | Move selection                  |
 | PageUp / PageDown          | Jump a page                     |
 | Home / End                 | First / last item               |
-| Enter or Right             | Open folder / run file          |
-| Backspace or Left          | Go to the parent folder         |
+| Left / Right               | Previous / next item            |
+| Enter                      | Open folder / run file          |
+| Backspace                  | Go to the parent folder         |
 | F3                         | Details <-> Icons               |
 | Ctrl+wheel                 | Size in / out (20% steps, animated) |
 | Zoom popup slider (drag)   | Set the size directly (15%-100%) |

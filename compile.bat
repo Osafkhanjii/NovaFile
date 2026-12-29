@@ -88,7 +88,7 @@ echo.
 echo Controls:
 echo   Up/Down/PageUp/PageDown  Navigate the file list
 echo   Enter                    Open folder / run file
-echo   Backspace / Left         Go to the parent folder
+echo   Backspace                Go to the parent folder
 echo   F3                       Toggle Details / Thumbnails
 echo   Bottom bar slider / - +  Size icons (drag the slider line)
 echo   Ctrl+wheel               Size in / out (animated)

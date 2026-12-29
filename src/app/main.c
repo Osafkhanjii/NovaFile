@@ -816,6 +816,8 @@ static bool ex_set_group(int g);
 static size_t ex_group_layout(Layout* L, int body_h, size_t rows);
 static int  ex_line(const Layout* L, int line, int* y, int* n);
 static bool ex_compact(void);
+static int ex_rows(const Layout* L, int g);
+static int ex_vi_group(const Layout* L, int vi);
 static void ex_cells(Layout* L, int list_w, int body_h);
 static void ex_hbar(Layout* L, size_t rows);
 static bool ex_pos(const Layout* L, int vi, RectI* r);
@@ -1952,7 +1954,7 @@ enum {                                  // entry ids (index into g_ents)
     CMD_FOCUS_SEARCH, CMD_SEARCH2, CMD_FOCUS_ADDR, CMD_ADDR_SEL, CMD_ADDR_SEL2,
     CMD_OPEN, CMD_OPEN2, CMD_UP, CMD_UP2, CMD_UP3, CMD_BACK, CMD_FORWARD,
     CMD_HOME,
-    CMD_SEL_UP, CMD_SEL_DOWN, CMD_PAGE_UP, CMD_PAGE_DOWN, CMD_SEL_FIRST,
+    CMD_SEL_UP, CMD_SEL_DOWN, CMD_SEL_LEFT, CMD_SEL_RIGHT, CMD_PAGE_UP, CMD_PAGE_DOWN, CMD_SEL_FIRST,
     CMD_SEL_LAST, CMD_DEEP,
     CMD_RENAME, CMD_NEW_FOLDER, CMD_DELETE, CMD_DELETE_PERM, CMD_UNDO,
     CMD_COPY, CMD_CUT, CMD_PASTE, CMD_SELECT_ALL, CMD_PROPS,
@@ -2198,7 +2200,6 @@ static SetEnt g_ents[CMD_COUNT] = {
         .desc="Opens the selected file or folder",
         .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
-        .key=VK_RIGHT, .mods=0, .dkey=VK_RIGHT, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_UP] = { .id="up", .name="One folder up",
         .desc="Goes to the folder that this one is in",
@@ -2210,7 +2211,6 @@ static SetEnt g_ents[CMD_COUNT] = {
         .desc="Goes to the folder that this one is in",
         .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
-        .key=VK_LEFT, .mods=0, .dkey=VK_LEFT, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_UP3] = { .id="up3", .name="One folder up (third key)",
         .desc="Goes to the folder that this one is in",
@@ -2246,6 +2246,18 @@ static SetEnt g_ents[CMD_COUNT] = {
         .how="",
         .cat=SCAT_NAV, .kind=EK_ACTION,
         .key=VK_DOWN, .mods=0, .dkey=VK_DOWN, .dmods=0,
+        .rebindable=true, .has_sw=true, .on=true, .don=true },
+    [CMD_SEL_LEFT] = { .id="sel_left", .name="Item to the left",
+        .desc="Selects the file before this one",
+        .how="",
+        .cat=SCAT_NAV, .kind=EK_ACTION,
+        .key=VK_LEFT, .mods=0, .dkey=VK_LEFT, .dmods=0,
+        .rebindable=true, .has_sw=true, .on=true, .don=true },
+    [CMD_SEL_RIGHT] = { .id="sel_right", .name="Item to the right",
+        .desc="Selects the file after this one",
+        .how="",
+        .cat=SCAT_NAV, .kind=EK_ACTION,
+        .key=VK_RIGHT, .mods=0, .dkey=VK_RIGHT, .dmods=0,
         .rebindable=true, .has_sw=true, .on=true, .don=true },
     [CMD_PAGE_UP] = { .id="page_up", .name="Page up",
         .desc="Moves up one screen of files",
@@ -2813,7 +2825,7 @@ static void settings_save(void) {
     if (w <= 0 || (size_t)w >= sizeof(tmp)) return;
     FILE* f = fopen(tmp, "wb");
     if (!f) return;
-    fprintf(f, "# NovaFile settings v4\n");
+    fprintf(f, "# NovaFile settings v5\n");
     for (int i = 0; i < CMD_COUNT; i++) {
         const SetEnt* e = &g_ents[i];
         int val = (e->kind == EK_OPTION && e->var)
@@ -2988,6 +3000,11 @@ static void settings_load(void) {
              (id >= CMD_VIEW_2 && id <= CMD_VIEW_5 && mods == (long)M_ALT &&
               key == '1' + (id - CMD_VIEW_1))))
             key = mods = 0;
+        // v5: plain Left / Right walk the files (they were "folder up" and
+        // "open").  Only those old defaults go; other keys are kept.
+        if (g_set_ver < 5 && mods == 0 &&
+            ((id == CMD_OPEN2 && key == VK_RIGHT) || (id == CMD_UP2 && key == VK_LEFT)))
+            key = 0;
         e->key = (int)key;
         e->mods = (int)mods;
         from_file[id] = true;
@@ -23136,7 +23153,29 @@ static void move_selection(int delta, const Layout* L) {
 }
 
 static void page_selection(int dir, const Layout* L) {
-    move_selection(dir * L->rows_visible * (ex_compact() ? L->cols : 1), L);
+    move_selection(dir * L->rows_visible * L->cols, L);
+}
+
+// One arrow key, as in Windows: along the line = the next item, across it =
+// the same place in the next line (List view fills columns, so its lines
+// stand upright).  With one item per line all four arrows walk the list.
+static void arrow_selection(int dir, bool sideways, const Layout* L) {
+    int vi = g_app.selected, n = L->cols;
+    if (n < 2 || vi < 0 || sideways != L->hlist) { move_selection(dir, L); return; }
+    int g = L->grp_n ? ex_vi_group(L, vi) : -1;
+    int first = g < 0 ? 0 : L->grp[g].first;
+    int count = g < 0 ? (int)g_app.view_count : L->grp[g].n;
+    int col = (vi - first) % n, line = (vi - first) / n + dir;
+    if (line < 0 || line > (count - 1) / n) {         // on to the next group
+        if (g < 0) return;
+        do g += dir; while (g >= 0 && g < L->grp_n && ex_rows(L, g) == 0);
+        if (g < 0 || g >= L->grp_n) return;
+        first = L->grp[g].first;
+        count = L->grp[g].n;
+        line = dir > 0 ? 0 : (count - 1) / n;
+    }
+    int k = line * n + col;
+    move_selection(first + (k < count ? k : count - 1) - vi, L);
 }
 
 // ------------------------------------------------------------
@@ -23298,6 +23337,18 @@ static void ctx_menu_key(const Layout* L) {
     }
 }
 
+// The keys that walk the list: the only ones a held key repeats.
+static bool sel_key(const InputState* in, const Layout* L) {
+    if      (cmd_hit(in, CMD_SEL_UP))    arrow_selection(-1, false, L);
+    else if (cmd_hit(in, CMD_SEL_DOWN))  arrow_selection(1, false, L);
+    else if (cmd_hit(in, CMD_SEL_LEFT))  arrow_selection(-1, true, L);
+    else if (cmd_hit(in, CMD_SEL_RIGHT)) arrow_selection(1, true, L);
+    else if (cmd_hit(in, CMD_PAGE_UP))   page_selection(-1, L);
+    else if (cmd_hit(in, CMD_PAGE_DOWN)) page_selection(1, L);
+    else return false;
+    return true;
+}
+
 static void handle_keys(InputState* in, const Layout* L) {
     // Quick Access: every frame the wheel is up it ticks.  This runs
     // before the key_code == 0 test, because a frame can carry nothing at
@@ -23447,6 +23498,14 @@ static void handle_keys(InputState* in, const Layout* L) {
         // delivered at the ONE point above.
         if (g_confirm_kind == CONFIRM_NONE && g_rename_vi < 0)
             if (rad_handle_key(in, L)) return;    // the wheel HOLD
+        // A held arrow / Page key keeps walking the files.  Nothing else
+        // repeats: no open, paste or delete may ever run twice.
+        if (in->key_repeat && !g_rad_open &&
+            g_confirm_kind == CONFIRM_NONE && g_rename_vi < 0) {
+            InputState r = *in;
+            r.key_code = in->key_repeat;
+            sel_key(&r, L);
+        }
         return;
     }
 
@@ -23771,9 +23830,6 @@ static void handle_keys(InputState* in, const Layout* L) {
         settings_open();
     } else if (cmd_hit(in, CMD_FOCUS_ADDR)) {
         focus_address();
-    } else if (ex_tiles() && (in->key_code == VK_LEFT || in->key_code == VK_RIGHT) &&
-               !in->ctrl_pressed && !in->shift_pressed && !in->alt_pressed) {
-        move_selection(in->key_code == VK_LEFT ? -1 : 1, L);   // tile to tile
     } else if (cmd_hit(in, CMD_OPEN) || cmd_hit(in, CMD_OPEN2)) {
         open_selected();
     } else if (cmd_hit(in, CMD_UP) || cmd_hit(in, CMD_UP2)) {
@@ -23782,16 +23838,9 @@ static void handle_keys(InputState* in, const Layout* L) {
         folder_refresh_keep();           // F5 keeps scroll + selection
     } else if (cmd_hit(in, CMD_HOME)) {
         navigate(platform_get_home_directory(), true);
-    } else if (cmd_hit(in, CMD_SEL_UP)) {
+    } else if (sel_key(in, L)) {
         // list movement: registry rows too (defaults: the arrow keys,
         // Page Up / Page Down, Home / End)
-        move_selection(-1, L);
-    } else if (cmd_hit(in, CMD_SEL_DOWN)) {
-        move_selection(1, L);
-    } else if (cmd_hit(in, CMD_PAGE_UP)) {
-        page_selection(-1, L);
-    } else if (cmd_hit(in, CMD_PAGE_DOWN)) {
-        page_selection(1, L);
     } else if (cmd_hit(in, CMD_SEL_FIRST)) {
         g_app.selected = 0;
         g_app.scroll = 0;
@@ -38805,7 +38854,8 @@ static void run_selftest(void) {
                 // already cover those)
                 static const char* const UNBOUND_OK[] = {
                     "view_list", "view_tree", "view_icons", "view_xl",
-                    "home", "zoom_in", "zoom_out", "scale_up", "scale_down"
+                    "home", "zoom_in", "zoom_out", "scale_up", "scale_down",
+                    "open2", "up2"    // Left / Right walk the files now
                 };
                 bool unbound_ok = false;
                 for (size_t u = 0; a->id &&
@@ -39525,6 +39575,24 @@ static void run_selftest(void) {
                       "settings: an older user binding beats a new default");
             }
 
+            {
+                // v4 -> v5: the old Left / Right leave "folder up" and
+                // "open"; a key the user picked for them stays.
+                g_set_file[0] = '\0';
+                settings_defaults();
+                FILE* of = fopen(tmp, "wb");
+                if (of) {
+                    fprintf(of, "# NovaFile settings v4\nopen2\t%d\t0\t1\nup2\t%d\t0\t1\n",
+                            VK_RIGHT, 'U');
+                    fclose(of);
+                }
+                settings_set_path(tmp);
+                S_EXP(g_ents[CMD_OPEN2].key == 0 && g_ents[CMD_UP2].key == 'U' &&
+                      g_ents[CMD_SEL_RIGHT].key == VK_RIGHT &&
+                      g_ents[CMD_SEL_LEFT].key == VK_LEFT,
+                      "settings: v4 Left/Right become previous/next item");
+            }
+
             settings_defaults();               // documented defaults back
             settings_init();                   // run store reloaded + applied
             DeleteFileA(tmp);
@@ -39536,6 +39604,106 @@ static void run_selftest(void) {
         printf("[selftest] settings registry: %d/%d check(s) %s\n",
                srun - fails, srun, fails ? "FAILED" : "ok");
         if (fails) printf("[selftest] FAIL: settings\n");
+    }
+
+    // ---- arrow keys: Left / Right step through the files, a held key
+    //      keeps going, and nothing but the walking keys ever repeats ----
+    {
+        int run = 0, bad = 0;
+#define ARR_EXP(c, m) do { run++; if (!(c)) { bad++; \
+        printf("[selftest] FAIL: arrows: %s (selected %d)\n", (m), g_app.selected); } } while (0)
+        char old[1024], dir[700], fp[760], tp[512] = "";
+        snprintf(old, sizeof old, "%s", g_app.current_path);
+        int old_mode = g_app.view_mode;
+        bool old_exm = g_exm;
+        SetEnt* sav = malloc(sizeof g_ents);
+        memcpy(sav, g_ents, sizeof g_ents);
+        for (int i = 0; i < CMD_COUNT; i++) {
+            g_ents[i].key = g_ents[i].dkey; g_ents[i].mods = g_ents[i].dmods;
+            if (g_ents[i].kind == EK_ACTION) g_ents[i].on = g_ents[i].don;
+        }
+        GetTempPathA((DWORD)sizeof tp, tp);
+        snprintf(dir, sizeof dir, "%snv_arrows_%lu", tp, (unsigned long)GetCurrentProcessId());
+        CreateDirectoryA(dir, NULL);
+        for (int i = 0; i < 95; i++) {
+            snprintf(fp, sizeof fp, "%s\\f%03d.txt", dir, i);
+            FILE* f = fopen(fp, "wb"); if (f) fclose(f);
+        }
+        g_app.addr_focused = g_app.search_focused = false;
+        load_dir(dir);
+        ARR_EXP(g_app.view_count == 95, "fixture listed");
+        static const int modes[] = {MODE_DETAILS, MODE_LIST, MODE_TREE, MODE_ICONS, MODE_XL};
+        for (int x = 0; x < 2; x++) for (int m = 0; m < 5; m++) {
+            g_exm = x != 0;
+            set_view_mode(modes[m], true);
+            int ww = 0, hh = 0;
+            platform_window_size(&ww, &hh);
+            Layout KL;
+            compute_layout(&KL, ww, hh);
+            int n = KL.cols, side = KL.hlist ? n : 1, vert = KL.hlist ? 1 : n;
+            printf("[selftest]   arrows: explorer %d mode %d: %d per line, list %d\n", x, modes[m], n, KL.hlist);
+#define PRESS(k) st_key(&KL, k)
+#define HOLD(k) do { InputState h; memset(&h, 0, sizeof h); h.key_repeat = (k); handle_keys(&h, &KL); } while (0)
+            g_app.selected = 0; g_app.scroll = 0; sel_clear(); sel_add(0);
+            PRESS(VK_RIGHT); ARR_EXP(g_app.selected == side, "Right = next");
+            PRESS(VK_LEFT);  ARR_EXP(g_app.selected == 0, "Left = previous");
+            PRESS(VK_LEFT);  ARR_EXP(g_app.selected == 0, "Left stops at the first file");
+            PRESS(VK_DOWN);  ARR_EXP(g_app.selected == vert, "Down");
+            PRESS(VK_UP);    ARR_EXP(g_app.selected == 0, "Up");
+            for (int i = 0; i < 3; i++) HOLD(VK_DOWN);
+            ARR_EXP(g_app.selected == (3 * vert < 95 ? 3 * vert : 94) || n > 30, "held Down keeps going");
+            for (int i = 0; i < 3; i++) HOLD(VK_UP);
+            ARR_EXP(g_app.selected == 0 || n > 30, "held Up comes back");
+            HOLD(VK_RIGHT);  ARR_EXP(g_app.selected == side, "held Right");
+            HOLD(VK_LEFT);   ARR_EXP(g_app.selected == 0, "held Left");
+            HOLD(VK_NEXT);   ARR_EXP(g_app.selected > 0, "held Page Down");
+            for (int i = 0; i < 200; i++) HOLD(VK_DOWN);
+            for (int i = 0; i < 200; i++) HOLD(VK_RIGHT);
+            ARR_EXP(g_app.selected == 94 && sel_contains(94), "a held key stops at the last file");
+            { int row = mode_is_grid() ? 94 / n : 94;
+              ARR_EXP(row >= g_app.scroll && row <= g_app.scroll + KL.rows_visible, "the last file is in view"); }
+            g_app.selected = 5; sel_clear(); sel_add(5);
+            HOLD(VK_RETURN); HOLD(VK_BACK); HOLD(VK_DELETE); HOLD(VK_F2); HOLD(VK_F5);
+            ARR_EXP(g_app.selected == 5 && g_confirm_kind == CONFIRM_NONE && g_rename_vi < 0 &&
+                  strcmp(g_app.current_path, dir) == 0, "no other key repeats");
+            { InputState h; memset(&h, 0, sizeof h);
+              h.key_repeat = VK_DOWN; h.ctrl_pressed = true; handle_keys(&h, &KL);
+              ARR_EXP(g_app.selected == 5, "held Ctrl+Down is not Down"); }
+        }
+        // This PC: tiles in groups - Down leaves a group for the next one
+        g_exm = true;
+        set_view_mode(MODE_ICONS, true);
+        load_dir("This PC");
+        if (ex_tiles() && g_app.view_count > 1) {
+            int ww = 0, hh = 0;
+            platform_window_size(&ww, &hh);
+            Layout KL;
+            compute_layout(&KL, ww, hh);
+            printf("[selftest]   arrows: This PC: %d items, %d per line, %d group(s)\n",
+                   (int)g_app.view_count, KL.cols, KL.grp_n);
+            g_app.selected = 0;
+            PRESS(VK_RIGHT); ARR_EXP(g_app.selected == 1, "tiles: Right");
+            PRESS(VK_LEFT);  ARR_EXP(g_app.selected == 0, "tiles: Left");
+            for (int i = 0; i < 50; i++) HOLD(VK_DOWN);
+            int lg = KL.grp_n ? KL.grp_n - 1 : 0;
+            ARR_EXP(!KL.grp_n || g_app.selected >= KL.grp[lg].first, "tiles: Down reaches the last group");
+            for (int i = 0; i < 50; i++) HOLD(VK_UP);
+            ARR_EXP(g_app.selected == 0, "tiles: Up returns to the first");
+        }
+#undef PRESS
+#undef HOLD
+        g_exm = old_exm;
+        set_view_mode(old_mode, true);
+        load_dir(old);
+        memcpy(g_ents, sav, sizeof g_ents);
+        free(sav);
+        for (int i = 0; i < 95; i++) {
+            snprintf(fp, sizeof fp, "%s\\f%03d.txt", dir, i);
+            DeleteFileA(fp);
+        }
+        RemoveDirectoryA(dir);
+#undef ARR_EXP
+        printf("[selftest] arrow keys: %d/%d check(s) %s\n", run - bad, run, bad ? "FAILED" : "ok");
     }
 
     // ---- regression: a modal panel opened BY A LEFT CLICK must still be

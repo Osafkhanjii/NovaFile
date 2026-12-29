@@ -74,6 +74,8 @@ static int gd_same(int id) {
     case CMD_ADDR_SEL2: return CMD_ADDR_SEL;
     case CMD_OPEN2:     return CMD_OPEN;
     case CMD_UP2: case CMD_UP3: return CMD_UP;
+    case CMD_SEL_LEFT:  return CMD_SEL_UP;
+    case CMD_SEL_RIGHT: return CMD_SEL_DOWN;
     case CMD_CTX_MENU2: return CMD_CTX_MENU;
     case CMD_WHEEL2:    return CMD_WHEEL;
     case GD_WHEEL:      return CMD_ZOOM;
